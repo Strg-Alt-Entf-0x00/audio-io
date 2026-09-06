@@ -79,17 +79,41 @@ static std::vector<double> build_kaiser_sinc(int half_length, double cutoff_norm
 // Core resample_mono implementation
 // ============================================================================
 
-#include <immintrin.h>
-#include <intrin.h>
+// SIMD includes (x86/x64 only)
+#if defined(_MSC_VER) || defined(__GNUC__)
+  #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+    #include <immintrin.h>
+    #ifdef _MSC_VER
+      #include <intrin.h>
+    #else
+      #include <cpuid.h>
+    #endif
+    #define HAS_X86_SIMD 1
+  #endif
+#endif
 
-// Check AVX2 support at runtime
+// Check AVX2 support at runtime (x86/x64 only)
 static bool has_avx2() {
+#ifdef HAS_X86_SIMD
+  #ifdef _MSC_VER
     int cpuInfo[4];
     __cpuid(cpuInfo, 1);
     if ((cpuInfo[2] & (1 << 27)) && (cpuInfo[2] & (1 << 28))) { // OSXSAVE & AVX
         __cpuidex(cpuInfo, 7, 0);
         return (cpuInfo[1] & (1 << 5)) != 0; // AVX2
     }
+  #else
+    // GCC/Clang
+    unsigned int eax, ebx, ecx, edx;
+    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        if ((ecx & bit_AVX) && (ecx & bit_OSXSAVE)) {
+            if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+                return (ebx & bit_AVX2) != 0;
+            }
+        }
+    }
+  #endif
+#endif
     return false;
 }
 
@@ -185,6 +209,7 @@ std::vector<float> resample_mono(
 
         float acc = 0.0f;
 
+#ifdef HAS_X86_SIMD
         if (use_avx2) {
             __m256 sum256 = _mm256_setzero_ps();
             // NUM_TAPS is exactly 64, so 8 iterations of 8 floats
@@ -200,8 +225,10 @@ std::vector<float> resample_mono(
             lo = _mm_hadd_ps(lo, lo);
             lo = _mm_hadd_ps(lo, lo);
             acc = _mm_cvtss_f32(lo);
-        } else {
-            // Fast scalar fallback
+        } else
+#endif
+        {
+            // Portable scalar fallback (ARM, non-AVX2 x86, etc.)
             for (int k = 0; k < NUM_TAPS; ++k) {
                 acc += in_ptr[k] * f_ptr[k];
             }

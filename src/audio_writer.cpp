@@ -1,14 +1,20 @@
 // audio_writer.cpp - Audio file writing and encoding implementation
 // Part of audio-io-1.0.0
+// Cross-platform, C++20
 
 #include "audio_io/audio_writer.h"
+#include "io/file_writer.h"
 #include "metadata/id3v2_writer.h"
 #include "metadata/riff_info_writer.h"
 #include "mp3/mp3_codec.h"
-#include <windows.h>
 #include <algorithm>
-#include <cwctype>
+#include <cctype>
 #include <immintrin.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>  // For AudioWriteStream HANDLE (Windows-only for now)
+#endif
 
 namespace audio_io {
 
@@ -225,23 +231,20 @@ Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeWav(
 
 // Write to file
 Expected<bool, AudioError> AudioWriter::writeFile(
-    const wchar_t* filePathUtf16,
+    const std::filesystem::path& filePath,
     const AudioData& audioData,
     int quality,
     const AudioMetadata* metadata
 ) {
-    // Detect format from extension - handles mixed case (.WAV, .Mp3, etc.)
-    std::wstring path(filePathUtf16);
-    bool isMp3 = false;
-    {
-        size_t dotPos = path.find_last_of(L'.');
-        if (dotPos != std::wstring::npos) {
-            std::wstring ext = path.substr(dotPos + 1);
-            std::transform(ext.begin(), ext.end(), ext.begin(),
-                           [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
-            isMp3 = (ext == L"mp3");
-        }
+    // Detect format from extension
+    std::string ext = filePath.extension().string();
+    if (!ext.empty() && ext[0] == '.') {
+        ext = ext.substr(1);
     }
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    
+    bool isMp3 = (ext == "mp3");
     
     // Encode based on format
     Expected<std::vector<uint8_t>, AudioError> encodeResult =
@@ -254,41 +257,10 @@ Expected<bool, AudioError> AudioWriter::writeFile(
     
     const auto& fileData = *encodeResult;
     
-    // Write to file using Windows API
-    HANDLE hFile = CreateFileW(
-        filePathUtf16,
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr
-    );
-    
-    if (hFile == INVALID_HANDLE_VALUE) {
-        DWORD error = GetLastError();
-        return makeUnexpected(AudioError{
-            "Cannot create output file",
-            static_cast<int>(error)
-        });
-    }
-    
-    DWORD bytesWritten;
-    BOOL success = WriteFile(
-        hFile,
-        fileData.data(),
-        static_cast<DWORD>(fileData.size()),
-        &bytesWritten,
-        nullptr
-    );
-    
-    CloseHandle(hFile);
-    
-    if (!success || bytesWritten != fileData.size()) {
-        return makeUnexpected(AudioError{
-            "Failed to write audio file data",
-            0
-        });
+    // Write to file using portable I/O
+    auto writeResult = io::writeEntireFile(filePath, std::span<const uint8_t>{fileData});
+    if (!writeResult) {
+        return makeUnexpected(writeResult.error());
     }
     
     return true;
@@ -296,28 +268,10 @@ Expected<bool, AudioError> AudioWriter::writeFile(
 
 // writeToFile - properly scoped as AudioWriter member
 Expected<bool, AudioError> AudioWriter::writeToFile(
-    const std::wstring& filePath,
+    const std::filesystem::path& filePath,
     const std::vector<uint8_t>& fileData
 ) {
-    HANDLE hFile = CreateFileW(
-        filePath.c_str(), GENERIC_WRITE, 0, nullptr,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr
-    );
-    if (hFile == INVALID_HANDLE_VALUE) {
-        return makeUnexpected(AudioError{
-            "Cannot create output file", static_cast<int>(GetLastError())
-        });
-    }
-    DWORD bytesWritten;
-    BOOL success = WriteFile(
-        hFile, fileData.data(), static_cast<DWORD>(fileData.size()),
-        &bytesWritten, nullptr
-    );
-    CloseHandle(hFile);
-    if (!success || bytesWritten != fileData.size()) {
-        return makeUnexpected(AudioError{"Failed to write file data", 0});
-    }
-    return true;
+    return io::writeEntireFile(filePath, std::span<const uint8_t>{fileData});
 }
 
 // ============================================================================
@@ -378,7 +332,7 @@ bool AudioWriteStream::isOpen() const {
 }
 
 Expected<bool, AudioError> AudioWriteStream::open(
-    const std::wstring& filePath,
+    const std::filesystem::path& filePath,
     FileFormat format,
     int sampleRateHz,
     int channelCount,
@@ -390,6 +344,7 @@ Expected<bool, AudioError> AudioWriteStream::open(
         return makeUnexpected(AudioError{"Stream already open", 0});
     }
 
+#ifdef _WIN32
     HANDLE hFile = CreateFileW(
         filePath.c_str(), GENERIC_WRITE | GENERIC_READ, 0, nullptr,
         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr
@@ -399,6 +354,11 @@ Expected<bool, AudioError> AudioWriteStream::open(
             "Cannot create output file", static_cast<int>(GetLastError())
         });
     }
+#else
+    // TODO: Portable implementation for Linux/macOS
+    return makeUnexpected(AudioError{"AudioWriteStream not yet implemented on this platform", 0});
+#endif
+    
     m_impl->fileHandle  = hFile;
     m_impl->sampleRate  = sampleRateHz;
     m_impl->channels    = channelCount;

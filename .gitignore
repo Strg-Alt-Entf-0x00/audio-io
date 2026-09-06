@@ -6,8 +6,11 @@ out/
 # Log files
 logs/
 
+# Internal development documentation
+.docs/
+
 # Backup files
-tools/backup/backups/
+tools/backup/
 
 # CMake generated files
 CMakeCache.txt

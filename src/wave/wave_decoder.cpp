@@ -1,20 +1,18 @@
 // wave_decoder.cpp - WAV/WAVE file decoder implementation
 // Part of audio-io-1.0.0
-// Windows-native, C++20
+// Cross-platform, C++20
 
 #include "wave_decoder.h"
-#include <cstring>
-
-#include <immintrin.h>
-
 #include "../io/file_reader.h"
+#include <cstring>
+#include <immintrin.h>
 
 namespace audio_io {
 namespace wave {
 
-// Read entire file into memory using Windows API
-Expected<std::vector<uint8_t>, AudioError> WaveDecoder::readEntireFile(const wchar_t* filePathUtf16) {
-    return io::FileReader::readEntireFile(filePathUtf16);
+// Read entire file into memory using portable I/O
+Expected<std::vector<uint8_t>, AudioError> WaveDecoder::readEntireFile(const std::filesystem::path& filePath) {
+    return io::readEntireFile(filePath);
 }
 
 // Find chunk in WAVE file
@@ -130,9 +128,9 @@ Expected<AudioFormat, AudioError> WaveDecoder::parseFmtChunk(
 }
 
 // Read format only (fast)
-Expected<AudioFormat, AudioError> WaveDecoder::readFormat(const wchar_t* filePathUtf16) {
+Expected<AudioFormat, AudioError> WaveDecoder::readFormat(const std::filesystem::path& filePath) {
     // Read entire file (we need to parse chunks anyway)
-    auto fileDataResult = readEntireFile(filePathUtf16);
+    auto fileDataResult = readEntireFile(filePath);
     if (!fileDataResult) {
         return makeUnexpected(fileDataResult.error());
     }
@@ -303,9 +301,9 @@ void WaveDecoder::convertFloat64ToFloat(const uint8_t* input, float* output, siz
 }
 
 // Decode entire WAV file
-Expected<AudioData, AudioError> WaveDecoder::decode(const wchar_t* filePathUtf16) {
+Expected<AudioData, AudioError> WaveDecoder::decode(const std::filesystem::path& filePath) {
     // Read entire file once
-    auto fileDataResult = readEntireFile(filePathUtf16);
+    auto fileDataResult = readEntireFile(filePath);
     if (!fileDataResult) {
         return makeUnexpected(fileDataResult.error());
     }

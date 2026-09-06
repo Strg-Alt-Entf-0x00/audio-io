@@ -14,19 +14,25 @@ message(STATUS "========================================")
 message(STATUS "Version:        ${PROJECT_VERSION}")
 message(STATUS "Build Type:     ${CMAKE_BUILD_TYPE}")
 message(STATUS "C++ Standard:   C++${CMAKE_CXX_STANDARD}")
+message(STATUS "Platform:       ${CMAKE_SYSTEM_NAME}")
 if(MSVC)
     message(STATUS "Compiler:       MSVC ${MSVC_VERSION}")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(STATUS "Compiler:       Clang ${CMAKE_CXX_COMPILER_VERSION}")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+    message(STATUS "Compiler:       GCC ${CMAKE_CXX_COMPILER_VERSION}")
 else()
     message(STATUS "Compiler:       ${CMAKE_CXX_COMPILER_ID}")
 endif()
 message(STATUS "Codecs:         WAV, MP3 (decode + encode)")
 message(STATUS "Features:       Resampling (Kaiser-Sinc), Channel Mix")
-message(STATUS "Metadata:       ID3v2 (MP3), RIFF INFO (WAV), Cover Art")
+message(STATUS "Metadata:       ID3v2 (MP3), RIFF INFO (WAV)")
 message(STATUS "========================================")
 message(STATUS "")
 
-# Windows-specific flags
+# Platform-specific compiler flags
 if(MSVC)
+    # Windows/MSVC
     add_compile_options(
         /W4                     # Warning level 4
         /permissive-            # Standards conformance
@@ -38,6 +44,16 @@ if(MSVC)
     )
     add_link_options(
         $<$<CONFIG:Release>:/LTCG>   # Link-time code generation
+    )
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+    # Linux/macOS with Clang or GCC
+    add_compile_options(
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wno-unknown-pragmas
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:Release>:-march=native>
     )
 endif()
 
@@ -54,7 +70,16 @@ add_library(audio-io SHARED
     src/audio_reader.cpp
     src/audio_writer.cpp
     src/audio_stream.cpp
+    
+    # Platform-independent I/O
+    src/io/file_reader.h
     src/io/file_reader.cpp
+    src/io/file_writer.h
+    src/io/file_writer.cpp
+    src/io/std_file_reader.h
+    src/io/std_file_reader.cpp
+    src/io/std_file_writer.h
+    src/io/std_file_writer.cpp
     
     # Core DSP
     src/resampler/sinc_resampler.h
@@ -91,6 +116,16 @@ add_library(audio-io SHARED
     src/mp3/encoder/tabs_data.h
 )
 
+# Windows-optimized I/O (optional, Windows only)
+if(WIN32)
+    target_sources(audio-io PRIVATE
+        src/io/win32_file_reader.h
+        src/io/win32_file_reader.cpp
+        src/io/win32_file_writer.h
+        src/io/win32_file_writer.cpp
+    )
+endif()
+
 target_include_directories(audio-io
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -99,11 +134,16 @@ target_include_directories(audio-io
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-# Windows libraries
-target_link_libraries(audio-io
-    PRIVATE
-        kernel32    # CreateFileW, ReadFile, etc.
-)
+# Platform-specific libraries
+if(WIN32)
+    target_link_libraries(audio-io PRIVATE kernel32)  # CreateFileW, ReadFile, etc.
+else()
+    # Linux/macOS: Use pthread for threading if needed
+    find_package(Threads)
+    if(Threads_FOUND)
+        target_link_libraries(audio-io PRIVATE Threads::Threads)
+    endif()
+endif()
 
 # Export symbols (PROFESSIONAL WAY)
 target_compile_definitions(audio-io
@@ -111,7 +151,7 @@ target_compile_definitions(audio-io
         AUDIO_IO_BUILDING_DLL
 )
 
-# Install rules
+# Install rules (namespaced target: audio-io::audio-io)
 install(TARGETS audio-io
     EXPORT audio-io-targets
     RUNTIME DESTINATION bin
@@ -155,13 +195,19 @@ install(FILES
 option(AUDIO_IO_BUILD_TESTS "Build audio-io tests" ${PROJECT_IS_TOP_LEVEL})
 
 if(AUDIO_IO_BUILD_TESTS)
+    message(STATUS "Building tests: ENABLED")
     add_subdirectory(tests)
+else()
+    message(STATUS "Building tests: DISABLED (not top-level project)")
 endif()
 
 # Optional: Build CLI tools (auto-disabled when used as subdirectory/FetchContent)
 option(AUDIO_IO_BUILD_TOOLS "Build audio-io CLI tools" ${PROJECT_IS_TOP_LEVEL})
 
 if(AUDIO_IO_BUILD_TOOLS)
+    message(STATUS "Building tools: ENABLED")
     add_subdirectory(tools)
+else()
+    message(STATUS "Building tools: DISABLED (not top-level project)")
 endif()
 

@@ -1,6 +1,6 @@
 // wave_decoder.h - WAV/WAVE file decoder (internal)
 // Part of audio-io-1.0.0
-// Windows-native, C++20
+// Cross-platform, C++20
 // Supports: PCM (8/16/24/32-bit int, 32/64-bit float), all samplerates, all channels
 
 #pragma once
@@ -8,8 +8,8 @@
 #include "audio_io/audio_format.h"
 #include "audio_io/audio_reader.h"
 #include "audio_io/expected.h"
-#include <windows.h>
 #include <cstdint>
+#include <filesystem>
 
 namespace audio_io {
 namespace wave {
@@ -73,14 +73,14 @@ public:
                    const char* chunkId, size_t* offsetOut, size_t* sizeOut);
     
     // Read entire WAV file
-    Expected<AudioData, AudioError> decode(const wchar_t* filePathUtf16);
+    Expected<AudioData, AudioError> decode(const std::filesystem::path& filePath);
     
     // Read only format information (fast)
-    Expected<AudioFormat, AudioError> readFormat(const wchar_t* filePathUtf16);
+    Expected<AudioFormat, AudioError> readFormat(const std::filesystem::path& filePath);
     
 private:
     // File reading
-    Expected<std::vector<uint8_t>, AudioError> readEntireFile(const wchar_t* filePathUtf16);
+    Expected<std::vector<uint8_t>, AudioError> readEntireFile(const std::filesystem::path& filePath);
     
     // Format parsing
     Expected<AudioFormat, AudioError> parseFmtChunk(

@@ -1,6 +1,6 @@
 // riff_metadata_reader.h - RIFF/WAV Metadata Reader
 // Part of audio-io-1.0.0
-// Windows-native, C++20
+// Cross-platform, C++20
 // 
 // Reads metadata from WAV files (RIFF INFO chunks, BWF metadata)
 // Supports: INAM (Title), IART (Artist), IPRD (Album), IGNR (Genre), etc.
@@ -10,6 +10,7 @@
 #include "audio_io/audio_metadata.h"
 #include <cstdint>
 #include <optional>
+#include <filesystem>
 
 namespace audio_io {
 namespace metadata {
@@ -17,10 +18,7 @@ namespace metadata {
 class RiffMetadataReader {
 public:
     // Read RIFF metadata from file
-    static std::optional<AudioMetadata> readFromFile(const wchar_t* filePathUtf16);
-    static std::optional<AudioMetadata> readFromFile(const std::wstring& filePath) {
-        return readFromFile(filePath.c_str());
-    }
+    static std::optional<AudioMetadata> readFromFile(const std::filesystem::path& filePath);
     
     // Read RIFF metadata from memory buffer
     static std::optional<AudioMetadata> readFromMemory(const uint8_t* data, size_t dataSize);

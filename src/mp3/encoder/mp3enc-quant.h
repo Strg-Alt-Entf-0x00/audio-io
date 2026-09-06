@@ -1,4 +1,9 @@
 #pragma once
+
+#ifdef _MSC_VER
+#pragma warning(disable: 4996) // Disable 'fopen' unsafe warnings
+#endif
+
 // mp3enc-quant.h
 // ISO 11172-3 Layer III quantization and nested iteration loops.
 

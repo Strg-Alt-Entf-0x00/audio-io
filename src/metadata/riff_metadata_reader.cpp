@@ -1,8 +1,9 @@
 // riff_metadata_reader.cpp - RIFF/WAV Metadata Reader Implementation
 // Part of audio-io-1.0.0
+// Cross-platform, C++20
 
 #include "riff_metadata_reader.h"
-#include <windows.h>
+#include "../io/file_reader.h"
 #include <cstring>
 
 namespace audio_io {
@@ -251,36 +252,29 @@ std::optional<AudioMetadata> RiffMetadataReader::readFromMemory(const uint8_t* d
 // ===================================================================
 // Read from File
 // ===================================================================
+// ===================================================================
+// Read from File
+// ===================================================================
 
-std::optional<AudioMetadata> RiffMetadataReader::readFromFile(const wchar_t* filePathUtf16) {
-    // Open file
-    HANDLE fileHandle = CreateFileW(
-        filePathUtf16,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr
-    );
+std::optional<AudioMetadata> RiffMetadataReader::readFromFile(const std::filesystem::path& filePath) {
+    // Read file using portable I/O
+    auto fileDataResult = io::readEntireFile(filePath);
     
-    if (fileHandle == INVALID_HANDLE_VALUE) {
+    if (!fileDataResult) {
         return std::nullopt;
     }
     
-    // Read first 64KB (should contain all metadata chunks)
-    constexpr DWORD READ_SIZE = 65536;
-    std::vector<uint8_t> buffer(READ_SIZE);
+    const auto& fileData = *fileDataResult;
     
-    DWORD bytesRead = 0;
-    BOOL success = ReadFile(fileHandle, buffer.data(), READ_SIZE, &bytesRead, nullptr);
-    CloseHandle(fileHandle);
+    // Read only first 64KB (should contain all metadata chunks)
+    constexpr size_t READ_SIZE = 65536;
+    size_t dataSize = (fileData.size() < READ_SIZE) ? fileData.size() : READ_SIZE;
     
-    if (!success || bytesRead < 12) {
+    if (dataSize < 12) {
         return std::nullopt;
     }
     
-    return readFromMemory(buffer.data(), bytesRead);
+    return readFromMemory(fileData.data(), dataSize);
 }
 
 } // namespace metadata

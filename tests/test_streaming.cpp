@@ -496,7 +496,7 @@ void test_writestream_wav(TestResults& results) {
 
     // Write in chunks
     AudioWriteStream ws;
-    auto openResult = ws.open(tmpFile, FileFormat::Wave, sampleRate, channels, 16);
+    auto openResult = ws.open(std::filesystem::path{tmpFile}, FileFormat::Wave, sampleRate, channels, 16);
     if (!openResult) {
         results.fail(name, openResult.error().message.c_str());
         return;

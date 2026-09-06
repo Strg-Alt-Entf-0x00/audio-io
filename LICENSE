@@ -1,59 +1,21 @@
-Custom Source-Available License
-================================
+MIT License
 
-Audio-IO Library v2.0.0
 Copyright (c) 2026 Strg-Alt-Entf-0x00
-All Rights Reserved.
 
-PERMITTED USE (Free of Charge)
--------------------------------
-This software may be freely used for:
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-✓ Personal, non-commercial projects
-✓ Educational and academic purposes
-✓ Open source projects (non-commercial)
-✓ Research and development
-✓ Evaluation and testing
-✓ Hobby and learning projects
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-PROHIBITED WITHOUT COMMERCIAL LICENSE
---------------------------------------
-The following uses require a separate commercial license agreement:
-
-✗ Use in commercial products or services
-✗ Use in revenue-generating applications
-✗ Distribution as part of commercial software
-✗ Use by for-profit organizations
-✗ Integration into proprietary commercial systems
-
-COMMERCIAL LICENSING
---------------------
-For commercial use, enterprise licensing, or custom arrangements:
-Please contact via GitHub: https://github.com/Strg-Alt-Entf-0x00
-
-Flexible licensing terms available for businesses and commercial projects.
-
-TERMS AND CONDITIONS
---------------------
-1. Attribution: You must provide appropriate credit to the author
-2. No Warranty: This software is provided "AS IS" without warranty
-3. Liability: The author is not liable for any damages
-4. Modifications: Personal modifications are allowed for permitted uses
-5. Redistribution: You may share this software with these license terms intact
-
-DEFINITION OF COMMERCIAL USE
------------------------------
-"Commercial use" means any use that is primarily intended for or directed 
-toward commercial advantage or monetary compensation, including:
-- Selling products or services that use this software
-- Using this software in a business environment
-- Providing software-as-a-service using this software
-- Internal business tools that generate revenue
-
-If you're unsure whether your use case requires a commercial license,
-please contact us - we're happy to clarify!
-
----
-This is a custom source-available license. The source code is publicly 
-available for transparency, learning, and non-commercial use, while 
-commercial rights are reserved.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

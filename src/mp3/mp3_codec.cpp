@@ -20,9 +20,9 @@
 namespace audio_io {
 namespace mp3 {
 
-// Read entire file into memory using Windows API
-Expected<std::vector<uint8_t>, AudioError> Mp3Codec::readEntireFile(const wchar_t* filePathUtf16) {
-    return io::FileReader::readEntireFile(filePathUtf16);
+// Read entire file into memory using portable I/O
+Expected<std::vector<uint8_t>, AudioError> Mp3Codec::readEntireFile(const std::filesystem::path& filePath) {
+    return io::readEntireFile(filePath);
 }
 
 // Skip ID3v2 tag if present
@@ -55,9 +55,9 @@ uint32_t Mp3Codec::parseId3v2Size(const uint8_t* sizeBytes) {
 }
 
 // Read format only (fast - first frame)
-Expected<AudioFormat, AudioError> Mp3Codec::readFormat(const wchar_t* filePathUtf16) {
+Expected<AudioFormat, AudioError> Mp3Codec::readFormat(const std::filesystem::path& filePath) {
     // Read entire file
-    auto fileDataResult = readEntireFile(filePathUtf16);
+    auto fileDataResult = readEntireFile(filePath);
     if (!fileDataResult) {
         return makeUnexpected(fileDataResult.error());
     }
@@ -109,9 +109,9 @@ Expected<AudioFormat, AudioError> Mp3Codec::readFormat(const wchar_t* filePathUt
 }
 
 // Decode entire MP3 file
-Expected<AudioData, AudioError> Mp3Codec::decode(const wchar_t* filePathUtf16) {
+Expected<AudioData, AudioError> Mp3Codec::decode(const std::filesystem::path& filePath) {
     // Read entire file
-    auto fileDataResult = readEntireFile(filePathUtf16);
+    auto fileDataResult = readEntireFile(filePath);
     if (!fileDataResult) {
         return makeUnexpected(fileDataResult.error());
     }

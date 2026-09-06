@@ -1,6 +1,6 @@
 // mp3_codec.h - MPEG Layer 3 audio codec (encode + decode)
 // Part of audio-io-1.0.0
-// Windows-native, C++20
+// Cross-platform, C++20
 //
 // Encodes and decodes MPEG-1/2/2.5 Layer III audio (ISO/IEC 11172-3, ISO/IEC 13818-3)
 // Encoding: Supports MPEG-1 Layer III at 128-320 kbps, 32/44.1/48 kHz
@@ -11,9 +11,9 @@
 #include "audio_io/audio_format.h"
 #include "audio_io/audio_reader.h"
 #include "audio_io/expected.h"
-#include <windows.h>
 #include <cstdint>
 #include <vector>
+#include <filesystem>
 
 namespace audio_io {
 namespace mp3 {
@@ -55,10 +55,10 @@ public:
     
     // DECODING
     // Read entire MP3 file and decode to PCM
-    Expected<AudioData, AudioError> decode(const wchar_t* filePathUtf16);
+    Expected<AudioData, AudioError> decode(const std::filesystem::path& filePath);
     
     // Read only format information (fast - reads first frame only)
-    Expected<AudioFormat, AudioError> readFormat(const wchar_t* filePathUtf16);
+    Expected<AudioFormat, AudioError> readFormat(const std::filesystem::path& filePath);
     
     // ENCODING
     // Encode PCM audio data to MP3 format
@@ -79,7 +79,7 @@ public:
     
 private:
     // File reading
-    Expected<std::vector<uint8_t>, AudioError> readEntireFile(const wchar_t* filePathUtf16);
+    Expected<std::vector<uint8_t>, AudioError> readEntireFile(const std::filesystem::path& filePath);
     
     // ID3v2 tag handling
     size_t skipId3v2Tag(const uint8_t* fileData, size_t fileSize);

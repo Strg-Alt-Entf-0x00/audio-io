@@ -1,4 +1,9 @@
 #pragma once
+
+#ifdef _MSC_VER
+#pragma warning(disable: 4996) // Disable 'getenv' unsafe warnings
+#endif
+
 // mp3enc-psy.h
 // Psychoacoustic Model 2 for MPEG-1 Audio Layer III.
 //

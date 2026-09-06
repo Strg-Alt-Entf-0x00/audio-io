@@ -1,6 +1,6 @@
 // audio_writer.h - Audio file writing and encoding API
 // Part of audio-io-1.0.0
-// Windows-native, C++20
+// Cross-platform, C++20
 
 #pragma once
 
@@ -11,6 +11,7 @@
 #include "export.h"
 #include <vector>
 #include <cstdint>
+#include <filesystem>
 
 namespace audio_io {
 
@@ -83,11 +84,36 @@ public:
     // If metadata is provided it is embedded natively in the output file.
     // quality: For MP3 = bitrate in kbps; For WAV = bit depth (16 or 32)
     Expected<bool, AudioError> writeFile(
-        const wchar_t* filePathUtf16,
+        const std::filesystem::path& filePath,
         const AudioData& audioData,
         int quality = 192,
         const AudioMetadata* metadata = nullptr
     );
+
+    Expected<bool, AudioError> writeFile(
+        const std::string& utf8Path,
+        const AudioData& audioData,
+        int quality = 192,
+        const AudioMetadata* metadata = nullptr
+    ) {
+        return writeFile(std::filesystem::path{utf8Path}, audioData, quality, metadata);
+    }
+
+    Expected<bool, AudioError> writeToFile(
+        const std::filesystem::path& filePath,
+        const std::vector<uint8_t>& fileData
+    );
+
+    // Windows compatibility: wchar_t* overloads (optional, for legacy code)
+#ifdef _WIN32
+    Expected<bool, AudioError> writeFile(
+        const wchar_t* filePathUtf16,
+        const AudioData& audioData,
+        int quality = 192,
+        const AudioMetadata* metadata = nullptr
+    ) {
+        return writeFile(std::filesystem::path{filePathUtf16}, audioData, quality, metadata);
+    }
 
     Expected<bool, AudioError> writeFile(
         const std::wstring& filePath,
@@ -95,12 +121,16 @@ public:
         int quality = 192,
         const AudioMetadata* metadata = nullptr
     ) {
-        return writeFile(filePath.c_str(), audioData, quality, metadata);
+        return writeFile(std::filesystem::path{filePath}, audioData, quality, metadata);
     }
+
     Expected<bool, AudioError> writeToFile(
         const std::wstring& filePath,
         const std::vector<uint8_t>& fileData
-    );
+    ) {
+        return writeToFile(std::filesystem::path{filePath}, fileData);
+    }
+#endif
 };
 
 // ============================================================================
@@ -125,13 +155,27 @@ public:
     //   - For WAV: 16, 24, or 32
     //   - For MP3: Target bitrate in kbps (e.g. 128, 192, 256, 320)
     Expected<bool, AudioError> open(
-        const std::wstring& filePath,
+        const std::filesystem::path& filePath,
         FileFormat format,
         int sampleRateHz,
         int channelCount,
         int bitDepth_or_bitrate,
         const AudioMetadata* metadata = nullptr
     );
+
+    // Windows compatibility
+#ifdef _WIN32
+    Expected<bool, AudioError> open(
+        const std::wstring& filePath,
+        FileFormat format,
+        int sampleRateHz,
+        int channelCount,
+        int bitDepth_or_bitrate,
+        const AudioMetadata* metadata = nullptr
+    ) {
+        return open(std::filesystem::path{filePath}, format, sampleRateHz, channelCount, bitDepth_or_bitrate, metadata);
+    }
+#endif
     
     // Write a chunk of PCM samples
     Expected<bool, AudioError> writeChunk(const float* pcmSamples, size_t sampleFrameCount);

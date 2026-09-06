@@ -1,9 +1,14 @@
 // id3v2_reader.cpp - ID3v2 Tag Reader Implementation
 // Part of audio-io-1.0.0
+// Cross-platform, C++20
 
 #include "id3v2_reader.h"
-#include <windows.h>
+#include "../io/file_reader.h"
 #include <cstring>
+
+#ifdef _WIN32
+#include <windows.h>  // For WideCharToMultiByte in UTF-16 conversion
+#endif
 
 namespace audio_io {
 namespace metadata {
@@ -322,35 +327,21 @@ std::optional<AudioMetadata> Id3v2Reader::readFromMemory(const uint8_t* data, si
 // Read from File
 // ===================================================================
 
-std::optional<AudioMetadata> Id3v2Reader::readFromFile(const wchar_t* filePathUtf16) {
-    // Open file
-    HANDLE fileHandle = CreateFileW(
-        filePathUtf16,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr
-    );
+std::optional<AudioMetadata> Id3v2Reader::readFromFile(const std::filesystem::path& filePath) {
+    // Read file using portable I/O
+    auto fileDataResult = io::readEntireFile(filePath);
     
-    if (fileHandle == INVALID_HANDLE_VALUE) {
+    if (!fileDataResult) {
         return std::nullopt;
     }
     
-    // Read first 64KB (enough for most ID3 tags)
-    constexpr DWORD READ_SIZE = 65536;
-    std::vector<uint8_t> buffer(READ_SIZE);
+    const auto& fileData = *fileDataResult;
     
-    DWORD bytesRead = 0;
-    BOOL success = ReadFile(fileHandle, buffer.data(), READ_SIZE, &bytesRead, nullptr);
-    CloseHandle(fileHandle);
+    // Read only first 64KB (enough for most ID3 tags)
+    constexpr size_t READ_SIZE = 65536;
+    size_t dataSize = (fileData.size() < READ_SIZE) ? fileData.size() : READ_SIZE;
     
-    if (!success || bytesRead < ID3V2_HEADER_SIZE) {
-        return std::nullopt;
-    }
-    
-    return readFromMemory(buffer.data(), bytesRead);
+    return readFromMemory(fileData.data(), dataSize);
 }
 
 } // namespace metadata

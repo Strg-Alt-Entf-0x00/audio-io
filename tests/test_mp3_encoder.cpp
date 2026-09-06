@@ -5,9 +5,10 @@
 #include "audio_io/audio_reader.h"
 #include "audio_io/audio_writer.h"
 #include <iostream>
-#include <windows.h>
+#include <filesystem>
 
 using namespace audio_io;
+namespace fs = std::filesystem;
 
 // Test result tracking
 struct TestResults {
@@ -36,22 +37,6 @@ struct TestResults {
         std::cout << "========================================\n";
     }
 };
-
-// Helper: Write bytes to file
-bool writeBytesToFile(const wchar_t* path, const std::vector<uint8_t>& data) {
-    HANDLE hFile = CreateFileW(path, GENERIC_WRITE, 0, nullptr, 
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-    
-    DWORD bytesWritten;
-    bool success = WriteFile(hFile, data.data(), static_cast<DWORD>(data.size()), 
-                            &bytesWritten, nullptr);
-    CloseHandle(hFile);
-    
-    return success && bytesWritten == data.size();
-}
 
 // Test 1: Encode synthetic sine wave to MP3
 void test_encode_sine_wave(TestResults& results) {
@@ -107,9 +92,6 @@ void test_encode_sine_wave(TestResults& results) {
         results.fail("Encode sine wave to MP3", "No valid MP3 frame sync found");
         return;
     }
-    
-    // Write to file for manual inspection
-    writeBytesToFile(L"test_output_sine_320kbps.mp3", mp3Data);
     
     results.pass("Encode sine wave to MP3");
 }

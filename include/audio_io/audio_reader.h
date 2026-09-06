@@ -1,6 +1,6 @@
 // audio_reader.h - Main audio file reading API
 // Part of audio-io-1.0.0
-// Windows-native, C++20
+// Cross-platform, C++20
 
 #pragma once
 
@@ -11,6 +11,7 @@
 #include <memory>
 #include <vector>
 #include <string>
+#include <filesystem>
 
 namespace audio_io {
 
@@ -56,35 +57,64 @@ public:
     // Read entire audio file into memory.
     // Applies channel conversion and resampling if requested via opts.
     // Returns audio data or error.
-    Expected<AudioData, AudioError> readFile(const wchar_t* filePathUtf16,
+    // Accepts: std::filesystem::path, std::string (UTF-8), const char* (UTF-8)
+    Expected<AudioData, AudioError> readFile(const std::filesystem::path& filePath,
                                               const ReadOptions& opts = ReadOptions{});
-    Expected<AudioData, AudioError> readFile(const std::wstring& filePath,
+    Expected<AudioData, AudioError> readFile(const std::string& utf8Path,
                                               const ReadOptions& opts = ReadOptions{}) {
-        return readFile(filePath.c_str(), opts);
+        return readFile(std::filesystem::path{utf8Path}, opts);
+    }
+    Expected<AudioData, AudioError> readFile(const char* utf8Path,
+                                              const ReadOptions& opts = ReadOptions{}) {
+        return readFile(std::filesystem::path{utf8Path}, opts);
     }
 
     // Get audio format without loading samples (fast metadata read)
-    Expected<AudioFormat, AudioError> readFormat(const wchar_t* filePathUtf16);
-    Expected<AudioFormat, AudioError> readFormat(const std::wstring& filePath) {
-        return readFormat(filePath.c_str());
+    Expected<AudioFormat, AudioError> readFormat(const std::filesystem::path& filePath);
+    Expected<AudioFormat, AudioError> readFormat(const std::string& utf8Path) {
+        return readFormat(std::filesystem::path{utf8Path});
     }
 
     // Read metadata tags (ID3v2 for MP3, RIFF INFO for WAV)
-    Expected<AudioMetadata, AudioError> readMetadata(const wchar_t* filePathUtf16);
-    Expected<AudioMetadata, AudioError> readMetadata(const std::wstring& filePath) {
-        return readMetadata(filePath.c_str());
+    Expected<AudioMetadata, AudioError> readMetadata(const std::filesystem::path& filePath);
+    Expected<AudioMetadata, AudioError> readMetadata(const std::string& utf8Path) {
+        return readMetadata(std::filesystem::path{utf8Path});
     }
+
+    // Windows compatibility: wchar_t* overloads (optional, for legacy code)
+#ifdef _WIN32
+    Expected<AudioData, AudioError> readFile(const wchar_t* filePathUtf16,
+                                              const ReadOptions& opts = ReadOptions{}) {
+        return readFile(std::filesystem::path{filePathUtf16}, opts);
+    }
+    Expected<AudioData, AudioError> readFile(const std::wstring& filePath,
+                                              const ReadOptions& opts = ReadOptions{}) {
+        return readFile(std::filesystem::path{filePath}, opts);
+    }
+    Expected<AudioFormat, AudioError> readFormat(const wchar_t* filePathUtf16) {
+        return readFormat(std::filesystem::path{filePathUtf16});
+    }
+    Expected<AudioFormat, AudioError> readFormat(const std::wstring& filePath) {
+        return readFormat(std::filesystem::path{filePath});
+    }
+    Expected<AudioMetadata, AudioError> readMetadata(const wchar_t* filePathUtf16) {
+        return readMetadata(std::filesystem::path{filePathUtf16});
+    }
+    Expected<AudioMetadata, AudioError> readMetadata(const std::wstring& filePath) {
+        return readMetadata(std::filesystem::path{filePath});
+    }
+#endif
 
 private:
     // Format detection
-    FileFormat detectFileFormat(const wchar_t* filePathUtf16);
+    FileFormat detectFileFormat(const std::filesystem::path& filePath);
 
     // Format-specific readers (return native format, no conversion)
-    Expected<AudioData, AudioError> readWaveFile(const wchar_t* filePathUtf16);
-    Expected<AudioData, AudioError> readMp3File(const wchar_t* filePathUtf16);
+    Expected<AudioData, AudioError> readWaveFile(const std::filesystem::path& filePath);
+    Expected<AudioData, AudioError> readMp3File(const std::filesystem::path& filePath);
 
-    Expected<AudioFormat, AudioError> readWaveFormat(const wchar_t* filePathUtf16);
-    Expected<AudioFormat, AudioError> readMp3Format(const wchar_t* filePathUtf16);
+    Expected<AudioFormat, AudioError> readWaveFormat(const std::filesystem::path& filePath);
+    Expected<AudioFormat, AudioError> readMp3Format(const std::filesystem::path& filePath);
 
     // Apply ReadOptions (channel conversion + resampling) to decoded audio.
     // Modifies audioData in-place.

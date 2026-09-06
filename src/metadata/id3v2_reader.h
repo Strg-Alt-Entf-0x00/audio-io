@@ -1,6 +1,6 @@
 // id3v2_reader.h - ID3v2 Tag Reader
 // Part of audio-io-1.0.0
-// Windows-native, C++20
+// Cross-platform, C++20
 // 
 // Reads ID3v2.3 and ID3v2.4 tags from MP3 files
 // Supports: TIT2 (Title), TPE1 (Artist), TALB (Album), TCON (Genre), APIC (Cover Art)
@@ -10,6 +10,7 @@
 #include "audio_io/audio_metadata.h"
 #include <cstdint>
 #include <optional>
+#include <filesystem>
 
 namespace audio_io {
 namespace metadata {
@@ -17,10 +18,7 @@ namespace metadata {
 class Id3v2Reader {
 public:
     // Read ID3v2 tags from file
-    static std::optional<AudioMetadata> readFromFile(const wchar_t* filePathUtf16);
-    static std::optional<AudioMetadata> readFromFile(const std::wstring& filePath) {
-        return readFromFile(filePath.c_str());
-    }
+    static std::optional<AudioMetadata> readFromFile(const std::filesystem::path& filePath);
     
     // Read ID3v2 tags from memory buffer
     static std::optional<AudioMetadata> readFromMemory(const uint8_t* data, size_t dataSize);

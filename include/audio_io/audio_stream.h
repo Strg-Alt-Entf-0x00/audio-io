@@ -1,6 +1,6 @@
 // audio_stream.h - Streaming audio decoder for large files
 // Part of audio-io-1.0.0
-// Windows-native, C++20
+// Cross-platform, C++20
 //
 // Supports streaming decode of large audio files (> 1GB)
 // Minimal RAM usage through chunk-based decoding
@@ -14,6 +14,7 @@
 #include "export.h"
 #include <memory>
 #include <cstdint>
+#include <filesystem>
 
 namespace audio_io {
 
@@ -46,12 +47,24 @@ public:
     
     // Open audio file for streaming
     // Does NOT decode entire file - only reads header/format
-    Expected<bool, AudioError> open(const wchar_t* filePathUtf16, 
+    Expected<bool, AudioError> open(const std::filesystem::path& filePath, 
                                     const AudioStreamConfig& config = AudioStreamConfig{});
+    Expected<bool, AudioError> open(const std::string& utf8Path,
+                                    const AudioStreamConfig& config = AudioStreamConfig{}) {
+        return open(std::filesystem::path{utf8Path}, config);
+    }
+
+    // Windows compatibility: wchar_t* overloads (optional, for legacy code)
+#ifdef _WIN32
+    Expected<bool, AudioError> open(const wchar_t* filePathUtf16, 
+                                    const AudioStreamConfig& config = AudioStreamConfig{}) {
+        return open(std::filesystem::path{filePathUtf16}, config);
+    }
     Expected<bool, AudioError> open(const std::wstring& filePath,
                                     const AudioStreamConfig& config = AudioStreamConfig{}) {
-        return open(filePath.c_str(), config);
+        return open(std::filesystem::path{filePath}, config);
     }
+#endif
     
     // Read next chunk of audio data
     // Returns samples as interleaved float [-1.0, 1.0]

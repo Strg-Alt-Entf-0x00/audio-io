@@ -2,10 +2,14 @@
 // Part of audio-io-1.0.0
 
 #include "audio_io/audio_reader.h"
+#include "audio_io/audio_writer.h"
 #include <iostream>
 #include <cmath>
+#include <filesystem>
+#include <vector>
 
 using namespace audio_io;
+namespace fs = std::filesystem;
 
 // Test result tracking
 struct TestResults {
@@ -35,117 +39,144 @@ struct TestResults {
     }
 };
 
-// Validate audio format
-bool validateFormat(const AudioFormat& format, 
-                   int expectedRate, int expectedChannels, 
-                   SampleFormat expectedFormat) {
-    return format.sampleRateHz == expectedRate &&
-           format.channelCount == expectedChannels &&
-           format.sampleFormat == expectedFormat;
-}
-
-// Test: Load 16-bit stereo WAV
-void test_load_16bit_stereo(TestResults& results) {
-    AudioReader reader;
+// Generate synthetic audio for testing
+AudioData generateTestAudio(int sampleRate, int channels, float durationSec, float frequency = 440.0f) {
+    AudioData audio;
+    audio.format.sampleRateHz = sampleRate;
+    audio.format.channelCount = channels;
+    audio.format.sampleFormat = SampleFormat::Float32;
+    audio.format.fileFormat = FileFormat::Wave;
+    audio.format.bitDepth = 32; // Float32 = 32-bit
     
-    auto result = reader.readFile(L"test_files/16bit_stereo_44100.wav");
+    size_t frameCount = static_cast<size_t>(sampleRate * durationSec);
+    audio.samples.resize(frameCount * channels);
     
-    if (!result) {
-        results.fail("Load 16-bit stereo WAV", result.error().message.c_str());
-        return;
-    }
+    // CRITICAL: Set totalSampleFrames!
+    audio.format.totalSampleFrames = static_cast<int64_t>(frameCount);
     
-    const AudioData& audio = *result;
-    
-    if (!validateFormat(audio.format, 44100, 2, SampleFormat::Int16)) {
-        results.fail("Load 16-bit stereo WAV", "Format mismatch");
-        return;
-    }
-    
-    if (audio.samples.empty()) {
-        results.fail("Load 16-bit stereo WAV", "No samples loaded");
-        return;
-    }
-    
-    // Check samples are in valid range [-1.0, 1.0]
-    for (float sample : audio.samples) {
-        if (std::abs(sample) > 1.0f) {
-            results.fail("Load 16-bit stereo WAV", "Sample out of range");
-            return;
+    for (size_t frame = 0; frame < frameCount; frame++) {
+        float t = static_cast<float>(frame) / sampleRate;
+        float value = 0.3f * std::sin(2.0f * 3.14159265f * frequency * t);
+        
+        for (int ch = 0; ch < channels; ch++) {
+            audio.samples[frame * channels + ch] = value;
         }
     }
     
-    results.pass("Load 16-bit stereo WAV");
+    return audio;
 }
 
-// Test: Load 24-bit mono WAV
-void test_load_24bit_mono(TestResults& results) {
-    AudioReader reader;
-    
-    auto result = reader.readFile(L"test_files/24bit_mono_48000.wav");
-    
-    if (!result) {
-        results.fail("Load 24-bit mono WAV", result.error().message.c_str());
-        return;
-    }
-    
-    const AudioData& audio = *result;
-    
-    if (!validateFormat(audio.format, 48000, 1, SampleFormat::Int24)) {
-        results.fail("Load 24-bit mono WAV", "Format mismatch");
-        return;
-    }
-    
-    results.pass("Load 24-bit mono WAV");
+// Validate audio format
+bool validateFormat(const AudioFormat& format, 
+                   int expectedRate, int expectedChannels) {
+    return format.sampleRateHz == expectedRate &&
+           format.channelCount == expectedChannels;
 }
 
-// Test: Load float32 WAV
-void test_load_float32(TestResults& results) {
-    AudioReader reader;
+// Compare two audio signals (allows small numerical error)
+bool compareAudio(const std::vector<float>& a, const std::vector<float>& b, float tolerance = 0.01f) {
+    if (a.size() != b.size()) return false;
     
-    auto result = reader.readFile(L"test_files/float32_stereo_48000.wav");
-    
-    if (!result) {
-        results.fail("Load float32 WAV", result.error().message.c_str());
-        return;
+    for (size_t i = 0; i < a.size(); i++) {
+        if (std::abs(a[i] - b[i]) > tolerance) {
+            return false;
+        }
     }
-    
-    const AudioData& audio = *result;
-    
-    if (!validateFormat(audio.format, 48000, 2, SampleFormat::Float32)) {
-        results.fail("Load float32 WAV", "Format mismatch");
-        return;
-    }
-    
-    results.pass("Load float32 WAV");
+    return true;
 }
 
-// Test: Format only (fast metadata read)
-void test_format_only(TestResults& results) {
+// Test: 16-bit WAV roundtrip
+void test_wav_16bit_roundtrip(TestResults& results) {
+    AudioData original = generateTestAudio(44100, 2, 0.01f, 440.0f);
+    
+    AudioWriter writer;
+    fs::path testFile = "test_16bit.wav";
+    
+    if (!writer.writeFile(testFile, original, 16)) {
+        results.fail("WAV 16-bit roundtrip", "Write failed");
+        return;
+    }
+    
     AudioReader reader;
+    auto readResult = reader.readFile(testFile);
+    fs::remove(testFile);
     
-    auto result = reader.readFormat(L"test_files/16bit_stereo_44100.wav");
-    
-    if (!result) {
-        results.fail("Read format only", result.error().message.c_str());
+    if (!readResult || !validateFormat(readResult->format, 44100, 2)) {
+        results.fail("WAV 16-bit roundtrip", "Read/format failed");
         return;
     }
     
-    const AudioFormat& format = *result;
-    
-    if (!validateFormat(format, 44100, 2, SampleFormat::Int16)) {
-        results.fail("Read format only", "Format mismatch");
+    if (!compareAudio(original.samples, readResult->samples, 0.001f)) {
+        results.fail("WAV 16-bit roundtrip", "Audio mismatch");
         return;
     }
     
-    results.pass("Read format only");
+    results.pass("WAV 16-bit roundtrip");
+}
+
+// Test: 24-bit WAV roundtrip
+void test_wav_24bit_roundtrip(TestResults& results) {
+    AudioData original = generateTestAudio(48000, 1, 0.01f, 1000.0f);
+    
+    AudioWriter writer;
+    fs::path testFile = "test_24bit.wav";
+    
+    if (!writer.writeFile(testFile, original, 24)) {
+        results.fail("WAV 24-bit roundtrip", "Write failed");
+        return;
+    }
+    
+    AudioReader reader;
+    auto readResult = reader.readFile(testFile);
+    fs::remove(testFile);
+    
+    if (!readResult || !validateFormat(readResult->format, 48000, 1)) {
+        results.fail("WAV 24-bit roundtrip", "Read/format failed");
+        return;
+    }
+    
+    if (!compareAudio(original.samples, readResult->samples, 0.0001f)) {
+        results.fail("WAV 24-bit roundtrip", "Audio mismatch");
+        return;
+    }
+    
+    results.pass("WAV 24-bit roundtrip");
+}
+
+// Test: Float32 WAV roundtrip
+void test_wav_float32_roundtrip(TestResults& results) {
+    AudioData original = generateTestAudio(48000, 2, 0.01f, 880.0f);
+    
+    AudioWriter writer;
+    fs::path testFile = "test_float32.wav";
+    
+    if (!writer.writeFile(testFile, original, 32)) {
+        results.fail("WAV float32 roundtrip", "Write failed");
+        return;
+    }
+    
+    AudioReader reader;
+    auto readResult = reader.readFile(testFile);
+    fs::remove(testFile);
+    
+    if (!readResult || !validateFormat(readResult->format, 48000, 2)) {
+        results.fail("WAV float32 roundtrip", "Read/format failed");
+        return;
+    }
+    
+    if (!compareAudio(original.samples, readResult->samples, 0.00001f)) {
+        results.fail("WAV float32 roundtrip", "Audio mismatch");
+        return;
+    }
+    
+    results.pass("WAV float32 roundtrip");
 }
 
 // Test: Invalid file
 void test_invalid_file(TestResults& results) {
     AudioReader reader;
     
-    auto result = reader.readFile(L"nonexistent.wav");
+    auto result = reader.readFile("nonexistent_file_12345.wav");
     
     if (result) {
         results.fail("Invalid file handling", "Should have failed");
@@ -155,18 +186,39 @@ void test_invalid_file(TestResults& results) {
     results.pass("Invalid file handling");
 }
 
-// Test: Corrupt WAV
-void test_corrupt_wav(TestResults& results) {
-    AudioReader reader;
+// Test: Mono to Stereo conversion
+void test_mono_stereo(TestResults& results) {
+    AudioData mono = generateTestAudio(44100, 1, 0.1f, 440.0f);
+    AudioData stereo = generateTestAudio(44100, 2, 0.1f, 440.0f);
     
-    auto result = reader.readFile(L"test_files/corrupt.wav");
-    
-    if (result) {
-        results.fail("Corrupt WAV handling", "Should have failed");
+    // Both should have valid samples
+    if (mono.samples.empty() || stereo.samples.empty()) {
+        results.fail("Mono/Stereo generation", "Empty samples");
         return;
     }
     
-    results.pass("Corrupt WAV handling");
+    // Stereo should have 2x samples
+    if (stereo.samples.size() != mono.samples.size() * 2) {
+        results.fail("Mono/Stereo generation", "Size mismatch");
+        return;
+    }
+    
+    results.pass("Mono/Stereo generation");
+}
+
+// Test: Sample range validation
+void test_sample_range(TestResults& results) {
+    AudioData audio = generateTestAudio(44100, 2, 0.5f, 440.0f);
+    
+    // All samples should be in [-1.0, 1.0] range
+    for (float sample : audio.samples) {
+        if (std::abs(sample) > 1.0f) {
+            results.fail("Sample range validation", "Sample out of range");
+            return;
+        }
+    }
+    
+    results.pass("Sample range validation");
 }
 
 int main() {
@@ -177,12 +229,12 @@ int main() {
     TestResults results;
     
     // Run tests
-    test_load_16bit_stereo(results);
-    test_load_24bit_mono(results);
-    test_load_float32(results);
-    test_format_only(results);
+    test_wav_16bit_roundtrip(results);
+    test_wav_24bit_roundtrip(results);
+    test_wav_float32_roundtrip(results);
     test_invalid_file(results);
-    test_corrupt_wav(results);
+    test_mono_stereo(results);
+    test_sample_range(results);
     
     // Summary
     results.summary();

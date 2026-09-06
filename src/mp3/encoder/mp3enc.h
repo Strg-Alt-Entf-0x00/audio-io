@@ -1,4 +1,9 @@
 #pragma once
+
+#ifdef _MSC_VER
+#pragma warning(disable: 4996) // Disable 'fopen' unsafe warnings
+#endif
+
 // mp3enc.h
 // MPEG1 Layer III MP3 encoder, CBR, 32/44.1/48 kHz, mono/stereo.
 //

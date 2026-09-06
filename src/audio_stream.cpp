@@ -1,5 +1,6 @@
 // audio_stream.cpp - Streaming audio decoder implementation
 // Part of audio-io-1.0.0
+// Cross-platform API, Windows-optimized implementation
 
 #include "audio_io/audio_stream.h"
 #include "wave/wave_decoder.h"
@@ -11,10 +12,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <cwctype>
-#include <windows.h>
+#include <cctype>
 #include <vector>
 #include <algorithm>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 
 namespace audio_io {
@@ -303,27 +308,30 @@ AudioStream& AudioStream::operator=(AudioStream&& other) noexcept {
     return *this;
 }
 
-Expected<bool, AudioError> AudioStream::open(const wchar_t* filePathUtf16, const AudioStreamConfig& config) {
+Expected<bool, AudioError> AudioStream::open(const std::filesystem::path& filePath, const AudioStreamConfig& config) {
     // Close any existing stream
     close();
     
     config_ = config;
     
     // Detect file format from extension
-    std::wstring path(filePathUtf16);
-    size_t dotPos = path.find_last_of(L'.');
-    if (dotPos == std::wstring::npos) {
-        return makeUnexpected(AudioError{"Unknown file format (no extension)", 0});
+    std::string ext = filePath.extension().string();
+    if (!ext.empty() && ext[0] == '.') {
+        ext = ext.substr(1);
     }
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     
-    std::wstring ext = path.substr(dotPos + 1);
-    for (auto& c : ext) c = std::towlower(c);
+#ifdef _WIN32
+    // Windows implementation with HANDLE-based streaming
+    std::wstring wpath = filePath.wstring();
+    const wchar_t* filePathUtf16 = wpath.c_str();
     
     // Currently only WAV streaming is supported
-    if (ext == L"wav" || ext == L"wave") {
+    if (ext == "wav" || ext == "wave") {
         // Read WAV format first
         wave::WaveDecoder decoder;
-        auto formatResult = decoder.readFormat(filePathUtf16);
+        auto formatResult = decoder.readFormat(filePath);
         
         if (!formatResult) {
             return makeUnexpected(formatResult.error());
@@ -336,11 +344,24 @@ Expected<bool, AudioError> AudioStream::open(const wchar_t* filePathUtf16, const
         impl_->fileFormat = FileFormat::Wave;
         impl_->wavData.format = format_;
         
-        auto handleResult = io::FileReader::openForStreaming(filePathUtf16);
-        if (!handleResult) {
-            return makeUnexpected(handleResult.error());
+        // Open file handle
+        HANDLE handle = CreateFileW(
+            filePathUtf16,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+            nullptr
+        );
+        
+        if (handle == INVALID_HANDLE_VALUE) {
+            return makeUnexpected(AudioError{
+                "Failed to open file for streaming",
+                static_cast<int>(GetLastError())
+            });
         }
-        impl_->wavData.fileHandle = *handleResult;
+        impl_->wavData.fileHandle = handle;
         
         // Read a small header to find exact data offset using findChunk
         impl_->wavData.dataOffset = 44; // Default fallback
@@ -365,9 +386,9 @@ Expected<bool, AudioError> AudioStream::open(const wchar_t* filePathUtf16, const
         currentPosition_ = 0;
         
         return true;
-    } else if (ext == L"mp3") {
+    } else if (ext == "mp3") {
         mp3::Mp3Codec mp3Decoder;
-        auto formatResult = mp3Decoder.readFormat(filePathUtf16);
+        auto formatResult = mp3Decoder.readFormat(filePath);
         if (!formatResult) {
             return makeUnexpected(formatResult.error());
         }
@@ -378,11 +399,23 @@ Expected<bool, AudioError> AudioStream::open(const wchar_t* filePathUtf16, const
         impl_->fileFormat = FileFormat::Mp3;
         impl_->mp3Data.format = format_;
         
-        auto handleResult = io::FileReader::openForStreaming(filePathUtf16);
-        if (!handleResult) {
-            return makeUnexpected(handleResult.error());
+        HANDLE handle = CreateFileW(
+            filePathUtf16,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+            nullptr
+        );
+        
+        if (handle == INVALID_HANDLE_VALUE) {
+            return makeUnexpected(AudioError{
+                "Failed to open file for streaming",
+                static_cast<int>(GetLastError())
+            });
         }
-        impl_->mp3Data.fileHandle = *handleResult;
+        impl_->mp3Data.fileHandle = handle;
         
         isOpen_ = true;
         isEof_ = false;
@@ -390,6 +423,11 @@ Expected<bool, AudioError> AudioStream::open(const wchar_t* filePathUtf16, const
         
         return true;
     }
+#else
+    // TODO: Implement portable streaming for Linux/macOS
+    // For now, fall back to loading entire file
+    return makeUnexpected(AudioError{"Streaming not yet implemented on this platform", 0});
+#endif
     
     return makeUnexpected(AudioError{"Unsupported file format for streaming", 0});
 }

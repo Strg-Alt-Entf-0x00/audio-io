@@ -1,41 +1,42 @@
 # Audio-IO Library
 
 [![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](https://github.com/Strg-Alt-Entf-0x00/audio-io)
-[![License](https://img.shields.io/badge/license-Proprietary-red.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![C++](https://img.shields.io/badge/C++-20-orange.svg)](https://isocpp.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](https://www.microsoft.com/windows)
-[![Free for Non-Commercial](https://img.shields.io/badge/free-non--commercial-brightgreen.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/Strg-Alt-Entf-0x00/audio-io)
 
-Audio file I/O library for Windows. Read and write WAV and MP3 files with C++20 API and native Windows integration.
+**Cross-platform C++20 audio file I/O library.** Read and write WAV and MP3 files with modern API, optimized backends for each platform.
 
 ## Features
 
-- 🎵 **WAV Support** - Read/Write PCM WAV files (16-bit, 24-bit, 32-bit float)
-- 🎧 **MP3 Encoding** - MPEG-1 Audio Layer III encoding (VBR/CBR, 32-320 kbps)
-- 🎼 **MP3 Decoding** - Native MPEG-1/2/2.5 Layer III decoder
-- 🔄 **Streaming** - Chunk-based AudioStream for large files with low memory usage
-- 🎚️ **Resampling** - AVX2-optimized Sinc resampler (on-the-fly in AudioStream)
-- 📊 **Metadata** - ID3v2 tags (MP3) and RIFF INFO/BEXT chunks (WAV)
-- 🚀 **Modern C++20** - Expected<T,E>, move semantics, no exceptions
-- 🏗️ **DLL Architecture** - Shared library design
-- 💯 **Zero Dependencies** - Pure Windows API and self-contained codecs
+- **WAV Support** - Read/Write PCM WAV files (16-bit, 24-bit, 32-bit float)
+- **MP3 Encoding** - MPEG-1 Audio Layer III encoding (VBR/CBR, 32-320 kbps)
+- **MP3 Decoding** - Native MPEG-1/2/2.5 Layer III decoder
+- **Streaming** - Chunk-based AudioStream for large files with low memory usage
+- **Resampling** - AVX2-optimized Sinc resampler (on-the-fly in AudioStream)
+- **Metadata** - ID3v2 tags (MP3) and RIFF INFO/BEXT chunks (WAV)
+- **Modern C++20** - Expected<T,E>, std::filesystem::path, move semantics, no exceptions
+- **Cross-Platform** - Optimized platform-specific backends (Win32 API on Windows, std::fstream on Linux/macOS)
+- **Zero External Dependencies** - Self-contained codecs and portable file I/O
 
 ## Requirements
 
-- **CMake**: 3.20 or higher
+- **CMake**: 3.21 or higher
 - **Compiler**: C++20 support required
-  - MSVC 2019 16.11+ (Visual Studio 2019)
-  - MSVC 2022 (recommended)
-- **Platform**: Windows 10 or higher
-- **Windows SDK**: 10.0 or higher
+  - **Windows**: MSVC 2019 16.11+ or MSVC 2022 (recommended)
+  - **Linux**: GCC 10+ or Clang 12+
+  - **macOS**: Clang 12+ (Xcode 12.5+)
+- **Platform**: Windows 10+, Linux (kernel 4.0+), macOS 10.15+
 
-### Dependencies
-- `kernel32.lib` - File I/O (CreateFileW, ReadFile, WriteFile)
+### Platform-Specific Notes
+- **Windows**: Uses optimized Win32 API (CreateFileW, ReadFile, WriteFile) for maximum I/O performance
+- **Linux/macOS**: Uses portable std::filesystem and std::ifstream/ofstream with buffered I/O
 
 ## Quick Start
 
 ### Building
 
+#### Windows (Visual Studio)
 ```bash
 # Using the provided build script
 build.bat
@@ -44,7 +45,14 @@ build.bat
 mkdir build && cd build
 cmake .. -G "Visual Studio 17 2022" -A x64
 cmake --build . --config Release
-cmake --install . --prefix ../install
+```
+
+#### Linux/macOS
+```bash
+mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release
+cmake --build .
+sudo cmake --install . --prefix /usr/local
 ```
 
 ### Reading Audio Files
@@ -58,8 +66,8 @@ using namespace audio_io;
 int main() {
     AudioReader reader;
     
-    // Read WAV file
-    auto result = reader.readFile(L"music.wav");
+    // Portable path handling (works on Windows, Linux, macOS)
+    auto result = reader.readFile("music.wav");  // UTF-8 path
     
     if (!result) {
         std::cerr << "Error: " << result.error().message << "\n";
@@ -105,30 +113,18 @@ int main() {
         samples[i * 2 + 1] = value; // Right
     }
     
-    // Encode to MP3 at 320 kbps
+    // Encode and write in one step
+    AudioData audioData;
+    audioData.samples = samples;
+    audioData.format.sampleRateHz = sampleRate;
+    audioData.format.channelCount = channels;
+    
     AudioWriter writer;
-    auto mp3Result = writer.encodeMp3(
-        samples.data(),
-        sampleRate * duration,  // frame count
-        sampleRate,
-        channels,
-        320  // bitrate in kbps
-    );
+    auto result = writer.writeFile("output.mp3", audioData, 320);  // 320 kbps
     
-    if (!mp3Result) {
-        std::cerr << "Encoding failed: " << mp3Result.error().message << "\n";
+    if (!result) {
+        std::cerr << "Write failed: " << result.error().message << "\n";
         return 1;
-    }
-    
-    // Write MP3 bytes to file
-    const auto& mp3Data = *mp3Result;
-    
-    HANDLE hFile = CreateFileW(L"output.mp3", GENERIC_WRITE, 0, nullptr,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile != INVALID_HANDLE_VALUE) {
-        DWORD written;
-        WriteFile(hFile, mp3Data.data(), mp3Data.size(), &written, nullptr);
-        CloseHandle(hFile);
     }
     
     return 0;
@@ -144,28 +140,17 @@ using namespace audio_io;
 
 int main() {
     AudioReader reader;
-    auto audioResult = reader.readFile(L"input.mp3");
+    auto audioResult = reader.readFile("input.mp3");
     
     if (!audioResult) return 1;
     
-    // Convert MP3 to WAV
+    // Convert MP3 to WAV (16-bit)
     AudioWriter writer;
-    auto wavResult = writer.encodeWav(
-        *audioResult,
-        16  // bit depth (16, 24, or 32)
-    );
+    auto result = writer.writeFile("output.wav", *audioResult, 16);
     
-    if (!wavResult) return 1;
-    
-    // Write WAV bytes to file
-    const auto& wavData = *wavResult;
-    
-    HANDLE hFile = CreateFileW(L"output.wav", GENERIC_WRITE, 0, nullptr,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile != INVALID_HANDLE_VALUE) {
-        DWORD written;
-        WriteFile(hFile, wavData.data(), wavData.size(), &written, nullptr);
-        CloseHandle(hFile);
+    if (!result) {
+        std::cerr << "Write failed: " << result.error().message << "\n";
+        return 1;
     }
     
     return 0;
@@ -174,6 +159,8 @@ int main() {
 
 ### Streaming and Resampling (AudioStream)
 
+> **Note**: AudioStream with chunk-based reading and write streaming is currently Windows-only (uses Win32 HANDLE). Cross-platform support planned for future release. For full cross-platform compatibility, use `AudioReader::readFile()` for complete file loading.
+
 ```cpp
 #include <audio_io/audio_stream.h>
 #include <iostream>
@@ -181,12 +168,13 @@ int main() {
 using namespace audio_io;
 
 int main() {
+#ifdef _WIN32
     AudioStream stream;
     AudioStreamConfig config;
     config.targetSampleRateHz = 48000; // On-the-fly Sinc Resampling
     config.chunkSizeFrames = 4096;
     
-    if (!stream.open(L"large_audio.mp3", config)) {
+    if (!stream.open("large_audio.mp3", config)) {
         return 1;
     }
     
@@ -197,6 +185,7 @@ int main() {
             const float* samples = chunk->data();
         }
     }
+#endif
     
     return 0;
 }
@@ -204,22 +193,26 @@ int main() {
 
 ### Chunked File Writing (AudioWriteStream)
 
+> **Note**: AudioWriteStream is currently Windows-only (uses Win32 HANDLE). Cross-platform support planned for future release. For full cross-platform compatibility, use `AudioWriter::writeFile()` for complete file writing.
+
 ```cpp
 #include <audio_io/audio_writer.h>
 
 using namespace audio_io;
 
 int main() {
+#ifdef _WIN32
     AudioWriteStream writer;
     
     // Open a 24-bit WAV file for streaming writes
-    if (writer.open(L"output.wav", FileFormat::Wav, 48000, 2, 24)) {
+    if (writer.open("output.wav", FileFormat::Wav, 48000, 2, 24)) {
         // Write chunks in a loop
         // writer.writeChunk(pcmData, frameCount);
         
         // Finalizes headers (e.g. RIFF chunk sizes, gapless tags)
         writer.close();
     }
+#endif
     return 0;
 }
 ```
@@ -230,20 +223,21 @@ int main() {
 
 #### Read Audio Data
 ```cpp
-Expected<AudioData, AudioError> readFile(const wchar_t* filePath);
-Expected<AudioData, AudioError> readFile(const std::wstring& filePath);
+Expected<AudioData, AudioError> readFile(const std::filesystem::path& filePath);
+Expected<AudioData, AudioError> readFile(const std::string& filePath);  // UTF-8
+Expected<AudioData, AudioError> readFile(const char* filePath);        // UTF-8
 ```
-Loads entire audio file into memory. Supports WAV and MP3.
+Loads entire audio file into memory. Supports WAV and MP3. Paths are UTF-8 encoded on all platforms.
 
 #### Read Format Only (Fast)
 ```cpp
-Expected<AudioFormat, AudioError> readFormat(const wchar_t* filePath);
+Expected<AudioFormat, AudioError> readFormat(const std::filesystem::path& filePath);
 ```
 Reads only format metadata without loading samples. Fast for getting duration/sample rate.
 
 #### Read Metadata Tags
 ```cpp
-Expected<AudioMetadata, AudioError> readMetadata(const wchar_t* filePath);
+Expected<AudioMetadata, AudioError> readMetadata(const std::filesystem::path& filePath);
 ```
 Reads ID3v2 tags (MP3) or RIFF INFO chunks (WAV).
 
@@ -276,12 +270,12 @@ Encodes PCM float samples to WAV format.
 #### Write File
 ```cpp
 Expected<bool, AudioError> writeFile(
-    const wchar_t* filePath,
+    const std::filesystem::path& filePath,
     const AudioData& audioData,
     int quality = 320            // MP3: kbps, WAV: bit depth
 );
 ```
-Writes audio data to file. Format detected from file extension.
+Writes audio data to file. Format detected from file extension. Paths are UTF-8 encoded on all platforms.
 
 ### Data Structures
 
@@ -375,11 +369,11 @@ int main() {
     audio_io::AudioWriter writer;
     
     // Read MP3
-    auto audioResult = reader.readFile(L"input.mp3");
+    auto audioResult = reader.readFile("input.mp3");
     if (!audioResult) return 1;
     
     // Write as 16-bit WAV
-    writer.writeFile(L"output.wav", *audioResult, 16);
+    writer.writeFile("output.wav", *audioResult, 16);
     
     return 0;
 }
@@ -395,8 +389,8 @@ int main() {
 int main() {
     audio_io::AudioReader reader;
     
-    auto audio1 = reader.readFile(L"track1.wav");
-    auto audio2 = reader.readFile(L"track2.wav");
+    auto audio1 = reader.readFile("track1.wav");
+    auto audio2 = reader.readFile("track2.wav");
     
     if (!audio1 || !audio2) return 1;
     
@@ -409,7 +403,7 @@ int main() {
     
     // Save mixed audio as MP3
     audio_io::AudioWriter writer;
-    writer.writeFile(L"mixed.mp3", *audio1, 320);
+    writer.writeFile("mixed.mp3", *audio1, 320);
     
     return 0;
 }
@@ -423,7 +417,7 @@ int main() {
 
 int main() {
     audio_io::AudioReader reader;
-    auto audioResult = reader.readFile(L"long_track.mp3");
+    auto audioResult = reader.readFile("long_track.mp3");
     
     if (!audioResult) return 1;
     
@@ -442,7 +436,7 @@ int main() {
     
     // Save segment
     audio_io::AudioWriter writer;
-    writer.writeFile(L"segment.mp3", segment, 256);
+    writer.writeFile("segment.mp3", segment, 256);
     
     return 0;
 }
@@ -521,7 +515,7 @@ We continuously track the performance of the audio-io codecs through our automat
 
 ### Error Handling
 ```cpp
-auto result = reader.readFile(L"audio.mp3");
+auto result = reader.readFile("audio.mp3");
 if (!result) {
     // Handle error
     std::cerr << "Error: " << result.error().message << "\n";
@@ -555,7 +549,7 @@ const AudioData& audio = *result;
 ### WAV File Won't Load
 - Verify file is valid PCM WAV
 - Check for unsupported formats (compressed WAV, u-law, etc.)
-- Ensure file path uses wide strings (wchar_t*)
+- Ensure file path is UTF-8 encoded (use std::filesystem::path or std::string)
 
 ### Samples Sound Distorted
 - Check for clipping (values outside [-1.0, 1.0])
@@ -564,9 +558,9 @@ const AudioData& audio = *result;
 
 ## License
 
-See [LICENSE](LICENSE) file for details.
+This project is licensed under the [MIT License](LICENSE) - see the LICENSE file for details.
 
-**Free for non-commercial use. Commercial use requires a license.**
+**Free for everyone - commercial and non-commercial use.**
 
 ## Technical Details
 
