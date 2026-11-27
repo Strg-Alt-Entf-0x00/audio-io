@@ -1,0 +1,10 @@
+^D:\NEUER ORDNER\MPEG_LAYER3\CMAKELISTS.TXT
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" "-SD:/Neuer Ordner/mpeg_layer3" "-BD:/Neuer Ordner/mpeg_layer3/build-debug" --check-stamp-file "D:/Neuer Ordner/mpeg_layer3/build-debug/CMakeFiles/generate.stamp"
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

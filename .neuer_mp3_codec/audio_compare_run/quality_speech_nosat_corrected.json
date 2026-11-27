@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 239135,
+  "candidate": "audio_compare_run\\speech_nosat_corrected.wav",
+  "candidate_peak": 1.0,
+  "candidate_rms": 0.17069370581302712,
+  "candidate_rms_raw": 0.17069370581302712,
+  "channels": 1,
+  "clipping_fraction": 0.010726158864239865,
+  "correlation": 0.07276178374526833,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -1057,
+  "log_spectrum_mae_db": 7.949211637527186,
+  "loudness_scale": 1.0,
+  "reference": "example_wave\\speech-welcome-constant-volume.wav",
+  "reference_rms": 0.10907875725363074,
+  "rms_error": 0.19576606993845908,
+  "sample_rate": 16000,
+  "snr_db": -5.079944819788044,
+  "stoi": 0.7074437768854381
+}

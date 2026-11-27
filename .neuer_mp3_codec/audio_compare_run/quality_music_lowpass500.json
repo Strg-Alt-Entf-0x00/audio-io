@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 139487,
+  "candidate": "D:\\Neuer Ordner\\audio_compare_run\\autopilot_lowpass500_music.wav",
+  "candidate_peak": 1.0,
+  "candidate_rms": 0.19504911074726114,
+  "candidate_rms_raw": 0.19504911074726114,
+  "channels": 1,
+  "clipping_fraction": 0.0005018388810426778,
+  "correlation": 0.12800093143121105,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -1057,
+  "log_spectrum_mae_db": 12.18270657865154,
+  "loudness_scale": 1.0,
+  "reference": "D:\\Neuer Ordner\\audio_compare_run\\reference-lame-16k.wav",
+  "reference_rms": 0.19863030083761096,
+  "rms_error": 0.2599629605596534,
+  "sample_rate": 16000,
+  "snr_db": -2.337319477430019,
+  "stoi": 0.5794266802348299
+}

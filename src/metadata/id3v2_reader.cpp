@@ -116,6 +116,8 @@ std::string Id3v2Reader::decodeText(const uint8_t* data, size_t size, TextEncodi
             // Convert wstring to UTF-8
             if (wideStr.empty()) return "";
             
+#ifdef _WIN32
+            // Windows: Use WideCharToMultiByte
             int utf8Size = WideCharToMultiByte(CP_UTF8, 0, wideStr.c_str(), -1, nullptr, 0, nullptr, nullptr);
             if (utf8Size <= 0) return "";
             
@@ -123,6 +125,21 @@ std::string Id3v2Reader::decodeText(const uint8_t* data, size_t size, TextEncodi
             WideCharToMultiByte(CP_UTF8, 0, wideStr.c_str(), -1, &utf8Str[0], utf8Size, nullptr, nullptr);
             
             return utf8Str;
+#else
+            // Linux/macOS: ASCII fallback for UTF-16 text
+            // Non-ASCII characters are replaced with '?' placeholder
+            // For full UTF-16 support, consider using ICU library or std::codecvt
+            std::string result;
+            result.reserve(wideStr.size());
+            for (wchar_t wc : wideStr) {
+                if (wc < 128) {
+                    result += static_cast<char>(wc);
+                } else {
+                    result += '?';  // Non-ASCII placeholder
+                }
+            }
+            return result;
+#endif
         }
     }
     

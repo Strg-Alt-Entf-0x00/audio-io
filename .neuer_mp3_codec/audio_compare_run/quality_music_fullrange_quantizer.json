@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 108114,
+  "candidate": "D:\\Neuer Ordner\\audio_compare_run\\autopilot_fullrange_quantizer.wav",
+  "candidate_peak": 1.0,
+  "candidate_rms": 0.941779289592102,
+  "candidate_rms_raw": 0.941779289592102,
+  "channels": 1,
+  "clipping_fraction": 0.8409364189651664,
+  "correlation": 0.029090108447100745,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -32430,
+  "log_spectrum_mae_db": 26.473436404988753,
+  "loudness_scale": 1.0,
+  "reference": "D:\\Neuer Ordner\\audio_compare_run\\reference-lame-16k.wav",
+  "reference_rms": 0.21153741847334884,
+  "rms_error": 0.9592196830629772,
+  "sample_rate": 16000,
+  "snr_db": -13.130617635453055,
+  "stoi": 0.0670846074387065
+}

@@ -1,0 +1,1 @@
+wav=D:\Neuer Ordner\example_wave\noise-babble-small-room.wav rate=16000 channels=1 samples=80000 mp3_bytes=80064 frames=139 energy=768.933731 peak=1.068871 clipping_fraction=0.000012

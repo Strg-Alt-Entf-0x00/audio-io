@@ -100,20 +100,20 @@ add_library(audio-io SHARED
     src/wave/wave_decoder.cpp
     
     # MP3 codec (encode + decode)
-    src/mp3/mp3_codec.h
-    src/mp3/mp3_codec.cpp
-    src/mp3/mpeg_layer3_decoder_native.h
+    src/mp3/mpeg_layer3_codec.h
+    src/mp3/mpeg_layer3_codec.cpp
+    src/mp3/mpeg_layer3_decoder.h
     
     # MP3 encoder
-    src/mp3/encoder/mp3enc.h
-    src/mp3/encoder/mp3enc-psy.h
-    src/mp3/encoder/mp3enc-tables.h
-    src/mp3/encoder/mp3enc-quant.h
-    src/mp3/encoder/mp3enc-bits.h
-    src/mp3/encoder/mp3enc-filter.h
-    src/mp3/encoder/mp3enc-mdct.h
-    src/mp3/encoder/mp3enc-huff.h
-    src/mp3/encoder/tabs_data.h
+    src/mp3/encoder/mpeg_layer3_encoder.h
+    src/mp3/encoder/mpeg_layer3_psychoacoustic.h
+    src/mp3/encoder/mpeg_layer3_tables.h
+    src/mp3/encoder/mpeg_layer3_quantizer.h
+    src/mp3/encoder/mpeg_layer3_bitstream.h
+    src/mp3/encoder/mpeg_layer3_polyphase_filter.h
+    src/mp3/encoder/mpeg_layer3_mdct.h
+    src/mp3/encoder/mpeg_layer3_huffman.h
+    src/mp3/encoder/mpeg_layer3_tables_data.h
 )
 
 # Windows-optimized I/O (optional, Windows only)

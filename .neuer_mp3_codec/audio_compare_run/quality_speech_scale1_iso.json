@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 237752,
+  "candidate": "audio_compare_run\\speech_scale1_iso.wav",
+  "candidate_peak": 1.0,
+  "candidate_rms": 0.28268092626993674,
+  "candidate_rms_raw": 0.28268092626993674,
+  "channels": 1,
+  "clipping_fraction": 0.04691022578148659,
+  "correlation": 0.025325880355659403,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -2440,
+  "log_spectrum_mae_db": 22.495702903831944,
+  "loudness_scale": 1.0,
+  "reference": "example_wave\\speech-welcome-constant-volume.wav",
+  "reference_rms": 0.1093955520132011,
+  "rms_error": 0.3005161943010748,
+  "sample_rate": 16000,
+  "snr_db": -8.777364325306456,
+  "stoi": 0.49814307964627164
+}

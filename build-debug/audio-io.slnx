@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Solution>
+	<Configurations>
+		<BuildType Name="Debug"/>
+		<BuildType Name="Release"/>
+		<BuildType Name="MinSizeRel"/>
+		<BuildType Name="RelWithDebInfo"/>
+		<Platform Name="x64"/>
+	</Configurations>
+	<Project Path="ALL_BUILD.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="a8a7850a-4777-3519-8e7e-d2faf7fc44f3" DefaultStartup="true">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+		<BuildDependency Project="tests/audio-io-benchmark.vcxproj"/>
+		<BuildDependency Project="tools/audio-io-cli.vcxproj"/>
+		<BuildDependency Project="tests/audio-io-integration-test.vcxproj"/>
+		<BuildDependency Project="tests/audio-io-manual-test.vcxproj"/>
+		<BuildDependency Project="tests/audio-io-mp3-test.vcxproj"/>
+		<BuildDependency Project="tests/audio-io-streaming-test.vcxproj"/>
+		<BuildDependency Project="tests/audio-io-test.vcxproj"/>
+		<BuildDependency Project="tests/debug-decoder-detail.vcxproj"/>
+		<BuildDependency Project="tests/debug-mp3-noise.vcxproj"/>
+		<BuildDependency Project="tests/inspect-resampler.vcxproj"/>
+		<BuildDependency Project="tests/test-decoder-direct.vcxproj"/>
+		<BuildDependency Project="tests/test-encode-decode.vcxproj"/>
+		<BuildDependency Project="tests/test-existing-mp3.vcxproj"/>
+		<BuildDependency Project="tests/test-planar-conversion.vcxproj"/>
+	</Project>
+	<Project Path="INSTALL.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="bd3a5849-f774-3fc9-b27f-795579865402">
+		<BuildDependency Project="ALL_BUILD.vcxproj"/>
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<Build Solution="Debug|*" Project="false"/>
+		<Build Solution="Release|*" Project="false"/>
+		<Build Solution="MinSizeRel|*" Project="false"/>
+		<Build Solution="RelWithDebInfo|*" Project="false"/>
+	</Project>
+	<Project Path="ZERO_CHECK.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="9cafc953-0625-3723-b6ba-6d7fd92b2e16"/>
+	<Project Path="audio-io.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="f679d0b7-8839-343b-b611-3b522f409587">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+	</Project>
+	<Project Path="tests/audio-io-benchmark.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="27a882e6-8f77-3246-891f-3d3007d00965">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+	</Project>
+	<Project Path="tools/audio-io-cli.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="f99e0b0c-645e-3bef-b149-437711697cca">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+	</Project>
+	<Project Path="tests/audio-io-integration-test.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="27c2ea37-6939-3113-a719-c94af95f42aa">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+	</Project>
+	<Project Path="tests/audio-io-manual-test.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="4357f2a2-a40f-3d87-94ff-7bec3ab62526">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+	</Project>
+	<Project Path="tests/audio-io-mp3-test.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="112c7cd0-66cf-3673-bc42-c66bd44de21b">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+	</Project>
+	<Project Path="tests/audio-io-streaming-test.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="e32baf46-8533-35c4-95fc-eb2fc0ecff06">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+	</Project>
+	<Project Path="tests/audio-io-test.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="f316a4f7-d008-345f-8cd7-ff69cd11c2d0">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+	</Project>
+	<Project Path="tests/debug-decoder-detail.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="1f5b5557-61e8-30da-9365-402f575c73c2">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+	</Project>
+	<Project Path="tests/debug-mp3-noise.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="f02c1e90-5c9a-3b0a-828e-76c48bd4ef5b">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+	</Project>
+	<Project Path="tests/inspect-resampler.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="43643894-4608-3338-93f9-07fa324659cc">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+	</Project>
+	<Project Path="tests/test-decoder-direct.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="de7e75cc-e314-39c9-90e8-33e6940bf994">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+	</Project>
+	<Project Path="tests/test-encode-decode.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="69460ba1-0817-3a16-a7a8-dcd59c9e7862">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+	</Project>
+	<Project Path="tests/test-existing-mp3.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="00d7e193-ef28-35c7-9dbf-f49cbc1668d8">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="audio-io.vcxproj"/>
+	</Project>
+	<Project Path="tests/test-planar-conversion.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="450557ed-8e4a-3fc3-bf3e-b9647c4fc956">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+	</Project>
+</Solution>

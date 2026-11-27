@@ -5,10 +5,14 @@
 #include "audio_io/audio_writer.h"
 #include "audio_io/audio_stream.h"
 #include <iostream>
+#include <fstream>
 #include <cmath>
 #include <vector>
 #include <string>
+
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 using namespace audio_io;
 
@@ -65,6 +69,7 @@ static std::vector<float> generateSineWave(int sampleRateHz, int channelCount,
 
 // Write raw bytes to a file (returns true on success)
 static bool writeBytesToFile(const wchar_t* path, const std::vector<uint8_t>& data) {
+#ifdef _WIN32
     HANDLE hFile = CreateFileW(path, GENERIC_WRITE, 0, nullptr,
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return false;
@@ -73,11 +78,23 @@ static bool writeBytesToFile(const wchar_t* path, const std::vector<uint8_t>& da
                         &written, nullptr) != 0;
     CloseHandle(hFile);
     return ok;
+#else
+    // Linux/macOS: Convert wchar_t* to std::filesystem::path and use portable I/O
+    std::filesystem::path fsPath(path);
+    std::ofstream file(fsPath, std::ios::binary);
+    if (!file) return false;
+    file.write(reinterpret_cast<const char*>(data.data()), data.size());
+    return file.good();
+#endif
 }
 
 // Delete a file (best-effort)
 static void deleteFile(const wchar_t* path) {
+#ifdef _WIN32
     DeleteFileW(path);
+#else
+    std::filesystem::remove(std::filesystem::path(path));
+#endif
 }
 
 // Compute RMS of a float buffer

@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 197806,
+  "candidate": "audio_compare_run\\speech_uniform_psy_floor010.wav",
+  "candidate_peak": 0.999969482421875,
+  "candidate_rms": 0.06865729910566569,
+  "candidate_rms_raw": 0.06865729910566569,
+  "channels": 1,
+  "clipping_fraction": 1.5166375135233512e-05,
+  "correlation": 0.049718964745049304,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": 42194,
+  "log_spectrum_mae_db": 36.12135079948036,
+  "loudness_scale": 1.0,
+  "reference": "example_wave\\speech-welcome-constant-volume.wav",
+  "reference_rms": 0.11136497796469182,
+  "rms_error": 0.1278894846206114,
+  "sample_rate": 16000,
+  "snr_db": -1.2017240349175697,
+  "stoi": 0.15631184117250047
+}

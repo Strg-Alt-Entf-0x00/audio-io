@@ -1,0 +1,22 @@
+FRAME 0 iter 0 gain 226 orig 226
+ sfb 0: noise 144.397552 xmin 521.716309 sf 0
+ sfb 1: noise 345.189331 xmin 521.716309 sf 0
+ sfb 2: noise 214.022278 xmin 521.716309 sf 0
+ sfb 3: noise 138.558945 xmin 521.716309 sf 0
+ sfb 4: noise 108.941879 xmin 521.716309 sf 0
+ sfb 5: noise 102.165489 xmin 521.716309 sf 0
+ sfb 6: noise 362.151489 xmin 521.716309 sf 0
+ sfb 7: noise 265.592896 xmin 521.716309 sf 0
+ sfb 8: noise 423.458191 xmin 521.716309 sf 0
+ sfb 9: noise 254.133499 xmin 521.716309 sf 0
+ sfb 10: noise 371.309509 xmin 521.716309 sf 0
+ sfb 11: noise 692.119507 xmin 521.716309 sf 0
+ sfb 12: noise 819.627319 xmin 521.716309 sf 0
+ sfb 13: noise 764.248535 xmin 521.716309 sf 0
+ sfb 14: noise 517.799683 xmin 521.716309 sf 0
+ sfb 15: noise 729.328674 xmin 521.716309 sf 0
+ sfb 16: noise 782.105835 xmin 521.716309 sf 0
+ sfb 17: noise 23.278797 xmin 521.716309 sf 0
+ sfb 18: noise 0.000086 xmin 521.716309 sf 0
+ sfb 19: noise 0.000000 xmin 3512.547852 sf 0
+ sfb 20: noise 0.000000 xmin 236174.171875 sf 0

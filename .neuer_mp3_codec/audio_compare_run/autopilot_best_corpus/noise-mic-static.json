@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 79007,
+  "candidate": "D:\\Neuer Ordner\\audio_compare_run\\autopilot_best_corpus\\noise-mic-static.wav",
+  "candidate_peak": 0.4110711268265541,
+  "candidate_rms": 0.07079573133704768,
+  "candidate_rms_raw": 0.06867774946742672,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.15948803369520093,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -1057,
+  "log_spectrum_mae_db": 6.179541528018439,
+  "loudness_scale": 1.0308394186770127,
+  "reference": "D:\\Neuer Ordner\\example_wave\\noise-mic-static.wav",
+  "reference_rms": 0.07079573133704767,
+  "rms_error": 0.09178984235437064,
+  "sample_rate": 16000,
+  "snr_db": -2.2557510298102144,
+  "stoi": 0.4497910471027166
+}

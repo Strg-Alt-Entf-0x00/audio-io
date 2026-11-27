@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 239800,
+  "candidate": "D:\\Neuer Ordner\\audio_compare_run\\autopilot_flat_quality\\speech-welcome-varied-volume.wav",
+  "candidate_peak": 0.9819605008374226,
+  "candidate_rms": 0.06532748903925098,
+  "candidate_rms_raw": 0.06652761387401963,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.10766609596174612,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -392,
+  "log_spectrum_mae_db": 11.06033738910578,
+  "loudness_scale": 0.9819605008374226,
+  "reference": "D:\\Neuer Ordner\\example_wave\\speech-welcome-varied-volume.wav",
+  "reference_rms": 0.06532748903925098,
+  "rms_error": 0.08727290172338224,
+  "sample_rate": 16000,
+  "snr_db": -2.515669005033929,
+  "stoi": 0.4080273498808408
+}

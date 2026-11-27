@@ -1,0 +1,10 @@
+^D:\GITHUB-REPOSITORYS\AUDIO-IO\BUILD-DEBUG\CMAKEFILES\57C307ADD4A9B8983C8B8D62B739D84B\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SD:/github-repositorys/audio-io -BD:/github-repositorys/audio-io/build-debug --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file D:/github-repositorys/audio-io/build-debug/audio-io.slnx
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

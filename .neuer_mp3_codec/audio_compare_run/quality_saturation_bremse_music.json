@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 139487,
+  "candidate": "audio_compare_run\\saturation_bremse_music.wav",
+  "candidate_peak": 1.0,
+  "candidate_rms": 0.17795961644412767,
+  "candidate_rms_raw": 0.17795961644412767,
+  "channels": 1,
+  "clipping_fraction": 0.0019356642554503288,
+  "correlation": 0.04980995878211417,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -1057,
+  "log_spectrum_mae_db": 13.34912330800384,
+  "loudness_scale": 1.0,
+  "reference": "example_wave\\music-rock.wav",
+  "reference_rms": 0.20927220472555483,
+  "rms_error": 0.2678699451927273,
+  "sample_rate": 16000,
+  "snr_db": -2.1442487822176655,
+  "stoi": 0.36950186751634134
+}

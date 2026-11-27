@@ -4,11 +4,11 @@
 
 #include "audio_io/audio_stream.h"
 #include "wave/wave_decoder.h"
-#include "mp3/mp3_codec.h"
+#include "mp3/mpeg_layer3_codec.h"
 #include "resampler/sinc_resampler.h"
 #include "io/file_reader.h"
 #define MPEG_FLOAT_OUTPUT
-#include "mp3/mpeg_layer3_decoder_native.h"
+#include "mp3/mpeg_layer3_decoder.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -24,8 +24,9 @@
 
 namespace audio_io {
 
+#ifdef _WIN32
 // ============================================================================
-// Internal WAV streaming implementation
+// WINDOWS IMPLEMENTATION - Internal streaming structures
 // ============================================================================
 
 struct WavStreamData {
@@ -55,7 +56,7 @@ struct Mp3StreamData {
 };
 
 // ============================================================================
-// StreamImpl - internal implementation
+// StreamImpl - internal implementation (Windows)
 // ============================================================================
 
 struct AudioStream::StreamImpl {
@@ -268,6 +269,51 @@ void AudioStream::StreamImpl::closeMp3() {
     }
 }
 
+#else
+// ============================================================================
+// LINUX/MACOS STUB IMPLEMENTATION
+// ============================================================================
+
+struct WavStreamData {
+    AudioFormat format;
+    int64_t currentPosition = 0;
+};
+
+struct Mp3StreamData {
+    AudioFormat format;
+    int64_t currentPosition = 0;
+};
+
+struct AudioStream::StreamImpl {
+    FileFormat fileFormat;
+    WavStreamData wavData;
+    Mp3StreamData mp3Data;
+    
+    StreamImpl() : fileFormat(FileFormat::Unknown) {}
+    
+    Expected<std::vector<float>, AudioError> readChunkWav(size_t /*chunkSizeFrames*/) {
+        return makeUnexpected(AudioError{"Streaming not implemented on this platform", 0});
+    }
+    
+    Expected<bool, AudioError> seekWav(int64_t /*sampleFrame*/) {
+        return makeUnexpected(AudioError{"Streaming not implemented on this platform", 0});
+    }
+    
+    void closeWav() {}
+    
+    Expected<std::vector<float>, AudioError> readChunkMp3(size_t /*chunkSizeFrames*/) {
+        return makeUnexpected(AudioError{"Streaming not implemented on this platform", 0});
+    }
+    
+    Expected<bool, AudioError> seekMp3(int64_t /*sampleFrame*/) {
+        return makeUnexpected(AudioError{"Streaming not implemented on this platform", 0});
+    }
+    
+    void closeMp3() {}
+};
+
+#endif
+
 // ============================================================================
 // AudioStream Public API
 // ============================================================================
@@ -424,8 +470,8 @@ Expected<bool, AudioError> AudioStream::open(const std::filesystem::path& filePa
         return true;
     }
 #else
-    // TODO: Implement portable streaming for Linux/macOS
-    // For now, fall back to loading entire file
+    // AudioStream is Windows-only (uses HANDLE-based I/O for streaming performance)
+    // On Linux/macOS, use AudioReader::readFile() to load entire file into memory
     return makeUnexpected(AudioError{"Streaming not yet implemented on this platform", 0});
 #endif
     

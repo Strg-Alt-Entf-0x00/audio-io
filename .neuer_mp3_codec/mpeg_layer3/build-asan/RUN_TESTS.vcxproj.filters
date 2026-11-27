@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="18.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="D:\Neuer Ordner\mpeg_layer3\build-asan\CMakeFiles\cb594c254745fc4edf3cfc71664f3fec\RUN_TESTS_force.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{F5253914-2F0B-39E3-8264-9A2AC0E8EFA5}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

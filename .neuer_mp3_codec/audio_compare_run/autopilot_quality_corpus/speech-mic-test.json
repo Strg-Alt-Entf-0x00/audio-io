@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 298463,
+  "candidate": "D:\\Neuer Ordner\\audio_compare_run\\autopilot_quality_corpus\\speech-mic-test.wav",
+  "candidate_peak": 0.5372855144523061,
+  "candidate_rms": 0.025147610533405175,
+  "candidate_rms_raw": 0.02814609168783049,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.09876082965707313,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -1057,
+  "log_spectrum_mae_db": 12.264542021714998,
+  "loudness_scale": 0.8934672284990188,
+  "reference": "D:\\Neuer Ordner\\example_wave\\speech-mic-test.wav",
+  "reference_rms": 0.02514761053340518,
+  "rms_error": 0.03376229740245861,
+  "sample_rate": 16000,
+  "snr_db": -2.558705308302123,
+  "stoi": 0.4608308602381186
+}

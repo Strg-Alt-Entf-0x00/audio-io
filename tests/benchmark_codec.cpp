@@ -4,13 +4,17 @@
 #include <audio_io/audio_writer.h>
 #include <audio_io/audio_reader.h>
 #include <iostream>
+#include <fstream>
+#include <filesystem>
 #include <vector>
 #include <cmath>
 #include <chrono>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 using namespace audio_io;
 
@@ -79,8 +83,9 @@ int main() {
     std::cout << "  Encoded size: " << mp3Result->size() / 1024.0 / 1024.0 << " MB\n";
 
     // Write temp file to read back
-    const std::wstring tempFile = L"benchmark_temp.mp3";
+    const std::filesystem::path tempFile = "benchmark_temp.mp3";
     {
+#ifdef _WIN32
         HANDLE hFile = CreateFileW(tempFile.c_str(), GENERIC_WRITE, 0, nullptr,
                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hFile != INVALID_HANDLE_VALUE) {
@@ -91,6 +96,15 @@ int main() {
             std::cerr << "Failed to write temp MP3 file for decoding phase.\n";
             return 1;
         }
+#else
+        std::ofstream file(tempFile, std::ios::binary);
+        if (file) {
+            file.write(reinterpret_cast<const char*>(mp3Result->data()), mp3Result->size());
+        } else {
+            std::cerr << "Failed to write temp MP3 file for decoding phase.\n";
+            return 1;
+        }
+#endif
     }
 
     // DECODING
@@ -98,11 +112,11 @@ int main() {
     AudioReader reader;
     
     auto t3 = std::chrono::high_resolution_clock::now();
-    auto decResult = reader.readFile(tempFile.c_str());
+    auto decResult = reader.readFile(tempFile);
     auto t4 = std::chrono::high_resolution_clock::now();
     
     // Clean up temp file
-    DeleteFileW(tempFile.c_str());
+    std::filesystem::remove(tempFile);
     
     if (!decResult) {
         std::cerr << "Decoding failed: " << decResult.error().message << "\n";
@@ -123,7 +137,7 @@ int main() {
     // The decoder might have padding/delay at the start (usually 576 or 1152 samples per channel)
     // We should ideally align them, but we'll do a simple correlation or just accept some delay if 
     // gapless playback is fully working (in which case delay is 0).
-    // Our mp3_codec.cpp tries to handle XING tags for gapless playback.
+    // Our mpeg_layer3_codec.cpp tries to handle XING tags for gapless playback.
     
     size_t compareLength = std::min(pcm.size(), decoded.size());
     double signalPower = 0.0;

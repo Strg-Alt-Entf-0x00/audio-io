@@ -473,12 +473,19 @@ audio-io-1.0.0/
 │   ├── wave/
 │   │   └── wave_decoder.cpp     # WAV decoder
 │   └── mp3/
-│       ├── mp3_codec.cpp        # MP3 encoder/decoder
+│       ├── mpeg_layer3_codec.cpp        # MP3 encoder/decoder
+│       ├── mpeg_layer3_decoder.h        # MP3 decoder implementation
+│       ├── mpeg_layer3_decoder_wrapper.h # MP3 decoder wrapper
 │       └── encoder/
-│           ├── mp3enc.h          # Encoder core
-│           ├── mp3enc-psy.h      # Psychoacoustic model
-│           ├── mp3enc-quant.h    # Quantization / outer loop
-│           └── mp3enc-huff.h     # Huffman table selection
+│           ├── mpeg_layer3_encoder.h          # Encoder core
+│           ├── mpeg_layer3_psychoacoustic.h   # Psychoacoustic model
+│           ├── mpeg_layer3_quantizer.h        # Quantization / outer loop
+│           ├── mpeg_layer3_huffman.h          # Huffman table selection
+│           ├── mpeg_layer3_bitstream.h        # Bitstream writer
+│           ├── mpeg_layer3_mdct.h             # MDCT transform
+│           ├── mpeg_layer3_polyphase_filter.h # Polyphase filter
+│           ├── mpeg_layer3_tables.h           # Constants tables
+│           └── mpeg_layer3_tables_data.h      # Table data
 ├── tests/
 │   ├── test_mp3_encoder.cpp
 │   └── test_wave_decoder.cpp

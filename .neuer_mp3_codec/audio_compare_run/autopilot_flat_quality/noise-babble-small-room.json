@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 79007,
+  "candidate": "D:\\Neuer Ordner\\audio_compare_run\\autopilot_flat_quality\\noise-babble-small-room.wav",
+  "candidate_peak": 0.39880595459291907,
+  "candidate_rms": 0.05447213630140249,
+  "candidate_rms_raw": 0.055372190668716924,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.1722830280745582,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -1057,
+  "log_spectrum_mae_db": 13.087129632119135,
+  "loudness_scale": 0.983745371883527,
+  "reference": "D:\\Neuer Ordner\\example_wave\\noise-babble-small-room.wav",
+  "reference_rms": 0.05447213630140249,
+  "rms_error": 0.07008944432565238,
+  "sample_rate": 16000,
+  "snr_db": -2.189564180101306,
+  "stoi": 0.5934515510591821
+}

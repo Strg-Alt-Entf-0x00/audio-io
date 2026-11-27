@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 239135,
+  "candidate": "D:\\Neuer Ordner\\audio_compare_run\\autopilot_lowpass480_speech.wav",
+  "candidate_peak": 0.9602666794753375,
+  "candidate_rms": 0.10907875725363074,
+  "candidate_rms_raw": 0.11359215058178243,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.10404502484455745,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -1057,
+  "log_spectrum_mae_db": 9.33618143089408,
+  "loudness_scale": 0.9602666794753375,
+  "reference": "D:\\Neuer Ordner\\example_wave\\speech-welcome-constant-volume.wav",
+  "reference_rms": 0.10907875725363074,
+  "rms_error": 0.1460170461070453,
+  "sample_rate": 16000,
+  "snr_db": -2.5332675435698038,
+  "stoi": 0.6757929205420304
+}

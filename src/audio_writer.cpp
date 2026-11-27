@@ -6,9 +6,10 @@
 #include "io/file_writer.h"
 #include "metadata/id3v2_writer.h"
 #include "metadata/riff_info_writer.h"
-#include "mp3/mp3_codec.h"
+#include "mp3/mpeg_layer3_codec.h"
 #include <algorithm>
 #include <cctype>
+#include <cstring>  // For memcpy, memset
 #include <immintrin.h>
 
 #ifdef _WIN32
@@ -44,9 +45,15 @@ Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeMp3(
     int bitrateKbps,
     const AudioMetadata* metadata
 ) {
+    // SAFETY: totalSampleFrames might not be set correctly, derive from samples vector
+    int64_t sampleFrameCount = audioData.format.totalSampleFrames;
+    if (sampleFrameCount <= 0 && !audioData.samples.empty() && audioData.format.channelCount > 0) {
+        sampleFrameCount = static_cast<int64_t>(audioData.samples.size()) / audioData.format.channelCount;
+    }
+    
     return encodeMp3(
         audioData.samples.data(),
-        audioData.format.totalSampleFrames,
+        sampleFrameCount,
         audioData.format.sampleRateHz,
         audioData.format.channelCount,
         bitrateKbps,
@@ -219,9 +226,15 @@ Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeWav(
     int bitDepth,
     const AudioMetadata* metadata
 ) {
+    // SAFETY: derive sampleFrameCount from samples vector if totalSampleFrames is wrong
+    int64_t sampleFrameCount = audioData.format.totalSampleFrames;
+    if (sampleFrameCount <= 0 && !audioData.samples.empty() && audioData.format.channelCount > 0) {
+        sampleFrameCount = static_cast<int64_t>(audioData.samples.size()) / audioData.format.channelCount;
+    }
+    
     return encodeWav(
         audioData.samples.data(),
-        audioData.format.totalSampleFrames,
+        sampleFrameCount,
         audioData.format.sampleRateHz,
         audioData.format.channelCount,
         bitDepth,
@@ -245,6 +258,13 @@ Expected<bool, AudioError> AudioWriter::writeFile(
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     
     bool isMp3 = (ext == "mp3");
+    
+    // DEBUG
+    FILE* f = fopen("debug_writefile.txt", "a");
+    if (f) {
+        fprintf(f, "writeFile: isMp3=%d, ext=%s\n", isMp3, ext.c_str());
+        fclose(f);
+    }
     
     // Encode based on format
     Expected<std::vector<uint8_t>, AudioError> encodeResult =
@@ -281,7 +301,12 @@ Expected<bool, AudioError> AudioWriter::writeToFile(
 // MP3: accumulates PCM in memory, encodes all at once on close() via Mp3Codec.
 //      (mp3enc.h cannot be included here due to windows.h <cmath> collision)
 
-#include "mp3/mp3_codec.h"
+#include "mp3/mpeg_layer3_codec.h"
+
+#ifdef _WIN32
+// ============================================================================
+// WINDOWS IMPLEMENTATION
+// ============================================================================
 
 struct AudioWriteStream::Impl {
     HANDLE    fileHandle = INVALID_HANDLE_VALUE;
@@ -355,7 +380,8 @@ Expected<bool, AudioError> AudioWriteStream::open(
         });
     }
 #else
-    // TODO: Portable implementation for Linux/macOS
+    // AudioWriteStream is Windows-only (uses HANDLE-based I/O for performance)
+    // On Linux/macOS, use AudioWriter::writeFile() for complete file writing
     return makeUnexpected(AudioError{"AudioWriteStream not yet implemented on this platform", 0});
 #endif
     
@@ -631,5 +657,64 @@ Expected<bool, AudioError> AudioWriteStream::close() {
     m_impl->fileHandle = INVALID_HANDLE_VALUE;
     return true;
 }
+
+#else
+// ============================================================================
+// LINUX/MACOS STUB IMPLEMENTATION
+// ============================================================================
+
+struct AudioWriteStream::Impl {
+    bool dummy = false;
+};
+
+AudioWriteStream::AudioWriteStream() : m_impl(new Impl()) {}
+
+AudioWriteStream::~AudioWriteStream() {
+    delete m_impl;
+}
+
+AudioWriteStream::AudioWriteStream(AudioWriteStream&& other) noexcept
+    : m_impl(other.m_impl) {
+    other.m_impl = nullptr;
+}
+
+AudioWriteStream& AudioWriteStream::operator=(AudioWriteStream&& other) noexcept {
+    if (this != &other) {
+        delete m_impl;
+        m_impl = other.m_impl;
+        other.m_impl = nullptr;
+    }
+    return *this;
+}
+
+bool AudioWriteStream::isOpen() const {
+    return false;
+}
+
+Expected<bool, AudioError> AudioWriteStream::open(
+    const std::filesystem::path& /*filePath*/,
+    FileFormat /*format*/,
+    int /*sampleRateHz*/,
+    int /*channelCount*/,
+    int /*bitDepth_or_bitrate*/,
+    const AudioMetadata* /*metadata*/
+) {
+    return makeUnexpected(AudioError{
+        "AudioWriteStream not implemented on this platform. Use AudioWriter::writeFile() instead.", 0
+    });
+}
+
+Expected<bool, AudioError> AudioWriteStream::writeChunk(
+    const float* /*pcmSamples*/,
+    size_t /*sampleFrameCount*/
+) {
+    return makeUnexpected(AudioError{"AudioWriteStream not implemented on this platform", 0});
+}
+
+Expected<bool, AudioError> AudioWriteStream::close() {
+    return makeUnexpected(AudioError{"AudioWriteStream not implemented on this platform", 0});
+}
+
+#endif
 
 } // namespace audio_io

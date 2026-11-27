@@ -1,0 +1,1 @@
+wav=.\example_wave\speech-welcome-constant-volume.wav rate=16000 channels=1 samples=240000 mp3_bytes=240192 frames=417 energy=1002.656515 peak=1.713073 clipping_fraction=0.000208

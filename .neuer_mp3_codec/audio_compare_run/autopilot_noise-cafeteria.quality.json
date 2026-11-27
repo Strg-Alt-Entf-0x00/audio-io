@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 79007,
+  "candidate": "audio_compare_run\\autopilot_noise-cafeteria.wav",
+  "candidate_peak": 0.3072509765625,
+  "candidate_rms": 0.04935060483912214,
+  "candidate_rms_raw": 0.04935060483912214,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.0911326932305175,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -1057,
+  "log_spectrum_mae_db": 12.503196337618409,
+  "loudness_scale": 1.0,
+  "reference": "D:\\Neuer Ordner\\example_wave\\noise-cafeteria.wav",
+  "reference_rms": 0.05862360564839509,
+  "rms_error": 0.0731089250933391,
+  "sample_rate": 16000,
+  "snr_db": -1.9179574473954655,
+  "stoi": 0.22495644848016985
+}

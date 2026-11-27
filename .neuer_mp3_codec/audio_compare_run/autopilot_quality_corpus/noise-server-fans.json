@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 79007,
+  "candidate": "D:\\Neuer Ordner\\audio_compare_run\\autopilot_quality_corpus\\noise-server-fans.wav",
+  "candidate_peak": 0.978210280394603,
+  "candidate_rms": 0.12003224725976482,
+  "candidate_rms_raw": 0.12270597607228649,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.20575137119186676,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -1057,
+  "log_spectrum_mae_db": 24.86006349187917,
+  "loudness_scale": 0.978210280394603,
+  "reference": "D:\\Neuer Ordner\\example_wave\\noise-server-fans.wav",
+  "reference_rms": 0.12003224725976482,
+  "rms_error": 0.151284559551143,
+  "sample_rate": 16000,
+  "snr_db": -2.009933362015957,
+  "stoi": 0.23882422646071938
+}

@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 140544,
+  "candidate": "..\\audio_compare_run\\current_music_minimp3.wav",
+  "candidate_peak": 0.670745849609375,
+  "candidate_rms": 0.09824505184560699,
+  "candidate_rms_raw": 0.09824505184560699,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.9991464832450828,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": 0,
+  "log_spectrum_mae_db": 0.8081485586846209,
+  "loudness_scale": 1.0,
+  "reference": "..\\audio_compare_run\\current_music_test.wav",
+  "reference_rms": 0.09815210334632772,
+  "rms_error": 0.004058235363652352,
+  "sample_rate": 16000,
+  "snr_db": 27.671247594425424,
+  "stoi": 0.999100139983335
+}

@@ -6,10 +6,15 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <filesystem>
+
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 using namespace audio_io;
 
+#ifdef _WIN32
 std::wstring stringToWstring(const std::string& str) {
     if (str.empty()) return std::wstring();
     int size_needed = MultiByteToWideChar(CP_UTF8, 0, &str[0], (int)str.size(), NULL, 0);
@@ -17,6 +22,7 @@ std::wstring stringToWstring(const std::string& str) {
     MultiByteToWideChar(CP_UTF8, 0, &str[0], (int)str.size(), &wstrTo[0], size_needed);
     return wstrTo;
 }
+#endif
 
 void printUsage() {
     std::cout << "audio-io-cli - Audio I/O Command Line Tool\n";
@@ -32,8 +38,8 @@ int main(int argc, char* argv[]) {
     }
 
     std::string command = argv[1];
-    std::wstring inFile = stringToWstring(argv[2]);
-    std::wstring outFile = stringToWstring(argv[3]);
+    std::filesystem::path inFile = argv[2];
+    std::filesystem::path outFile = argv[3];
 
     if (command == "encode") {
         int kbps = 192;
@@ -42,7 +48,7 @@ int main(int argc, char* argv[]) {
         }
         
         AudioReader reader;
-        auto readRes = reader.readFile(inFile.c_str());
+        auto readRes = reader.readFile(inFile);
         if (!readRes) {
             std::cerr << "Failed to read input file: " << readRes.error().message << "\n";
             return 1;
@@ -65,22 +71,18 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
-        HANDLE hFile = CreateFileW(outFile.c_str(), GENERIC_WRITE, 0, nullptr,
-                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hFile == INVALID_HANDLE_VALUE) {
-            std::cerr << "Failed to open output file for writing.\n";
+        // Write encoded MP3 to file
+        auto writeRes = writer.writeToFile(outFile, *encRes);
+        if (!writeRes) {
+            std::cerr << "Failed to write output file: " << writeRes.error().message << "\n";
             return 1;
         }
-
-        DWORD written;
-        WriteFile(hFile, encRes->data(), (DWORD)encRes->size(), &written, nullptr);
-        CloseHandle(hFile);
         
         std::cout << "Successfully encoded to " << argv[3] << " (" << kbps << " kbps)\n";
 
     } else if (command == "decode") {
         AudioReader reader;
-        auto readRes = reader.readFile(inFile.c_str());
+        auto readRes = reader.readFile(inFile);
         if (!readRes) {
             std::cerr << "Failed to read input file: " << readRes.error().message << "\n";
             return 1;
@@ -90,7 +92,7 @@ int main(int argc, char* argv[]) {
         AudioWriter writer;
         
         // Write out as WAV (16-bit)
-        auto writeRes = writer.writeFile(outFile.c_str(), audio, 16);
+        auto writeRes = writer.writeFile(outFile, audio, 16);
         if (!writeRes) {
             std::cerr << "Failed to write WAV file: " << writeRes.error().message << "\n";
             return 1;

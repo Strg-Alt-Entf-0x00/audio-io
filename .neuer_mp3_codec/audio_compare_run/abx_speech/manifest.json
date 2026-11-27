@@ -1,0 +1,13 @@
+{
+  "seed": 20260908,
+  "reference_mp3": "..\\audio_compare_run\\reference-lame-16k.mp3",
+  "candidate_mp3": "..\\audio_compare_run\\current_speech_test.mp3",
+  "reference_wav": "..\\audio_compare_run\\abx_speech\\reference.wav",
+  "candidate_wav": "..\\audio_compare_run\\abx_speech\\candidate.wav",
+  "trial": {
+    "A": "candidate",
+    "B": "reference",
+    "X": "A-or-B"
+  },
+  "instructions": "Lautheit angleichen, A/B/X mehrfach zufaellig wiederholen und Trefferquote notieren."
+}

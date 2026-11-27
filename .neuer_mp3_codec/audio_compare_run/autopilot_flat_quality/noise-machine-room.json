@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 79007,
+  "candidate": "D:\\Neuer Ordner\\audio_compare_run\\autopilot_flat_quality\\noise-machine-room.wav",
+  "candidate_peak": 0.0813801858066233,
+  "candidate_rms": 0.017803391156216448,
+  "candidate_rms_raw": 0.01813275891190304,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.19083591448070011,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -1057,
+  "log_spectrum_mae_db": 14.093745719786703,
+  "loudness_scale": 0.9818357616021474,
+  "reference": "D:\\Neuer Ordner\\example_wave\\noise-machine-room.wav",
+  "reference_rms": 0.017803391156216448,
+  "rms_error": 0.022648545983860152,
+  "sample_rate": 16000,
+  "snr_db": -2.090751843057806,
+  "stoi": 0.3457978841853271
+}

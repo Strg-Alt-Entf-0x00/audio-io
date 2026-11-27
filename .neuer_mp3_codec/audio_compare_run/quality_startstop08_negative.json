@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 236847,
+  "candidate": "D:\\Neuer Ordner\\audio_compare_run\\autopilot_startstop08_negative.wav",
+  "candidate_peak": 0.9485040330044743,
+  "candidate_rms": 0.07206661310660403,
+  "candidate_rms_raw": 0.07597923740853939,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.12175875617763848,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": 3153,
+  "log_spectrum_mae_db": 17.474203789210108,
+  "loudness_scale": 0.9485040330044743,
+  "reference": "D:\\Neuer Ordner\\example_wave\\negative-birds.wav",
+  "reference_rms": 0.07206661310660403,
+  "rms_error": 0.09551245514327089,
+  "sample_rate": 16000,
+  "snr_db": -2.446517931979786,
+  "stoi": 0.044680175687463665
+}

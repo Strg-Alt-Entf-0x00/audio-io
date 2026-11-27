@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 79004,
+  "candidate": "D:\\Neuer Ordner\\audio_compare_run\\autopilot_noise_escape15.wav",
+  "candidate_peak": 0.6843681809258911,
+  "candidate_rms": 0.2810157910387225,
+  "candidate_rms_raw": 0.41062077237216427,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.1623066043536212,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -1060,
+  "log_spectrum_mae_db": 28.263429279152877,
+  "loudness_scale": 0.6843681809258911,
+  "reference": "D:\\Neuer Ordner\\example_wave\\noise-light-fan.wav",
+  "reference_rms": 0.2810157910387225,
+  "rms_error": 0.3638327917121586,
+  "sample_rate": 16000,
+  "snr_db": -2.2434222807453437,
+  "stoi": 0.13410696648606457
+}

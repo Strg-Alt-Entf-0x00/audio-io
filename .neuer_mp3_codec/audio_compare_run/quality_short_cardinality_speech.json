@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 239135,
+  "candidate": "audio_compare_run\\short_cardinality_speech.wav",
+  "candidate_peak": 0.7764753584452647,
+  "candidate_rms": 0.10907875725363073,
+  "candidate_rms_raw": 0.14047935464692524,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.12284207961778068,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -1057,
+  "log_spectrum_mae_db": 15.906224963213814,
+  "loudness_scale": 0.7764753584452647,
+  "reference": "example_wave\\speech-welcome-constant-volume.wav",
+  "reference_rms": 0.10907875725363074,
+  "rms_error": 0.14447385555195802,
+  "sample_rate": 16000,
+  "snr_db": -2.4409816312102723,
+  "stoi": 0.5959807860300993
+}

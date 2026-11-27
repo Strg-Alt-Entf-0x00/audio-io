@@ -1,0 +1,28 @@
+{
+  "aligned_samples": 239298,
+  "candidate": "D:\\Neuer Ordner\\audio_compare_run\\autopilot_quality_corpus\\negative-birds.wav",
+  "candidate_peak": 0.8929233243104021,
+  "candidate_rms": 0.07231909054741628,
+  "candidate_rms_raw": 0.08099137807075178,
+  "channels": 1,
+  "clipping_fraction": 0.0,
+  "correlation": 0.10379973249368707,
+  "external_tools": {
+    "ffmpeg": true,
+    "lame": false,
+    "mpg123": false,
+    "mpg321": false,
+    "pesq_python": false,
+    "visqol_python": false,
+    "vlc": false
+  },
+  "lag_samples": -894,
+  "log_spectrum_mae_db": 12.418197726930421,
+  "loudness_scale": 0.8929233243104021,
+  "reference": "D:\\Neuer Ordner\\example_wave\\negative-birds.wav",
+  "reference_rms": 0.07231909054741628,
+  "rms_error": 0.09682115286905475,
+  "sample_rate": 16000,
+  "snr_db": -2.5343458711941707,
+  "stoi": 0.14503546952560087
+}

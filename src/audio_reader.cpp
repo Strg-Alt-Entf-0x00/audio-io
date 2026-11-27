@@ -5,7 +5,7 @@
 #include "audio_io/audio_reader.h"
 #include "resampler/sinc_resampler.h"
 #include "wave/wave_decoder.h"
-#include "mp3/mp3_codec.h"
+#include "mp3/mpeg_layer3_codec.h"
 #include "metadata/id3v2_reader.h"
 #include "metadata/riff_metadata_reader.h"
 #include <algorithm>

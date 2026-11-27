@@ -4,6 +4,7 @@
 
 #include "audio_io/audio_reader.h"
 #include "audio_io/audio_writer.h"
+#include <cmath>
 #include <iostream>
 #include <filesystem>
 
