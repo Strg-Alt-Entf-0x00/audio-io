@@ -457,7 +457,7 @@ static int mpeg_layer3_inner_loop(const float *         xr,
     
     static int p_cnt = 0;
     if (p_cnt < 20) {
-        FILE* f = fopen("debug_bits.txt", "a");
+        FILE* f = fopen(".data/debug_bits.txt", "a");
         if (f) {
             fprintf(f, "BUDGET: avail=%d, orig_best=%d, final_best=%d, gain=%d\n", available_bits, orig_best_bits, best_bits, best_gain);
             fclose(f);
@@ -604,7 +604,7 @@ static int mpeg_layer3_outer_loop(const float *         xr,
 
         static int dump_cnt = 0;
         if (dump_cnt < 2 && gr == 0 && iter == 0) {
-            FILE* f = fopen("debug_thrash.txt", "a");
+            FILE* f = fopen(".data/debug_thrash.txt", "a");
             if (f) {
                 fprintf(f, "FRAME %d iter %d gain %d orig %d\n", dump_cnt, iter, gi.global_gain, orig_best_gain);
                 for(int sfb=0; sfb<21; sfb++) {
@@ -724,7 +724,7 @@ static int mpeg_layer3_outer_loop(const float *         xr,
     
     static int f_cnt = 0;
     if (f_cnt == 100 && gr == 0) {
-        FILE* f = fopen("debug_final.txt", "w");
+        FILE* f = fopen(".data/debug_final.txt", "w");
         if (f) {
             fprintf(f, "FRAME 100\nGAIN %d\nSCALEFACS:\n", gi.global_gain);
             for(int i=0; i<21; i++) fprintf(f, "%d ", gi.scalefac_l[i]);

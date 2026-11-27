@@ -5,11 +5,21 @@
 #include "audio_io/audio_writer.h"
 #include <cstdio>
 #include <cmath>
+#include <filesystem>
 #include <string>
 
 using namespace audio_io;
 
 int main() {
+    const std::string output_dir = "output_mp3/";
+    std::error_code directory_error;
+    std::filesystem::create_directories(output_dir, directory_error);
+    if (directory_error) {
+        printf("ERROR: Could not create output directory: %s\n\n",
+               directory_error.message().c_str());
+        return 1;
+    }
+
     printf("========================================\n");
     printf("Manual Audio Test - Real Files\n");
     printf("========================================\n\n");
@@ -43,7 +53,7 @@ int main() {
     // Encode to MP3
     printf("  Encoding to MP3 at 128kbps...\n");
     AudioWriter writer;
-    auto mp3_result = writer.writeFile(std::string("output_speech_128k.mp3"), original, 128);
+    auto mp3_result = writer.writeFile(output_dir + "output_speech_128k.mp3", original, 128);
     
     if (!mp3_result) {
         printf("  ERROR: Could not encode MP3\n");
@@ -54,7 +64,7 @@ int main() {
     
     // Decode MP3
     printf("  Decoding MP3...\n");
-    auto decode_result = reader.readFile("output_speech_128k.mp3");
+    auto decode_result = reader.readFile(output_dir + "output_speech_128k.mp3");
     
     if (!decode_result) {
         printf("  ERROR: Could not decode MP3\n");
@@ -67,14 +77,14 @@ int main() {
     
     // Save as WAV
     printf("  Saving as WAV...\n");
-    auto wav_result = writer.writeFile(std::string("output_speech_decoded.wav"), decoded, 16);
+    auto wav_result = writer.writeFile(output_dir + "output_speech_decoded.wav", decoded, 16);
     
     if (!wav_result) {
         printf("  ERROR: Could not save WAV\n");
         printf("  Reason: %s\n\n", wav_result.error().message.c_str());
         return 1;
     }
-    printf("  ✓ Saved: output_speech_decoded.wav\n\n");
+    printf("  ✓ Saved: output_mp3/output_speech_decoded.wav\n\n");
     
     printf("✓ Test 1 PASSED\n\n");
     
@@ -104,27 +114,27 @@ int main() {
     
     // Encode at 64kbps (low)
     printf("  Encoding at 64kbps...\n");
-    auto mp3_64_result = writer.writeFile(std::string("output_music_64k.mp3"), music, 64);
+    auto mp3_64_result = writer.writeFile(output_dir + "output_music_64k.mp3", music, 64);
     if (mp3_64_result) {
-        printf("  ✓ Saved: output_music_64k.mp3\n");
+        printf("  ✓ Saved: output_mp3/output_music_64k.mp3\n");
     } else {
         printf("  ERROR: 64kbps encoding failed\n");
     }
     
     // Encode at 192kbps (good)
     printf("  Encoding at 192kbps...\n");
-    auto mp3_192_result = writer.writeFile(std::string("output_music_192k.mp3"), music, 192);
+    auto mp3_192_result = writer.writeFile(output_dir + "output_music_192k.mp3", music, 192);
     if (mp3_192_result) {
-        printf("  ✓ Saved: output_music_192k.mp3\n");
+        printf("  ✓ Saved: output_mp3/output_music_192k.mp3\n");
     } else {
         printf("  ERROR: 192kbps encoding failed\n");
     }
     
     // Encode at 320kbps (high)
     printf("  Encoding at 320kbps...\n");
-    auto mp3_320_result = writer.writeFile(std::string("output_music_320k.mp3"), music, 320);
+    auto mp3_320_result = writer.writeFile(output_dir + "output_music_320k.mp3", music, 320);
     if (mp3_320_result) {
-        printf("  ✓ Saved: output_music_320k.mp3\n");
+        printf("  ✓ Saved: output_mp3/output_music_320k.mp3\n");
     } else {
         printf("  ERROR: 320kbps encoding failed\n");
     }
@@ -148,10 +158,10 @@ int main() {
     printf("  ✓ Decoded: %d samples\n", (int)existing.samples.size());
     
     printf("  Saving as WAV...\n");
-    auto existing_wav_result = writer.writeFile(std::string("output_existing_decoded.wav"), existing, 16);
+    auto existing_wav_result = writer.writeFile(output_dir + "output_existing_decoded.wav", existing, 16);
     
     if (existing_wav_result) {
-        printf("  ✓ Saved: output_existing_decoded.wav\n");
+        printf("  ✓ Saved: output_mp3/output_existing_decoded.wav\n");
     } else {
         printf("  ERROR: Could not save WAV\n");
     }
@@ -174,16 +184,16 @@ int main() {
     printf("  ✓ Loaded: %d samples\n", (int)wav_data.samples.size());
     
     printf("  Saving as 16-bit WAV...\n");
-    auto wav_save_result = writer.writeFile(std::string("output_roundtrip_16bit.wav"), wav_data, 16);
+    auto wav_save_result = writer.writeFile(output_dir + "output_roundtrip_16bit.wav", wav_data, 16);
     
     if (!wav_save_result) {
         printf("  ERROR: Could not save WAV\n");
         return 1;
     }
-    printf("  ✓ Saved: output_roundtrip_16bit.wav\n");
+    printf("  ✓ Saved: output_mp3/output_roundtrip_16bit.wav\n");
     
     printf("  Reading back...\n");
-    auto wav_read_back = reader.readFile("output_roundtrip_16bit.wav");
+    auto wav_read_back = reader.readFile(output_dir + "output_roundtrip_16bit.wav");
     
     if (!wav_read_back) {
         printf("  ERROR: Could not read back WAV\n");
@@ -225,13 +235,13 @@ int main() {
     printf("ALL MANUAL TESTS PASSED!\n");
     printf("========================================\n");
     printf("\nGenerated files:\n");
-    printf("  - output_speech_128k.mp3\n");
-    printf("  - output_speech_decoded.wav\n");
-    printf("  - output_music_64k.mp3\n");
-    printf("  - output_music_192k.mp3\n");
-    printf("  - output_music_320k.mp3\n");
-    printf("  - output_existing_decoded.wav\n");
-    printf("  - output_roundtrip_16bit.wav\n");
+    printf("  - output_mp3/output_speech_128k.mp3\n");
+    printf("  - output_mp3/output_speech_decoded.wav\n");
+    printf("  - output_mp3/output_music_64k.mp3\n");
+    printf("  - output_mp3/output_music_192k.mp3\n");
+    printf("  - output_mp3/output_music_320k.mp3\n");
+    printf("  - output_mp3/output_existing_decoded.wav\n");
+    printf("  - output_mp3/output_roundtrip_16bit.wav\n");
     printf("\n✓ You can listen to these files to verify quality!\n\n");
     
     return 0;

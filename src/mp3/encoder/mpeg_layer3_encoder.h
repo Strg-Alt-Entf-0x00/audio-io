@@ -370,7 +370,7 @@ static int mpeg_layer3_encode_frame(mpeg_layer3_encoder *encoder, const float *p
             for(int i=0; i<576; i++) {
                 if(abs(mdct_all[gr][0][i]) > mmax) mmax = abs(mdct_all[gr][0][i]);
             }
-            FILE* f = fopen("debug_mdct.txt", "a");
+            FILE* f = fopen(".data/debug_mdct.txt", "a");
             if (f) {
                 fprintf(f, "DEBUG FRAME %d: MDCT MAX = %f\n", debug_frame, mmax);
                 fclose(f);
