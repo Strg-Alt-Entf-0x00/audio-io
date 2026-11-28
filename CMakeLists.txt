@@ -1,14 +1,21 @@
+# ============================================================================
+# Project Metadata
+# ============================================================================
 cmake_minimum_required(VERSION 3.21)
 project(audio-io VERSION 1.0.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 
-# C++20 required
+# ============================================================================
+# Language Standard
+# ============================================================================
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Configuration banner
+# ============================================================================
+# Configuration Summary
+# ============================================================================
 message(STATUS "")
 message(STATUS "========================================")
 message(STATUS "audio-io Configuration")
@@ -32,7 +39,9 @@ message(STATUS "Metadata:       ID3v2 (MP3), RIFF INFO (WAV), Vorbis comments/PI
 message(STATUS "========================================")
 message(STATUS "")
 
-# Platform-specific compiler flags
+# ============================================================================
+# Compiler and Linker Options
+# ============================================================================
 if(MSVC)
     # Windows/MSVC
     add_compile_options(
@@ -59,7 +68,9 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "G
     )
 endif()
 
-# audio-io library (SHARED)
+# ============================================================================
+# Library Target and Sources
+# ============================================================================
 add_library(audio-io SHARED
     # Public API
     include/audio_io/audio_format.h
@@ -113,7 +124,9 @@ add_library(audio-io SHARED
     src/mp3/mpeg_layer3_unity.c
 )
 
-# Windows-optimized I/O (optional, Windows only)
+# ============================================================================
+# Platform-Specific Sources and Dependencies
+# ============================================================================
 if(WIN32)
     target_sources(audio-io PRIVATE
         src/io/win32_file_reader.h
@@ -143,12 +156,17 @@ else()
     endif()
 endif()
 
-# Export symbols (PROFESSIONAL WAY)
+# ============================================================================
+# Target Configuration
+# ============================================================================
 target_compile_definitions(audio-io
     PRIVATE
         AUDIO_IO_BUILDING_DLL
 )
 
+# ============================================================================
+# Runtime DLL Handling
+# ============================================================================
 function(audio_io_copy_runtime_dll target)
     if(WIN32)
         add_custom_command(TARGET ${target} POST_BUILD
@@ -159,7 +177,9 @@ function(audio_io_copy_runtime_dll target)
     endif()
 endfunction()
 
-# Install rules (namespaced target: audio-io::audio-io)
+# ============================================================================
+# Installation Rules
+# ============================================================================
 install(TARGETS audio-io
     EXPORT audio-io-targets
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT Runtime
@@ -188,7 +208,9 @@ install(FILES
     COMPONENT Documentation
 )
 
-# Export cmake targets
+# ============================================================================
+# CMake Package Configuration
+# ============================================================================
 install(EXPORT audio-io-targets
     FILE audio-io-targets.cmake
     NAMESPACE audio-io::
@@ -196,7 +218,6 @@ install(EXPORT audio-io-targets
     COMPONENT Development
 )
 
-# Package config
 include(CMakePackageConfigHelpers)
 
 configure_package_config_file(
@@ -218,7 +239,9 @@ install(FILES
     COMPONENT Development
 )
 
-# Optional: Build tests (auto-disabled when used as subdirectory/FetchContent)
+# ============================================================================
+# Optional Build Components
+# ============================================================================
 option(AUDIO_IO_BUILD_TESTS "Build audio-io tests" ${PROJECT_IS_TOP_LEVEL})
 
 if(AUDIO_IO_BUILD_TESTS)
@@ -249,6 +272,9 @@ else()
     message(STATUS "Building examples: DISABLED (not top-level project)")
 endif()
 
+# ============================================================================
+# ZIP Package Configuration
+# ============================================================================
 if(PROJECT_IS_TOP_LEVEL)
     set(CPACK_PACKAGE_NAME "audio-io")
     set(CPACK_PACKAGE_VENDOR "Strg-Alt-Entf-0x00")
