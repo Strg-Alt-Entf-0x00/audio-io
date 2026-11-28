@@ -8,10 +8,38 @@
 #include "mp3/mpeg_layer3_codec.h"
 #include "metadata/id3v2_reader.h"
 #include "metadata/riff_metadata_reader.h"
+#include "metadata/flac_metadata_adapter.h"
+#include "audio_io/flac.h"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <limits>
+#include <utility>
 
 namespace audio_io {
+namespace {
+
+AudioFormat makeFlacAudioFormat(const flac::FlacFormat& flacFormat) {
+    AudioFormat format{};
+    format.sampleRateHz = flacFormat.sampleRateHz;
+    format.channelCount = flacFormat.channelCount;
+    format.sampleFormat = flacFormat.bitDepth <= 8 ? SampleFormat::Int8
+        : flacFormat.bitDepth <= 16 ? SampleFormat::Int16
+        : flacFormat.bitDepth <= 24 ? SampleFormat::Int24
+                                    : SampleFormat::Int32;
+    format.fileFormat = FileFormat::Flac;
+    format.bitDepth = flacFormat.bitDepth;
+    format.bitrateKbps = 0;
+    format.isVbr = false;
+    format.totalSampleFrames = static_cast<int64_t>(flacFormat.totalSampleFrames);
+    return format;
+}
+
+AudioError toAudioError(const flac::FlacError& error) {
+    return AudioError{error.message, error.systemErrorCode};
+}
+
+} // namespace
 
 // Detect file format from extension
 FileFormat AudioReader::detectFileFormat(const std::filesystem::path& filePath) {
@@ -31,6 +59,7 @@ FileFormat AudioReader::detectFileFormat(const std::filesystem::path& filePath) 
 
     if (ext == "wav" || ext == "wave") return FileFormat::Wave;
     if (ext == "mp3")                   return FileFormat::Mp3;
+    if (ext == "flac" || ext == "oga" || ext == "ogg") return FileFormat::Flac;
 
     return FileFormat::Unknown;
 }
@@ -116,9 +145,10 @@ Expected<AudioFormat, AudioError> AudioReader::readFormat(const std::filesystem:
     switch (format) {
         case FileFormat::Wave: return readWaveFormat(filePath);
         case FileFormat::Mp3:  return readMp3Format(filePath);
+        case FileFormat::Flac: return readFlacFormat(filePath);
         default:
             return makeUnexpected(AudioError{
-                "Unsupported audio file format (only WAV and MP3 supported)", 0});
+                "Unsupported audio file format (supported: WAV, MP3, FLAC)", 0});
     }
 }
 
@@ -129,11 +159,12 @@ Expected<AudioData, AudioError> AudioReader::readFile(
     FileFormat fmt = detectFileFormat(filePath);
 
     Expected<AudioData, AudioError> result = makeUnexpected(
-        AudioError{"Unsupported audio file format (only WAV and MP3 supported)", 0});
+        AudioError{"Unsupported audio file format (supported: WAV, MP3, FLAC)", 0});
 
     switch (fmt) {
         case FileFormat::Wave: result = readWaveFile(filePath); break;
         case FileFormat::Mp3:  result = readMp3File(filePath);  break;
+        case FileFormat::Flac: result = readFlacFile(filePath); break;
         default: return result;
     }
 
@@ -179,6 +210,26 @@ Expected<AudioFormat, AudioError> AudioReader::readMp3Format(const std::filesyst
     return decoder.readFormat(filePath);
 }
 
+Expected<AudioData, AudioError> AudioReader::readFlacFile(
+    const std::filesystem::path& filePath) {
+    flac::FlacCodec decoder;
+    auto result = decoder.decode(filePath);
+    if (!result) return makeUnexpected(toAudioError(result.error()));
+
+    AudioData audio;
+    audio.samples = std::move(result->samples);
+    audio.format = makeFlacAudioFormat(result->format);
+    return audio;
+}
+
+Expected<AudioFormat, AudioError> AudioReader::readFlacFormat(
+    const std::filesystem::path& filePath) {
+    flac::FlacCodec decoder;
+    auto result = decoder.readFormat(filePath);
+    if (!result) return makeUnexpected(toAudioError(result.error()));
+    return makeFlacAudioFormat(*result);
+}
+
 // ============================================================================
 // Metadata
 // ============================================================================
@@ -199,6 +250,17 @@ Expected<AudioMetadata, AudioError> AudioReader::readMetadata(const std::filesys
             if (metadataOpt) metadata = *metadataOpt;
             break;
         }
+        case FileFormat::Flac: {
+            flac::FlacCodec codec;
+            auto flacMetadata = codec.readMetadata(filePath);
+            if (!flacMetadata) {
+                return makeUnexpected(toAudioError(flacMetadata.error()));
+            }
+            auto converted = metadata::fromFlacMetadata(*flacMetadata);
+            if (!converted) return makeUnexpected(converted.error());
+            metadata = std::move(*converted);
+            break;
+        }
         default:
             return makeUnexpected(AudioError{
                 "Unsupported file format for metadata reading", 0});
@@ -208,8 +270,12 @@ Expected<AudioMetadata, AudioError> AudioReader::readMetadata(const std::filesys
     if (metadata.durationMs == 0) {
         auto formatResult = readFormat(filePath);
         if (formatResult.has_value()) {
-            metadata.durationMs = static_cast<int>(
-                formatResult.value().durationSeconds() * 1000.0);
+            const double durationMs =
+                formatResult.value().durationSeconds() * 1000.0;
+            if (std::isfinite(durationMs) && durationMs >= 0.0
+                && durationMs <= std::numeric_limits<int>::max()) {
+                metadata.durationMs = static_cast<int>(durationMs);
+            }
         }
     }
 

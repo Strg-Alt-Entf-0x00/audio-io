@@ -1,741 +1,1135 @@
-#pragma once
-
-#ifdef _MSC_VER
-#pragma warning(disable: 4996) // Disable 'fopen' unsafe warnings
-#endif
-
-// mpeg_layer3_quantizer.h
-// ISO 11172-3 Layer III quantization and nested iteration loops.
-
-#include <cmath>
-#include <cstring>
-#include "mpeg_layer3_tables.h"
-#include "mpeg_layer3_bitstream.h"
-#include "mpeg_layer3_huffman.h"
-
-// Quantize one MDCT coefficient using the MP3 power law quantizer.
-// xr = input MDCT value (float)
-// istep = 2^(-3/16 * (global_gain - 210))
-// Returns quantized integer (always >= 0; sign stored separately).
-static inline int mpeg_layer3_quantize_value(float xr, float istep) {
-    float ax  = fabsf(xr);
-    // ix = nint(ax^0.75 * istep)
-    float val = sqrtf(ax * sqrtf(ax)) * istep;
-    if (val > 8191.0f) {
-        return 8191;
-    }
-    int ix = (int) (val + 0.36f);  // rounding bias for better SNR
-    return ix;
-}
-
-// Quantize 576 MDCT coefficients with per-band scalefactors.
-// The scalefactor amplifies each band's coefficients before quantization,
-// giving finer resolution to bands that need it.
+// ============================================================
+// Datei:    mpeg_layer3_quantizer.h
+// Zweck:    Quantisierungs-Doppelschleife (Herzstück des Encoders):
 //
-// Decoder dequantization:
-//   scf_shift = scalefac_scale + 1
-//   band_gain = 2^(-(sf << scf_shift) / 4)
-//   which gives 2^(-sf/2) for scalefac_scale=0, 2^(-sf) for scalefac_scale=1
+//   Innere Schleife (Noise-Shaping):
+//     Quantisiere mit aktuellem global_gain + Scalefactoren.
+//     Berechne Rauschen je sfb. Erhöhe gezielte Scalefactoren
+//     wo Rauschen > xmin[sfb], bis alle Bänder unter Schwelle.
 //
-// Encoder compensates: sfb_amp = 2^(ss * sf) where ss = 0.5 or 1.0
-static void mpeg_layer3_quantize_sfb(const float *   xr,
-                                int *           ix,
-                                int             global_gain,
-                                const int *     scalefac,
-                                int             scalefac_scale,
-                                int             preflag,
-                                const uint8_t * sfb_table) {
-    float istep = powf(2.0f, -0.1875f * (float) (global_gain - 210));
-    float ss    = scalefac_scale ? 1.0f : 0.5f;
+//   Äußere Schleife (Rate-Loop):
+//     Zähle Huffman-Bits. Wenn zu viele → global_gain erhöhen
+//     (Bisektion statt linearer Suche — Größenordnung schneller).
+//
+//   Hinweis: Beide Schleifen bewusst in einer Datei, da die
+//   äußere die innere pro Iteration aufruft (eng verschachtelt).
+// Davor:    mpeg_layer3_mdct_forward.h
+// Danach:   mpeg_layer3_huffman_encoder.h
+// ============================================================
 
-    int pos = 0;
-    for (int sfb = 0; sfb_table[sfb] != 0 && pos < 576; sfb++) {
-        int width = sfb_table[sfb];
+#ifndef MPEG_LAYER3_QUANTIZER_H
+#define MPEG_LAYER3_QUANTIZER_H
 
-        int   sf      = scalefac[sfb] + (preflag ? mpeg_layer3_pretab[sfb] : 0);
-        float sfb_amp = (sf > 0) ? powf(2.0f, ss * (float) sf) : 1.0f;
+#include <math.h>
+#include <float.h>
+#include <stdio.h>
+#include <string.h>
+#include "../common/mpeg_layer3_scalefactor_bands.h"
+#include "mpeg_layer3_polyphase_analysis_filter.h"
+#include "mpeg_layer3_huffman_encoder.h"
+#include "../include/mpeg_layer3.h"
 
-        for (int j = 0; j < width && pos < 576; j++, pos++) {
-            float xr_adj = fabsf(xr[pos]) * sfb_amp;
-            float val    = sqrtf(xr_adj * sqrtf(xr_adj)) * istep;
-            int   q;
-            if (val > 8191.0f) {
-                q = 8191;
-            } else {
-                q = (int) (val + 0.36f);
-            }
-            ix[pos] = (xr[pos] >= 0.0f) ? q : -q;
+/* ------------------------------------------------------------------ */
+/* Quantization result for one frame                                 */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int global_gain[2][2];      /* [gr][ch]        */
+    int scalefac_compress[2][2];
+    int part2_3_length[2][2];   /* bits used        */
+    int big_values[2][2];
+    int table_select[2][2][3];
+    int region0_count[2][2];
+    int region1_count[2][2];
+    int scalefac_scale[2][2];
+    int preflag[2][2];
+    int count1table_select[2][2];
+    int window_switching[2][2];
+    int block_type[2][2];
+    int mixed_block[2][2];
+    int subblock_gain[2][2][3];
+} mpeg_layer3_frame_quant_result;
+
+static const uint8_t mpeg_layer3_mpeg2_scf_mod_encoder[24] = {
+    5,5,4,4,5,5,4,1,4,3,1,1,5,6,6,1,4,4,4,1,4,3,1,1
+};
+
+static const uint8_t mpeg_layer3_mpeg2_scf_partition_long[28] = {
+    6,5,5,5,6,5,5,5,6,5,7,3,11,10,0,0,7,7,7,0,6,6,6,3,8,8,5,0
+};
+
+static const uint8_t mpeg_layer3_mpeg2_scf_partitions_encoder[3][28] = {
+    { 6,5,5,5,6,5,5,5,6,5,7,3,11,10,0,0,7,7,7,0,6,6,6,3,8,8,5,0 },
+    { 9,9,9,9,9,9,12,6,18,18,0,0,12,12,12,0,12,9,9,6,15,12,9,0,0,0,0,0 },
+    { 6,9,9,9,6,9,12,6,15,18,0,0,6,15,12,0,6,12,9,6,6,18,9,0,0,0,0,0 }
+};
+
+static const int mpeg_layer3_slen_mpeg1_encoder[16][2] = {
+    {0,0},{0,1},{0,2},{0,3},{3,0},{1,1},{1,2},{1,3},
+    {2,1},{2,2},{2,3},{3,1},{3,2},{3,3},{4,2},{4,3}
+};
+
+static inline int mpeg_layer3_mpeg2_scalefac_layout(
+    int compress, int slen[4], int *offset)
+{
+    int scalar = compress;
+    *offset = 0;
+    while (scalar >= 0 && *offset <= 20) {
+        int product = 1;
+        for (int i = 3; i >= 0; --i) {
+            int modulus = mpeg_layer3_mpeg2_scf_mod_encoder[*offset + i];
+            slen[i] = (scalar / product) % modulus;
+            product *= modulus;
         }
+        scalar -= product;
+        *offset += 4;
     }
-    while (pos < 576) {
-        ix[pos++] = 0;
-    }
+    return scalar < 0;
 }
 
-// Simple quantize without scalefactors (Phase 1 compatible).
-// Kept for the initial global_gain search before outer loop kicks in.
-static void mpeg_layer3_quantize(const float * xr, int * ix, int global_gain) {
-    float istep = powf(2.0f, -0.1875f * (float) (global_gain - 210));
-    for (int i = 0; i < 576; i++) {
-        int q = mpeg_layer3_quantize_value(xr[i], istep);
-        ix[i] = (xr[i] >= 0.0f) ? q : -q;
-    }
-}
-
-// Compute quantization noise energy per SFB.
-// Noise = sum((xr[i] - dequant(ix[i]))^2) for each band.
-// Dequant matches standard: xr = |ix|^(4/3) * 2^((gg-210)/4) * 2^(-ss*sf)
-// where ss = 0.5 (scalefac_scale=0) or 1.0 (scalefac_scale=1).
-static void mpeg_layer3_calc_noise(const float *   xr,
-                              const int *     ix,
-                              int             global_gain,
-                              const int *     scalefac,
-                              int             scalefac_scale,
-                              int             preflag,
-                              const uint8_t * sfb_table,
-                              float *         noise) {
-    float step = powf(2.0f, 0.25f * (float) (global_gain - 210));
-    float ss   = scalefac_scale ? 1.0f : 0.5f;
-
-    int pos = 0;
-    for (int sfb = 0; sfb_table[sfb] != 0 && pos < 576; sfb++) {
-        int   width    = sfb_table[sfb];
-        int   sf       = scalefac[sfb] + (preflag ? mpeg_layer3_pretab[sfb] : 0);
-        float sfb_gain = (sf > 0) ? powf(2.0f, -ss * (float) sf) : 1.0f;
-
-        float n = 0.0f;
-        for (int j = 0; j < width && pos < 576; j++, pos++) {
-            // Dequantize
-            int   aix     = abs(ix[pos]);
-            float dequant = (float) aix;
-            // |ix|^(4/3): use pow for accuracy
-            if (aix > 0) {
-                dequant = powf((float) aix, 4.0f / 3.0f) * step * sfb_gain;
-            } else {
-                dequant = 0.0f;
-            }
-            if (ix[pos] < 0) {
-                dequant = -dequant;
-            }
-            float diff = xr[pos] - dequant;
-            n += diff * diff;
-        }
-        noise[sfb] = n;
-    }
-}
-
-// Count total Huffman bits for 576 quantized values.
-// Also fills out granule info: big_values, table_select, count1, etc.
-// Returns total bits for Huffman data (not including scalefactors).
-static int mpeg_layer3_count_bits(const int * ix, mpeg_layer3_granule_info & gi, const uint8_t * sfb_table, int sr_index) {
-    (void) sr_index;
-
-    // Find the three regions: big_values, count1, rzero
-    int rzero_pairs = mpeg_layer3_count_rzero(ix, 576);
-    int nz_end      = 576 - rzero_pairs * 2;
-
-    // count1: quadruples with |val| <= 1, scanning from end of nonzero region
-    int c1_start = nz_end;
-    int c1_count = 0;
-    {
-        int i = nz_end - 4;
-        while (i >= 0 && abs(ix[i]) <= 1 && abs(ix[i + 1]) <= 1 && abs(ix[i + 2]) <= 1 && abs(ix[i + 3]) <= 1) {
-            c1_start = i;
-            c1_count++;
-            i -= 4;
-        }
-    }
-
-    gi.big_values = c1_start / 2;
-
-    int bv_end = c1_start;  // end of big_values region (pair aligned)
-
-    // Region boundaries from SFB table.
-    int region_end[3] = { 0, 0, bv_end };
-
-    if (gi.block_type == 0) {
-        // Try a few region0_count values and pick the best.
-        int total_sfb   = 0;
-        int sfb_acc[22] = {};
-        {
-            int acc = 0;
-            for (int sfb = 0; sfb < 22; sfb++) {
-                acc += sfb_table[sfb];
-                sfb_acc[sfb] = acc;
-                if (acc <= bv_end) {
-                    total_sfb = sfb + 1;
+static inline int mpeg_layer3_mpeg2_choose_scalefac_compress(
+    const int *scalefac)
+{
+    int best = 0;
+    int best_bits = 1 << 30;
+    for (int compress = 0; compress < 512; ++compress) {
+        int slen[4] = {0, 0, 0, 0};
+        int offset = 0;
+        if (!mpeg_layer3_mpeg2_scalefac_layout(compress, slen, &offset))
+            continue;
+        int band = 0;
+        int bits = 0;
+        for (int group = 0; group < 4 && band < 21; ++group) {
+            int count = mpeg_layer3_mpeg2_scf_partitions_encoder[0][offset + group];
+            if (count > 21 - band) count = 21 - band;
+            int limit = slen[group] == 0 ? 0 : (1 << slen[group]) - 1;
+            for (int i = 0; i < count; ++i) {
+                if (scalefac[band++] > limit) {
+                    bits = 1 << 30;
+                    break;
                 }
+                bits += slen[group];
             }
+            if (bits == (1 << 30)) break;
         }
-
-        int best_r0 = 7, best_r1 = 0, best_rbits = 999999;
-        for (int r0t = 5; r0t < 11 && r0t < total_sfb; r0t++) {
-            int r1t = total_sfb - r0t - 1;
-            if (r1t < 0) {
-                r1t = 0;
-            }
-            if (r1t > 7) {
-                r1t = 7;
-            }
-            int re0  = (sfb_acc[r0t] < bv_end) ? sfb_acc[r0t] : bv_end;
-            int sfb1 = r0t + r1t + 1;
-            if (sfb1 > 21) {
-                sfb1 = 21;
-            }
-            int re1 = (sfb_acc[sfb1] < bv_end) ? sfb_acc[sfb1] : bv_end;
-
-            int t0    = mpeg_layer3_choose_table(ix, 0, re0 / 2);
-            int t1    = mpeg_layer3_choose_table(ix, re0, (re1 - re0) / 2);
-            int t2    = mpeg_layer3_choose_table(ix, re1, (bv_end - re1) / 2);
-            int rbits = 0;
-            for (int i = 0; i < re0; i += 2) {
-                rbits += mpeg_layer3_pair_bits(t0, ix[i], ix[i + 1]);
-            }
-            for (int i = re0; i < re1; i += 2) {
-                rbits += mpeg_layer3_pair_bits(t1, ix[i], ix[i + 1]);
-            }
-            for (int i = re1; i < bv_end; i += 2) {
-                rbits += mpeg_layer3_pair_bits(t2, ix[i], ix[i + 1]);
-            }
-            if (rbits < best_rbits) {
-                best_rbits = rbits;
-                best_r0    = r0t;
-                best_r1    = r1t;
-            }
+        if (band == 21 && bits < best_bits) {
+            best = compress;
+            best_bits = bits;
         }
-        gi.region0_count = best_r0;
-        gi.region1_count = best_r1;
-
-        // Compute region end positions
-        {
-            int acc = 0;
-            for (int sfb = 0; sfb <= gi.region0_count; sfb++) {
-                acc += sfb_table[sfb];
-            }
-            region_end[0] = (acc < bv_end) ? acc : bv_end;
-        }
-        {
-            int acc = 0;
-            for (int sfb = 0; sfb <= gi.region0_count + gi.region1_count + 1; sfb++) {
-                acc += sfb_table[sfb];
-            }
-            region_end[1] = (acc < bv_end) ? acc : bv_end;
-        }
-        region_end[2] = bv_end;
     }
-
-    // Choose Huffman tables for each region (3 regions for long blocks)
-    int n_regions  = 3;
-    int total_bits = 0;
-    int prev_end   = 0;
-
-    for (int r = 0; r < n_regions; r++) {
-        int pairs          = (region_end[r] - prev_end) / 2;
-        gi.table_select[r] = mpeg_layer3_choose_table(ix, prev_end, pairs);
-        for (int p = 0; p < pairs; p++) {
-            int i = prev_end + p * 2;
-            total_bits += mpeg_layer3_pair_bits(gi.table_select[r], ix[i], ix[i + 1]);
-        }
-        prev_end = region_end[r];
-    }
-
-    // Count1 region: try both tables, pick the smaller
-    int c1_bits_a = 0, c1_bits_b = 0;
-    for (int q = 0; q < c1_count; q++) {
-        int i = c1_start + q * 4;
-        int v = abs(ix[i]), w = abs(ix[i + 1]), x = abs(ix[i + 2]), y = abs(ix[i + 3]);
-        int idx   = v * 8 + w * 4 + x * 2 + y;
-        int signs = (v > 0) + (w > 0) + (x > 0) + (y > 0);
-        c1_bits_a += mpeg_layer3_count1a_len[idx] + signs;
-        c1_bits_b += mpeg_layer3_count1b_len[idx] + signs;
-    }
-
-    if (c1_bits_a <= c1_bits_b) {
-        gi.count1table_select = 0;
-        total_bits += c1_bits_a;
-    } else {
-        gi.count1table_select = 1;
-        total_bits += c1_bits_b;
-    }
-
-    return total_bits;
+    return best;
 }
 
-// Compute part2_length: number of bits for scalefactors.
-// Depends on scalefac_compress and which bands are transmitted.
-static int mpeg_layer3_part2_length(const mpeg_layer3_granule_info & gi, int gr, const int scfsi[4]) {
-    int slen1 = mpeg_layer3_slen[0][gi.scalefac_compress];
-    int slen2 = mpeg_layer3_slen[1][gi.scalefac_compress];
-    int bits  = 0;
+static inline int mpeg_layer3_mpeg2_scalefac_compress_fits(
+    const int *scalefac,
+    int         compress)
+{
+    int slen[4] = {0, 0, 0, 0};
+    int offset = 0;
+    if (!mpeg_layer3_mpeg2_scalefac_layout(compress, slen, &offset))
+        return 0;
 
-    // Long blocks: 4 scfsi groups
-    static const int band_start[4] = { 0, 6, 11, 16 };
-    static const int band_end[4]   = { 6, 11, 16, 21 };
-
-    for (int b = 0; b < 4; b++) {
-        if (gr == 0 || scfsi[b] == 0) {
-            int slen  = (b < 2) ? slen1 : slen2;
-            int count = band_end[b] - band_start[b];
-            bits += count * slen;
+    int band = 0;
+    for (int group = 0; group < 4 && band < 21; ++group) {
+        int count = mpeg_layer3_mpeg2_scf_partitions_encoder[0][offset + group];
+        if (count > 21 - band) count = 21 - band;
+        int limit = slen[group] == 0 ? 0 : (1 << slen[group]) - 1;
+        for (int i = 0; i < count; ++i) {
+            if (scalefac[band++] > limit)
+                return 0;
         }
+    }
+    return band == 21;
+}
+
+static inline int mpeg_layer3_mpeg2_choose_short_scalefac_compress(
+    const int *scalefac)
+{
+    int best = 0;
+    int best_bits = 1 << 30;
+    for (int compress = 0; compress < 512; ++compress) {
+        int slen[4] = {0, 0, 0, 0};
+        int offset = 0;
+        if (!mpeg_layer3_mpeg2_scalefac_layout(compress, slen, &offset))
+            continue;
+        int index = 21;
+        int bits = 0;
+        int valid = 1;
+        for (int group = 0; group < 4; ++group) {
+            int count = mpeg_layer3_mpeg2_scf_partitions_encoder[2][offset + group];
+            int limit = slen[group] == 0 ? 0 : (1 << slen[group]) - 1;
+            for (int i = 0; i < count; ++i) {
+                if (scalefac[index++] > limit) {
+                    valid = 0;
+                    break;
+                }
+                bits += slen[group];
+            }
+            if (!valid) break;
+        }
+        if (valid && bits < best_bits) {
+            best = compress;
+            best_bits = bits;
+        }
+    }
+    return best;
+}
+
+static inline int mpeg_layer3_mpeg2_short_scalefac_compress_fits(
+    const int *scalefac,
+    int         compress)
+{
+    int slen[4] = {0, 0, 0, 0};
+    int offset = 0;
+    if (!mpeg_layer3_mpeg2_scalefac_layout(compress, slen, &offset))
+        return 0;
+
+    int index = 21;
+    for (int group = 0; group < 4; ++group) {
+        int count = mpeg_layer3_mpeg2_scf_partitions_encoder[2][offset + group];
+        int limit = slen[group] == 0 ? 0 : (1 << slen[group]) - 1;
+        for (int i = 0; i < count; ++i) {
+            if (scalefac[index++] > limit)
+                return 0;
+        }
+    }
+    return index == 54;
+}
+
+static inline int mpeg_layer3_mpeg2_scalefac_bits(
+    int compress)
+{
+    int slen[4] = {0, 0, 0, 0};
+    int offset = 0;
+    if (!mpeg_layer3_mpeg2_scalefac_layout(compress, slen, &offset))
+        return 0;
+    int band = 0;
+    int bits = 0;
+    for (int group = 0; group < 4 && band < 21; ++group) {
+        int count = mpeg_layer3_mpeg2_scf_partitions_encoder[0][offset + group];
+        if (count > 21 - band) count = 21 - band;
+        bits += count * slen[group];
+        band += count;
     }
     return bits;
 }
 
-// Find the best scalefac_compress for the current scalefactors.
-// Returns the compress index (0..15) that can represent all scalefactors
-// with the fewest total bits.
-static int mpeg_layer3_best_scalefac_compress(const int * scalefac_l) {
-    // Find max scalefactor in each group
-    int max1 = 0;  // bands 0..10 (slen1)
-    int max2 = 0;  // bands 11..20 (slen2)
-    for (int sfb = 0; sfb < 11; sfb++) {
-        if (scalefac_l[sfb] > max1) {
-            max1 = scalefac_l[sfb];
-        }
-    }
-    for (int sfb = 11; sfb < 21; sfb++) {
-        if (scalefac_l[sfb] > max2) {
-            max2 = scalefac_l[sfb];
-        }
-    }
-
-    // Try all 16 compress values, pick the one with fewest bits
-    // that can represent the max values
-    int best_compress = 0;
-    int best_bits     = 999;
-
-    for (int c = 0; c < 16; c++) {
-        int s1       = mpeg_layer3_slen[0][c];
-        int s2       = mpeg_layer3_slen[1][c];
-        int max_val1 = (s1 > 0) ? ((1 << s1) - 1) : 0;
-        int max_val2 = (s2 > 0) ? ((1 << s2) - 1) : 0;
-
-        // Can this compress value represent our scalefactors?
-        if (max1 > max_val1 || max2 > max_val2) {
-            continue;
-        }
-
-        // Total bits for scalefactors (granule 0, no scfsi)
-        int bits = 11 * s1 + 10 * s2;
-        if (bits < best_bits) {
-            best_bits     = bits;
-            best_compress = c;
-        }
-    }
-    return best_compress;
+static inline int mpeg_layer3_mpeg2_short_scalefac_bits(
+    int compress)
+{
+    int slen[4] = {0, 0, 0, 0};
+    int offset = 0;
+    if (!mpeg_layer3_mpeg2_scalefac_layout(compress, slen, &offset))
+        return 0;
+    int bits = 0;
+    for (int group = 0; group < 4; ++group)
+        bits += mpeg_layer3_mpeg2_scf_partitions_encoder[2][offset + group] *
+                slen[group];
+    return bits;
 }
 
-// Inner loop: find minimum global_gain where Huffman bits fit the budget.
-// Bit count is monotonically decreasing with global_gain (higher gain = coarser
-// quantization = fewer bits). We want the smallest gain where bits <= budget.
-//
-// When hint_gain >= 0 (from a previous inner_loop call in the same outer loop),
-// the optimal gain is typically within a few steps. We scan linearly from the
-// hint instead of doing a full binary search on [0, 255]. This cuts the typical
-// iteration count from 8 to 3-4.
-//
-// scalefac: per-band scalefactors (NULL for initial call before outer loop).
-// hint_gain: previous global_gain from last inner_loop call, or -1 for full search.
-static int mpeg_layer3_inner_loop(const float *         xr,
-                             int *                 ix,
-                             mpeg_layer3_granule_info & gi,
-                             int                   available_bits,
-                             const uint8_t *       sfb_table,
-                             int                   sr_index,
-                             const int *           scalefac  = nullptr,
-                             int                   hint_gain = -1) {
-    // quantize + count_bits helper (avoids repeating the branch 5 times)
-    auto try_gain = [&](int g) -> int {
-        if (!scalefac || gi.scalefac_compress == 0) {
-            mpeg_layer3_quantize(xr, ix, g);
-        } else {
-            mpeg_layer3_quantize_sfb(xr, ix, g, scalefac, gi.scalefac_scale, gi.preflag, sfb_table);
-        }
-        for (int i = 0; i < 576; i++) {
-            if (abs(ix[i]) >= 8191) {
-                return available_bits + 1;  // saturated
+static inline int mpeg_layer3_mpeg1_choose_scalefac_compress(
+    const int *scalefac)
+{
+    int best = 0;
+    int best_bits = 1 << 30;
+    for (int compress = 0; compress < 16; ++compress) {
+        int slen1 = mpeg_layer3_slen_mpeg1_encoder[compress][0];
+        int slen2 = mpeg_layer3_slen_mpeg1_encoder[compress][1];
+        int ok = 1;
+        int bits = 0;
+        for (int sfb = 0; sfb < 21; ++sfb) {
+            int bits_here = (sfb < 11) ? slen1 : slen2;
+            int limit = bits_here > 0 ? ((1 << bits_here) - 1) : 0;
+            if (scalefac[sfb] > limit) {
+                ok = 0;
+                break;
             }
+            bits += bits_here;
         }
-        return mpeg_layer3_count_bits(ix, gi, sfb_table, sr_index);
-    };
-
-    int best_gain = 210;
-    int best_bits = available_bits + 1;
-
-    if (hint_gain >= 0) {
-        // Linear scan from hint. Typical cost: 3-4 try_gain calls.
-        int bits = try_gain(hint_gain);
-
-        if (bits <= available_bits) {
-            // Hint fits. Scan downward to find the minimum valid gain.
-            best_gain = hint_gain;
+        if (ok && bits < best_bits) {
+            best = compress;
             best_bits = bits;
-            for (int g = hint_gain - 1; g >= 0 && g >= hint_gain - 10; g--) {
-                bits = try_gain(g);
-                if (bits > available_bits) {
+        }
+    }
+    return best;
+}
+
+static inline int mpeg_layer3_mpeg1_scalefac_compress_fits(
+    const int *scalefac,
+    int compress)
+{
+    int slen1 = mpeg_layer3_slen_mpeg1_encoder[compress][0];
+    int slen2 = mpeg_layer3_slen_mpeg1_encoder[compress][1];
+    for (int sfb = 0; sfb < 21; ++sfb) {
+        int slen = (sfb < 11) ? slen1 : slen2;
+        int limit = slen > 0 ? (1 << slen) - 1 : 0;
+        if (scalefac[sfb] < 0 || scalefac[sfb] > limit)
+            return 0;
+    }
+    return 1;
+}
+
+static inline int mpeg_layer3_mpeg1_scalefac_payload_bits(int compress)
+{
+    return 11 * mpeg_layer3_slen_mpeg1_encoder[compress][0] +
+           10 * mpeg_layer3_slen_mpeg1_encoder[compress][1];
+}
+
+static inline int mpeg_layer3_mpeg1_choose_short_scalefac_compress(
+    const int *scalefac,
+    int mixed_block)
+{
+    int best = 0;
+    int best_bits = 1 << 30;
+    int long_bands = mixed_block ? 8 : 0;
+    for (int compress = 0; compress < 16; ++compress) {
+        int slen1 = mpeg_layer3_slen_mpeg1_encoder[compress][0];
+        int slen2 = mpeg_layer3_slen_mpeg1_encoder[compress][1];
+        int valid = 1;
+        int bits = 0;
+        for (int sfb = 0; sfb < long_bands; ++sfb) {
+            int width = sfb < 11 ? slen1 : slen2;
+            int limit = width > 0 ? (1 << width) - 1 : 0;
+            if (scalefac[sfb] < 0 || scalefac[sfb] > limit) {
+                valid = 0;
+                break;
+            }
+            bits += width;
+        }
+        for (int sfb = long_bands; valid && sfb < 12; ++sfb) {
+            int width = sfb < 6 ? slen1 : slen2;
+            int limit = width > 0 ? (1 << width) - 1 : 0;
+            for (int win = 0; win < 3; ++win) {
+                int value = scalefac[21 + sfb * 3 + win];
+                if (value < 0 || value > limit) {
+                    valid = 0;
                     break;
                 }
-                best_gain = g;
-                best_bits = bits;
+                bits += width;
             }
-        } else {
-            // Hint doesn't fit. Scan upward to find the first valid gain.
-            bool found = false;
-            for (int g = hint_gain + 1; g <= 255 && g <= hint_gain + 20; g++) {
-                bits = try_gain(g);
-                if (bits <= available_bits) {
-                    best_gain = g;
-                    best_bits = bits;
-                    found     = true;
-                    break;
+        }
+        if (valid && bits < best_bits) {
+            best = compress;
+            best_bits = bits;
+        }
+    }
+    return best;
+}
+
+static inline int mpeg_layer3_mpeg1_short_scalefac_compress_fits(
+    const int *scalefac,
+    int compress,
+    int mixed_block)
+{
+    int slen1 = mpeg_layer3_slen_mpeg1_encoder[compress][0];
+    int slen2 = mpeg_layer3_slen_mpeg1_encoder[compress][1];
+    int long_bands = mixed_block ? 8 : 0;
+    for (int sfb = 0; sfb < long_bands; ++sfb) {
+        int width = sfb < 11 ? slen1 : slen2;
+        int limit = width > 0 ? (1 << width) - 1 : 0;
+        if (scalefac[sfb] < 0 || scalefac[sfb] > limit)
+            return 0;
+    }
+    for (int sfb = long_bands; sfb < 12; ++sfb) {
+        int width = sfb < 6 ? slen1 : slen2;
+        int limit = width > 0 ? (1 << width) - 1 : 0;
+        for (int win = 0; win < 3; ++win) {
+            int value = scalefac[21 + sfb * 3 + win];
+            if (value < 0 || value > limit)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static inline int mpeg_layer3_mpeg1_short_scalefac_payload_bits(
+    int compress,
+    int mixed_block)
+{
+    int slen1 = mpeg_layer3_slen_mpeg1_encoder[compress][0];
+    int slen2 = mpeg_layer3_slen_mpeg1_encoder[compress][1];
+    int long_bands = mixed_block ? 8 : 0;
+    int bits = long_bands * slen1;
+    for (int sfb = long_bands; sfb < 12; ++sfb)
+        bits += 3 * (sfb < 6 ? slen1 : slen2);
+    return bits;
+}
+
+static inline int mpeg_layer3_mpeg1_gain_without_uniform_scalefac(
+    int global_gain,
+    int scalefac)
+{
+    int adjusted_gain = global_gain - 2 * scalefac;
+    return adjusted_gain < 0 ? 0 : adjusted_gain;
+}
+
+static inline int mpeg_layer3_mpeg1_scalefac_payload_bits_for_frame(
+    const int *scalefac)
+{
+    int compress = mpeg_layer3_mpeg1_choose_scalefac_compress(scalefac);
+    if (mpeg_layer3_mpeg1_scalefac_compress_fits(scalefac, compress))
+        return mpeg_layer3_mpeg1_scalefac_payload_bits(compress);
+
+    int uniform = 1;
+    for (int sfb = 1; sfb < 21; ++sfb) {
+        if (scalefac[sfb] != scalefac[0]) {
+            uniform = 0;
+            break;
+        }
+    }
+    if (uniform)
+        return 0;
+
+    int adjusted[57];
+    memcpy(adjusted, scalefac, sizeof(adjusted));
+    for (int sfb = 0; sfb < 21; ++sfb) {
+        adjusted[sfb] = (adjusted[sfb] + 1) / 2;
+        if (adjusted[sfb] > 7) adjusted[sfb] = 7;
+    }
+    compress = mpeg_layer3_mpeg1_choose_scalefac_compress(adjusted);
+    return mpeg_layer3_mpeg1_scalefac_compress_fits(adjusted, compress)
+        ? mpeg_layer3_mpeg1_scalefac_payload_bits(compress)
+        : 74;
+}
+
+/* ------------------------------------------------------------------ */
+/* Forward-declare Huffman bit-count estimator (from huffman_encoder) */
+/* ------------------------------------------------------------------ */
+
+/* Declared here as a forward reference; defined in huffman_encoder.h */
+static inline int mpeg_layer3_huffman_count_bits(
+    const int *ix, int n, int *out_big_values,
+    int table_select[3], int *region0, int *region1,
+    int *count1_table);
+
+/* ------------------------------------------------------------------ */
+/* Quantize one coefficient using the ISO formula                    */
+/*   ix = nint(|xr|^(3/4) / 2^((global_gain - 210 - 8*sfac_scale
+ *         * scalefac) / 4))                                         */
+/* ------------------------------------------------------------------ */
+
+static inline int mpeg_layer3_quantize_one(
+    float xr,
+    int   gain_factor,
+    int   scale_factor,
+    int   scalefac_scale)
+{
+    float ax = xr < 0.0f ? -xr : xr;
+    float step = powf(2.0f, 0.25f * (float)(gain_factor));
+    float sf_step = powf(2.0f,
+        -0.5f * (float)(scale_factor * (scalefac_scale ? 2 : 1)));
+    float norm = ax / (step * sf_step);
+    if (norm <= 0.0f) return 0;
+    int ix = (int)(powf(norm, 0.75f) + 0.36f);
+    if (ix > 8206) ix = 8206;
+    return (xr < 0.0f) ? -ix : ix;
+}
+
+/* ------------------------------------------------------------------ */
+/* Inner noise-shaping loop for one granule / one channel            */
+/* ------------------------------------------------------------------ */
+
+static inline void mpeg_layer3_quantize_inner_loop(
+    const float *xr,          /* 576 MDCT coefficients               */
+    const float *xmin,        /* 39 masking thresholds               */
+    int          sample_rate,
+    int          global_gain,
+    mpeg_layer3_block_type block_type,
+    int         *out_ix,      /* 576 quantized values (out)           */
+    int         *out_scalefac)/* 39 scalefactors (out)                */
+{
+    int sfb_idx = mpeg_layer3_sfb_index(sample_rate);
+
+    /* Start with zero scalefactors */
+    memset(out_scalefac, 0, 57 * sizeof(int));
+
+    /* Maximum iterations to avoid infinite loops */
+    int max_iter = 64;
+    int converged = 0;
+    int n_bands = 21;
+
+    while (!converged && max_iter-- > 0) {
+        converged = 1;
+
+        for (int sfb = 0; sfb < n_bands; ++sfb) {
+            int s0 = mpeg_layer3_sfb_long[sfb_idx][sfb];
+            int s1 = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
+            float max_mag = 0.0f;
+            for (int i = s0; i < s1; ++i) {
+                float mag = fabsf(xr[i]);
+                if (mag > max_mag) max_mag = mag;
+            }
+
+            if (max_mag > 1.0e-6f) {
+                float target = powf(2.0f, 0.25f * (float)(global_gain - 210));
+                float sf_est = log2f(max_mag / fmaxf(target, 1.0e-6f)) * 2.0f;
+                int sf = (int)lrintf(sf_est);
+                if (sf < 0) sf = 0;
+                if (sf > 15) sf = 15;
+                out_scalefac[sfb] = sf;
+            }
+
+            int gain_shift = out_scalefac[sfb];
+            for (int i = s0; i < s1; ++i)
+                out_ix[i] = mpeg_layer3_quantize_one(
+                    xr[i], global_gain - 210, gain_shift, 0);
+        }
+
+        for (int sfb = 0; sfb < n_bands; ++sfb) {
+            int s0 = mpeg_layer3_sfb_long[sfb_idx][sfb];
+            int s1 = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
+
+            float noise = 0.0f;
+                float threshold = (xmin[sfb] > 0.0f) ? xmin[sfb] : 1.0e-8f;
+            for (int i = s0; i < s1; ++i) {
+                int q = out_ix[i];
+                float magnitude = (float)(q < 0 ? -q : q);
+                float dequant = magnitude == 0.0f ? 0.0f :
+                    (float)(q < 0 ? -1 : 1) *
+                    powf(magnitude, 4.0f / 3.0f) *
+                    powf(2.0f, (float)(global_gain - 210) / 4.0f) *
+                    powf(2.0f, -0.5f * (float)out_scalefac[sfb]);
+                float diff = xr[i] - dequant;
+                noise += diff * diff;
+            }
+
+            if (noise > threshold && out_scalefac[sfb] < 15) {
+                ++out_scalefac[sfb];
+                converged = 0;
+            }
+        }
+    }
+
+    /* TODO: short-block and mixed-block scalefactors (sfb 21-38) */
+    (void)block_type;
+}
+
+static inline void mpeg_layer3_quantize_long_bands_for_gain(
+    const float *xr,
+    const float *xmin,
+    int sample_rate,
+    int gain,
+    int *out_ix,
+    int *out_scalefac)
+{
+    int sfb_idx = mpeg_layer3_sfb_index(sample_rate);
+    memset(out_ix, 0, 576 * sizeof(int));
+    memset(out_scalefac, 0, 57 * sizeof(int));
+
+    int n_bands = sample_rate >= 32000 ? 22 : 21;
+    for (int sfb = 0; sfb < n_bands; ++sfb) {
+        int s0 = mpeg_layer3_sfb_long[sfb_idx][sfb];
+        int s1 = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
+        int best_sf = 0;
+        float band_best_error = FLT_MAX;
+        float band_threshold = xmin[sfb] > 0.0f ? xmin[sfb] : 1.0e-4f;
+            float band_floor = band_threshold * (float)(s1 - s0);
+            int sf_limit = sfb == 21 ? 0 : 15;
+            for (int sf = 0; sf <= sf_limit; ++sf) {
+            float factor = powf(2.0f, 0.25f * (float)(gain - 210)
+                - 0.5f * (float)sf);
+            float error = 0.0f;
+            for (int i = s0; i < s1; ++i) {
+                float value = xr[i];
+                int q = mpeg_layer3_quantize_one(value, gain - 210, sf, 0);
+                int magnitude = q < 0 ? -q : q;
+                float reconstructed = magnitude == 0 ? 0.0f :
+                    (float)(q < 0 ? -1 : 1) *
+                    powf((float)magnitude, 4.0f / 3.0f) * factor;
+                float difference = value - reconstructed;
+                error += difference * difference;
+            }
+            if (error <= band_floor || error < band_best_error) {
+                if (error < band_best_error) {
+                    band_best_error = error;
+                    best_sf = sf;
+                }
+            } else if (error < band_best_error + band_floor) {
+                band_best_error = error;
+                best_sf = sf;
+            }
+        }
+        out_scalefac[sfb] = best_sf;
+        for (int i = s0; i < s1; ++i) {
+            float value = xr[i];
+            out_ix[i] = fabsf(value) < 1.0e-6f ? 0 :
+                mpeg_layer3_quantize_one(value, gain - 210, best_sf, 0);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Outer rate-control loop: bisection on global_gain                 */
+/* ------------------------------------------------------------------ */
+
+static inline void mpeg_layer3_quantize_outer_loop(
+    const float              *xr,
+    const float              *xmin,
+    int                       sample_rate,
+    int                       bit_budget,
+    mpeg_layer3_block_type    block_type,
+    int                      *out_ix,
+    int                      *out_scalefac,
+    int                      *out_global_gain,
+    int                      *out_bits_used,
+    int                      *out_big_values,
+    int                       out_table_select[3],
+    int                      *out_region0,
+    int                      *out_region1,
+    int                      *out_count1_table,
+    int                      *out_scalefac_scale)
+{
+    if (!xr || !xmin || !out_ix || !out_scalefac || !out_global_gain ||
+        !out_bits_used || !out_big_values || !out_table_select ||
+        !out_region0 || !out_region1 || !out_count1_table ||
+        !out_scalefac_scale)
+        return;
+
+    /* Use a magnitude-aware gain so larger spectra do not collapse to a
+     * zero- or saturation-prone state. However, the real MP3 encoder does
+     * not quantize every coefficient with one global scalar: each scalefactor
+     * band gets its own gain term. We therefore derive the global gain from
+     * the spectrum peak and then refine the coefficient quantization with the
+     * band-level scalefactors that were already computed in the noise-shaping
+     * loop.
+     *
+     * The hidden 0.08 analysis scale below was an artificial attenuation that
+     * systematically depressed gain estimates; the ISO quantizer operates on
+     * the raw MDCT coefficient magnitudes, not on a shrunk proxy signal.
+     */
+    int gain = 210;
+    float max_mag = 0.0f;
+    for (int i = 0; i < 576; ++i) {
+        float mag = fabsf(xr[i]);
+        if (mag > max_mag) max_mag = mag;
+    }
+
+    if (max_mag > 1.0e-6f) {
+        /* Keep the initial gain near the range of the direct Huffman table. */
+        float target = 15.0f;
+        float gain_ratio = powf(max_mag, 0.75f) / target;
+        if (gain_ratio > 1.0e-6f) {
+            /* q = |xr|^(3/4) * 2^(-3/16 * (gain - 210));
+             * solve that equation for the target magnitude. Smaller MDCT
+             * values therefore require a larger, coarser global_gain. */
+            float gain_shift = (16.0f / 3.0f) * log2f(gain_ratio);
+            gain = (int)lrintf(210.0f + gain_shift);
+        }
+    }
+    if (gain < 0) gain = 0;
+    if (gain > 255) gain = 255;
+
+    /* Choose the nearest gain with the lowest reconstruction error instead
+     * of trusting only the spectrum peak. Peak-only selection can make a
+     * whole frame jump between coarse quantization steps, heard as bubbling.
+     */
+    int search_start = gain - 32;
+    int search_end = gain + 32;
+    if (search_start < 0) search_start = 0;
+    if (search_end > 255) search_end = 255;
+    float best_error = FLT_MAX;
+    int best_gain = gain;
+    for (int candidate = search_start; candidate <= search_end; ++candidate) {
+        float factor = powf(2.0f, (float)(candidate - 210) / 4.0f);
+        float error = 0.0f;
+        for (int i = 0; i < 576; ++i) {
+            float value = xr[i];
+            int q = mpeg_layer3_quantize_one(value, candidate - 210, 0, 0);
+            int magnitude = q < 0 ? -q : q;
+            float reconstructed = magnitude == 0 ? 0.0f :
+                (float)(q < 0 ? -1 : 1) *
+                powf((float)magnitude, 4.0f / 3.0f) * factor;
+            float difference = value - reconstructed;
+            error += difference * difference;
+        }
+        if (error < best_error) {
+            best_error = error;
+            best_gain = candidate;
+        }
+    }
+    gain = best_gain;
+    int gain_adjustments = 0;
+    int minimum_over_budget_gain = -1;
+    int maximum_fit_gain = 256;
+    int minimum_unclipped_gain = 0;
+    int effective_gain = gain;
+
+retry_quantization:
+    effective_gain = gain;
+    memset(out_ix, 0, 576 * sizeof(int));
+    memset(out_scalefac, 0, 57 * sizeof(int));
+
+    int sfb_idx = mpeg_layer3_sfb_index(sample_rate);
+
+    (void)xmin;
+
+    float ordered[576] = {0};
+    if (block_type == MPEG_LAYER3_BLOCK_SHORT) {
+        for (int sfb = 0; sfb < 12; ++sfb) {
+            int band_start = mpeg_layer3_sfb_short[sfb_idx][sfb];
+            int band_end = mpeg_layer3_sfb_short[sfb_idx][sfb + 1];
+            int band_width = band_end - band_start;
+            for (int w = 0; w < 3; ++w) {
+                int destination = 3 * band_start + w * band_width;
+                for (int k = 0; k < band_width; ++k) {
+                    int line = band_start + k;
+                    int subband = line / 6;
+                    int in_subband = line % 6;
+                    ordered[destination + k] =
+                        xr[subband * 18 + w * 6 + in_subband];
                 }
             }
-            // Fallback: if scan didn't find it (rare, e.g. scalefac_scale toggle),
-            // binary search on the remaining range.
-            if (!found) {
-                int lo = hint_gain + 21;
-                int hi = 255;
-                while (lo <= hi) {
-                    int mid = (lo + hi) / 2;
-                    bits    = try_gain(mid);
-                    if (bits <= available_bits) {
-                        best_gain = mid;
-                        best_bits = bits;
-                        hi        = mid - 1;
-                    } else {
-                        lo = mid + 1;
+        }
+        for (int sfb = 0; sfb < 12; ++sfb) {
+            int band_start = mpeg_layer3_sfb_short[sfb_idx][sfb];
+            int band_end = mpeg_layer3_sfb_short[sfb_idx][sfb + 1];
+            int band_width = band_end - band_start;
+            for (int w = 0; w < 3; ++w) {
+                int start = 3 * band_start + w * band_width;
+                int end = start + band_width;
+                int best_sf = 0;
+                float short_best_error = FLT_MAX;
+                for (int sf = 0; sf <= 15; ++sf) {
+                    float factor = powf(2.0f, 0.25f * (float)(gain - 210)
+                        - 0.5f * (float)sf);
+                    float error = 0.0f;
+                    for (int i = start; i < end; ++i) {
+                        float value = ordered[i];
+                        int q = mpeg_layer3_quantize_one(
+                            value, gain - 210, sf, 0);
+                        int magnitude = q < 0 ? -q : q;
+                        float reconstructed = magnitude == 0 ? 0.0f :
+                            (float)(q < 0 ? -1 : 1) *
+                            powf((float)magnitude, 4.0f / 3.0f) * factor;
+                        float difference = value - reconstructed;
+                        error += difference * difference;
                     }
+                    if (error < short_best_error) {
+                        short_best_error = error;
+                        best_sf = sf;
+                    }
+                }
+                out_scalefac[21 + sfb * 3 + w] = best_sf;
+                for (int i = start; i < end; ++i) {
+                    float value = ordered[i];
+                    out_ix[i] = fabsf(value) < 1.0e-6f ? 0 :
+                        mpeg_layer3_quantize_one(
+                            value, gain - 210, best_sf, 0);
                 }
             }
         }
     } else {
-        // No hint: full binary search on [0, 255].
-        int lo = 0, hi = 255;
-        while (lo <= hi) {
-            int mid  = (lo + hi) / 2;
-            int bits = try_gain(mid);
-            if (bits <= available_bits) {
-                best_gain = mid;
-                best_bits = bits;
-                hi        = mid - 1;
+        int n_bands = sample_rate >= 32000 ? 22 : 21;
+        for (int sfb = 0; sfb < n_bands; ++sfb) {
+            int s0 = mpeg_layer3_sfb_long[sfb_idx][sfb];
+            int s1 = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
+            int best_sf = 0;
+            float band_best_error = FLT_MAX;
+            float band_threshold = (xmin[sfb] > 0.0f) ? xmin[sfb] : 1.0e-4f;
+            float band_floor = band_threshold;
+            float band_peak = 0.0f;
+            for (int i = s0; i < s1; ++i) {
+                float value = fabsf(xr[i]);
+                if (value > band_peak) band_peak = value;
+            }
+
+            int min_sf = 0;
+            int sf_limit = sfb == 21 ? 0 : 15;
+            for (int sf = 0; sf <= sf_limit; ++sf) {
+                float factor = powf(2.0f, 0.25f * (float)(gain - 210)
+                    - 0.5f * (float)sf);
+                float error = 0.0f;
+                for (int i = s0; i < s1; ++i) {
+                    float value = xr[i];
+                    int q = mpeg_layer3_quantize_one(
+                        value, gain - 210, sf, 0);
+                    int magnitude = q < 0 ? -q : q;
+                    float reconstructed = magnitude == 0 ? 0.0f :
+                        (float)(q < 0 ? -1 : 1) *
+                        powf((float)magnitude, 4.0f / 3.0f) * factor;
+                    float difference = value - reconstructed;
+                    error += difference * difference;
+                }
+                /* Penalize candidates that violate the band masking floor,
+                 * which keeps the quantizer from collapsing to zero amplitude in
+                 * active bands just because the global gain is coarsely set. */
+                if (error <= band_floor || (band_floor > 0.0f && error < band_best_error)) {
+                    if (error < band_best_error) {
+                        band_best_error = error;
+                        best_sf = sf;
+                    }
+                } else if (sf >= min_sf && error < band_best_error + band_floor) {
+                    band_best_error = error;
+                    best_sf = sf;
+                }
+            }
+            if (best_sf < min_sf) best_sf = min_sf;
+            out_scalefac[sfb] = best_sf;
+            for (int i = s0; i < s1; ++i) {
+                float v = xr[i];
+                if (fabsf(v) < 1.0e-6f) {
+                    out_ix[i] = 0;
+                    continue;
+                }
+                out_ix[i] = mpeg_layer3_quantize_one(
+                    v, gain - 210, best_sf, 0);
+            }
+        }
+    }
+
+    *out_scalefac_scale = 0;
+    if (sample_rate < 32000 && block_type != MPEG_LAYER3_BLOCK_SHORT) {
+        int compress = mpeg_layer3_mpeg2_choose_scalefac_compress(
+            out_scalefac);
+        if (!mpeg_layer3_mpeg2_scalefac_compress_fits(
+                out_scalefac, compress)) {
+            for (int sfb = 0; sfb < 21; ++sfb) {
+                out_scalefac[sfb] /= 2;
+                int s0 = mpeg_layer3_sfb_long[sfb_idx][sfb];
+                int s1 = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
+                for (int i = s0; i < s1; ++i)
+                    out_ix[i] = mpeg_layer3_quantize_one(
+                        xr[i], gain - 210, out_scalefac[sfb], 1);
+            }
+            *out_scalefac_scale = 1;
+        }
+    }
+    if (sample_rate < 32000 && block_type == MPEG_LAYER3_BLOCK_SHORT) {
+        int compress = mpeg_layer3_mpeg2_choose_short_scalefac_compress(
+            out_scalefac);
+        if (!mpeg_layer3_mpeg2_short_scalefac_compress_fits(
+                out_scalefac, compress)) {
+            for (int sfb = 0; sfb < 12; ++sfb) {
+                int band_start = mpeg_layer3_sfb_short[sfb_idx][sfb];
+                int band_end = mpeg_layer3_sfb_short[sfb_idx][sfb + 1];
+                int band_width = band_end - band_start;
+                for (int w = 0; w < 3; ++w) {
+                    int start = 3 * band_start + w * band_width;
+                    for (int k = 0; k < band_width; ++k) {
+                        int line = band_start + k;
+                        int subband = line / 6;
+                        int in_subband = line % 6;
+                        float value = xr[subband * 18 + w * 6 + in_subband];
+                        out_ix[start + k] = mpeg_layer3_quantize_one(
+                            value, gain - 210,
+                            out_scalefac[21 + sfb * 3 + w] / 2, 1);
+                    }
+                    out_scalefac[21 + sfb * 3 + w] =
+                        out_scalefac[21 + sfb * 3 + w] / 2;
+                }
+            }
+            *out_scalefac_scale = 1;
+        }
+    }
+    if (sample_rate >= 32000 && block_type == MPEG_LAYER3_BLOCK_SHORT) {
+        int compress = mpeg_layer3_mpeg1_choose_short_scalefac_compress(
+            out_scalefac, 0);
+        if (!mpeg_layer3_mpeg1_short_scalefac_compress_fits(
+                out_scalefac, compress, 0)) {
+            for (int short_sfb = 0; short_sfb < 12; ++short_sfb) {
+                int short_band_start =
+                    mpeg_layer3_sfb_short[sfb_idx][short_sfb];
+                int short_band_end =
+                    mpeg_layer3_sfb_short[sfb_idx][short_sfb + 1];
+                int short_band_width = short_band_end - short_band_start;
+                for (int win = 0; win < 3; ++win) {
+                    int sf_index = 21 + short_sfb * 3 + win;
+                    int sf = (out_scalefac[sf_index] + 1) / 2;
+                    if (sf > 7) sf = 7;
+                    out_scalefac[sf_index] = sf;
+                    int start = 3 * short_band_start + win * short_band_width;
+                    for (int k = 0; k < short_band_width; ++k)
+                        out_ix[start + k] = mpeg_layer3_quantize_one(
+                            ordered[start + k], effective_gain - 210, sf, 1);
+                }
+            }
+            *out_scalefac_scale = 1;
+        }
+    }
+    if (sample_rate >= 32000 && block_type != MPEG_LAYER3_BLOCK_SHORT) {
+        int compress = mpeg_layer3_mpeg1_choose_scalefac_compress(
+            out_scalefac);
+        if (!mpeg_layer3_mpeg1_scalefac_compress_fits(
+                out_scalefac, compress)) {
+            int common_scalefac = out_scalefac[0];
+            int uniform_scalefactors = 1;
+            for (int sfb = 1; sfb < 21; ++sfb) {
+                if (out_scalefac[sfb] != common_scalefac) {
+                    uniform_scalefactors = 0;
+                    break;
+                }
+            }
+            if (uniform_scalefactors) {
+                effective_gain =
+                    mpeg_layer3_mpeg1_gain_without_uniform_scalefac(
+                        effective_gain, common_scalefac);
+                memset(out_scalefac, 0, 57 * sizeof(out_scalefac[0]));
+                for (int i = 0; i < 576; ++i)
+                    out_ix[i] = mpeg_layer3_quantize_one(
+                        xr[i], effective_gain - 210, 0, 0);
+                *out_scalefac_scale = 0;
             } else {
-                lo = mid + 1;
-            }
-        }
-    }
-
-    // Final quantization with the best gain
-    if (best_bits > available_bits) {
-        // No gain fit the budget! Use maximum gain to minimize bits.
-        best_gain = 255;
-    }
-    gi.global_gain = best_gain;
-    if (!scalefac || gi.scalefac_compress == 0) {
-        mpeg_layer3_quantize(xr, ix, best_gain);
-    } else {
-        mpeg_layer3_quantize_sfb(xr, ix, best_gain, scalefac, gi.scalefac_scale, gi.preflag, sfb_table);
-    }
-    best_bits = mpeg_layer3_count_bits(ix, gi, sfb_table, sr_index);
-    
-    // Emergency safeguard: if it still overflows the physical budget, zero out lines from top to bottom
-    // to prevent the bitstream from being truncated and corrupted.
-    int orig_best_bits = best_bits;
-    while (best_bits > available_bits) {
-        int last_nz = 575;
-        while (last_nz >= 0 && ix[last_nz] == 0) {
-            last_nz--;
-        }
-        if (last_nz < 0) break;
-        
-        int start = (last_nz > 16) ? last_nz - 16 : 0;
-        for (int i = start; i <= last_nz; i++) {
-            ix[i] = 0;
-        }
-        best_bits = mpeg_layer3_count_bits(ix, gi, sfb_table, sr_index);
-    }
-    
-    static int p_cnt = 0;
-    if (p_cnt < 20) {
-        FILE* f = fopen(".data/debug_bits.txt", "a");
-        if (f) {
-            fprintf(f, "BUDGET: avail=%d, orig_best=%d, final_best=%d, gain=%d\n", available_bits, orig_best_bits, best_bits, best_gain);
-            fclose(f);
-        }
-        p_cnt++;
-    }
-    
-    return best_bits;
-}
-
-// Outer loop: iteratively adjust scalefactors to push quantization noise
-// below the masking thresholds computed by the psy model.
-//
-// Algorithm:
-//   1. Start with all scalefactors = 0, run inner loop
-//   2. Compute noise per SFB
-//   3. For each SFB where noise > xmin, bump its scalefactor
-//   4. Update scalefac_compress, recompute bit budget, re-run inner loop
-//   5. Repeat until noise is under control or we run out of iterations/bits
-//
-// xr: 576 MDCT coefficients
-// ix: 576 quantized output
-// gi: granule info (filled on return)
-// xmin: masking thresholds per SFB from psy model
-// available_bits: total bits for part2_3 (scalefactors + Huffman)
-// sfb_table: SFB widths
-// sr_index: sample rate index
-// gr: granule number (0 or 1)
-// scfsi: scfsi flags (for part2_length calculation)
-// Returns part2_3_length (scalefactor bits + Huffman bits).
-static int mpeg_layer3_outer_loop(const float *         xr,
-                             int *                 ix,
-                             mpeg_layer3_granule_info & gi,
-                             const float *         xmin,
-                             int                   available_bits,
-                             const uint8_t *       sfb_table,
-                             int                   sr_index,
-                             int                   gr,
-                             const int             scfsi[4]) {
-    // Initialize: no scalefactors
-    memset(&gi, 0, sizeof(gi));
-    gi.block_type = 0;
-
-    // Initial inner loop with flat quantization
-    int huff_bits     = mpeg_layer3_inner_loop(xr, ix, gi, available_bits, sfb_table, sr_index);
-    gi.part2_3_length = huff_bits;
-    int orig_best_gain = gi.global_gain;
-
-    // If no psy thresholds (all zero), skip outer loop
-    bool have_psy = false;
-    for (int sfb = 0; sfb < 21; sfb++) {
-        if (xmin[sfb] > 0.0f) {
-            have_psy = true;
-            break;
-        }
-    }
-    if (!have_psy) {
-        return gi.part2_3_length;
-    }
-
-    // Outer iteration loop (ISO 11172-3 Annex C.1.5.4.3).
-    // For each iteration:
-    //   - compute distortion per SFB
-    //   - bump scalefactor for EVERY band where noise > xmin
-    //   - re-run inner loop with updated scalefactors
-    //   - stop when all bands are under threshold or no bits left
-    //
-    // Max 25 passes: enough for convergence at all bitrates.
-    float               noise[22];  // 22 SFB bands before table terminator
-    int                 best_ix[576];
-    mpeg_layer3_granule_info best_gi     = gi;
-    int                 best_total  = gi.part2_3_length;
-    int                 best_over   = 21;      // start pessimistic
-    float               best_max_db = 999.0f;  // worst-band noise in dB over threshold
-    float               best_tot_db = 999.0f;  // total over-threshold noise in dB
-    memcpy(best_ix, ix, sizeof(best_ix));
-
-    for (int iter = 0; iter < 25; iter++) {
-        // Compute noise per SFB with current quantization
-        mpeg_layer3_calc_noise(xr, ix, gi.global_gain, gi.scalefac_l, gi.scalefac_scale, gi.preflag, sfb_table, noise);
-
-        // Compute noise metrics for 3-axis comparison (GPSYCHO approach).
-        // Instead of just counting bands over threshold, track:
-        //   - max_over_db: worst violation in dB (peak distortion)
-        //   - tot_over_db: sum of violations in dB (for average)
-        //   - over_count:  number of distorted bands
-        // This prefers solutions that minimize peak distortion and spread
-        // remaining noise evenly, rather than concentrating it in one band.
-        int   over_count  = 0;
-        float max_over_db = 0.0f;
-        float tot_over_db = 0.0f;
-
-        for (int sfb = 0; sfb < 21; sfb++) {
-            if (xmin[sfb] > 0.0f && noise[sfb] > xmin[sfb]) {
-                over_count++;
-                float over_db = 10.0f * log10f(noise[sfb] / xmin[sfb]);
-                tot_over_db += over_db;
-                if (over_db > max_over_db) {
-                    max_over_db = over_db;
+                for (int sfb = 0; sfb < 21; ++sfb) {
+                    int sf = (out_scalefac[sfb] + 1) / 2;
+                    if (sf > 7) sf = 7;
+                    out_scalefac[sfb] = sf;
+                    int start = mpeg_layer3_sfb_long[sfb_idx][sfb];
+                    int end = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
+                    for (int i = start; i < end; ++i)
+                        out_ix[i] = mpeg_layer3_quantize_one(
+                            xr[i], effective_gain - 210, sf, 1);
                 }
+                *out_scalefac_scale = 1;
             }
         }
+    }
 
-        // 3-axis quant_compare (inspired by advanced outer_loop models):
-        //   1. Clean (over=0) always beats dirty (over>0)
-        //   2. Among clean solutions: prefer fewer bits
-        //   3. Among dirty solutions: minimize peak, then average, then count
-        bool is_better = false;
-        if (over_count == 0 && best_over > 0) {
-            is_better = true;
-        } else if (over_count == 0 && best_over == 0) {
-            is_better = (gi.part2_3_length < best_total);
-        } else if (over_count > 0 && best_over > 0) {
-            // both dirty: compare peak distortion first
-            if (max_over_db < best_max_db - 0.5f) {
-                // significantly lower peak -> better
-                is_better = true;
-            } else if (max_over_db < best_max_db + 0.5f) {
-                // similar peak: compare average violation
-                float avg      = tot_over_db / (float) over_count;
-                float best_avg = (best_over > 0) ? best_tot_db / (float) best_over : 0.0f;
-                if (avg < best_avg - 0.3f) {
-                    is_better = true;
-                } else if (avg < best_avg + 0.3f) {
-                    // similar average: prefer fewer violated bands
-                    is_better = (over_count < best_over);
-                }
+    /* Keep the payload inside the available frame budget. The previous code
+     * selected gain by distortion only, so valid scalefactors could still
+     * produce a frame that the packer had to reject. */
+    {
+        int probe_big_values = 0;
+        int probe_tables[3] = { 13, 13, 13 };
+        int probe_region0 = 10;
+        int probe_region1 = 13;
+        int probe_count1 = 0;
+        uint8_t probe_data[1024] = {0};
+        mpeg_layer3_bit_writer probe_writer;
+        mpeg_layer3_bit_writer_init(
+            &probe_writer, probe_data, sizeof(probe_data));
+        mpeg_layer3_huffman_count_bits(
+            out_ix, 576, &probe_big_values, probe_tables,
+            &probe_region0, &probe_region1, &probe_count1);
+        int probe_bits = mpeg_layer3_huffman_encode_granule(
+            &probe_writer, out_ix, probe_big_values, probe_tables,
+            probe_region0, probe_region1, probe_count1);
+        if (probe_writer.overflow)
+            probe_bits = 1 << 30;
+        int coefficient_clipped = 0;
+        for (int i = 0; i < 576; ++i) {
+            if (abs(out_ix[i]) == 8206) {
+                coefficient_clipped = 1;
+                break;
             }
         }
-
-        if (is_better) {
-            best_gi     = gi;
-            best_total  = gi.part2_3_length;
-            best_over   = over_count;
-            best_max_db = max_over_db;
-            best_tot_db = tot_over_db;
-            memcpy(best_ix, ix, sizeof(best_ix));
+        int probe_total_bits = probe_bits;
+        if (sample_rate < 32000) {
+            int compress = mpeg_layer3_mpeg2_choose_scalefac_compress(
+                out_scalefac);
+            if (block_type == MPEG_LAYER3_BLOCK_SHORT)
+                compress = mpeg_layer3_mpeg2_choose_short_scalefac_compress(
+                    out_scalefac);
+            probe_total_bits += block_type == MPEG_LAYER3_BLOCK_SHORT
+                ? mpeg_layer3_mpeg2_short_scalefac_bits(compress)
+                : mpeg_layer3_mpeg2_scalefac_bits(compress);
+        } else if (block_type != MPEG_LAYER3_BLOCK_SHORT) {
+            probe_total_bits +=
+                mpeg_layer3_mpeg1_scalefac_payload_bits_for_frame(
+                    out_scalefac);
+        } else if (block_type == MPEG_LAYER3_BLOCK_SHORT) {
+            int compress = mpeg_layer3_mpeg1_choose_short_scalefac_compress(
+                out_scalefac, 0);
+            probe_total_bits +=
+                mpeg_layer3_mpeg1_short_scalefac_payload_bits(compress, 0);
         }
-
-        // If all bands are under threshold, we are done
-        if (over_count == 0) {
-            break;
-        }
-
-        static int dump_cnt = 0;
-        if (dump_cnt < 2 && gr == 0 && iter == 0) {
-            FILE* f = fopen(".data/debug_thrash.txt", "a");
-            if (f) {
-                fprintf(f, "FRAME %d iter %d gain %d orig %d\n", dump_cnt, iter, gi.global_gain, orig_best_gain);
-                for(int sfb=0; sfb<21; sfb++) {
-                    if (sfb_table[sfb]==0) break;
-                    fprintf(f, " sfb %d: noise %f xmin %f sf %d\n", sfb, noise[sfb], xmin[sfb], gi.scalefac_l[sfb]);
-                }
-                fclose(f);
-            }
-            dump_cnt++;
-        }
-
-        bool all_ok = true;
-        bool any_changed = false;
-        int pos = 0;
-        for (int sfb = 0; sfb < 21; sfb++) {
-            int width = sfb_table[sfb];
-            if (width == 0) break;
-            
-            bool clipped = false;
-            for (int j = 0; j < width; j++) {
-                if (ix[pos + j] >= 8191 || ix[pos + j] <= -8191) {
-                    clipped = true;
-                }
-            }
-            
-            if (xmin[sfb] > 0.0f && noise[sfb] > xmin[sfb]) {
-                if (gi.scalefac_l[sfb] < 15 && !clipped) {
-                    gi.scalefac_l[sfb]++;
-                    any_changed = true;
-                    all_ok = false;
-                }
-            }
-            pos += width;
-        }
-        
-        if (all_ok || !any_changed) {
-            break;
-        }
-        
-        // Anti-thrashing safeguard (fixes clipping at scalefac=15)
-        // If we increased scalefactors, we must check if the inner loop will
-        // just increase global_gain to compensate. If it does, we are at the
-        // physical bit ceiling. We should stop here.
-        if (gi.global_gain > orig_best_gain + 2) { 
-            break;
-        }
-
-        // Preflag: if HF bands need large scalefactors, enable preflag
-        // to get free amplification from the pretab table (ISO Table B.6).
-        // This saves bits: pretab adds 0-3 to HF scalefactors for free
-        // (encoded in a single bit rather than per-band bits).
-        if (!gi.preflag) {
-            int hf_need = 0;
-            for (int sfb = 11; sfb < 21; sfb++) {
-                if (gi.scalefac_l[sfb] >= 2 && mpeg_layer3_pretab[sfb] > 0) {
-                    hf_need++;
-                }
-            }
-            // Enable if at least 3 HF bands need boosting
-            if (hf_need >= 3) {
-                gi.preflag = 1;
-                for (int sfb = 0; sfb < 21; sfb++) {
-                    gi.scalefac_l[sfb] -= mpeg_layer3_pretab[sfb];
-                    if (gi.scalefac_l[sfb] < 0) {
-                        gi.scalefac_l[sfb] = 0;
+        if (coefficient_clipped && gain < 255 &&
+            gain_adjustments < 128) {
+            gain += 2;
+            if (gain > minimum_unclipped_gain)
+                minimum_unclipped_gain = gain;
+            ++gain_adjustments;
+            goto retry_quantization;
+        } else if (probe_total_bits > bit_budget || probe_total_bits > 4095) {
+            if (gain < 255 && gain_adjustments < 128) {
+                if (bit_budget < 4095 &&
+                    probe_total_bits > bit_budget) {
+                    minimum_over_budget_gain = gain;
+                    if (maximum_fit_gain <= 255 &&
+                        maximum_fit_gain - minimum_over_budget_gain <= 1) {
+                        gain = maximum_fit_gain;
+                    } else if (maximum_fit_gain <= 255) {
+                        gain = (maximum_fit_gain +
+                                minimum_over_budget_gain) / 2;
+                    } else {
+                        gain += 8;
+                        if (gain > 255) gain = 255;
                     }
+                } else {
+                    gain += 2;
                 }
+                ++gain_adjustments;
+                goto retry_quantization;
             }
-        }
-
-        // scalefac_scale: if any scalefactor exceeds 15 (4 bit max),
-        // double the step size. This halves all scalefactors but each
-        // step now represents sqrt(2) instead of 2^(1/4).
-        int max_sf = 0;
-        for (int sfb = 0; sfb < 21; sfb++) {
-            if (gi.scalefac_l[sfb] > max_sf) {
-                max_sf = gi.scalefac_l[sfb];
+        } else if (bit_budget < 4095 && gain > 0 &&
+                   gain_adjustments < 128) {
+            maximum_fit_gain = gain;
+            if (minimum_over_budget_gain >= 0) {
+                int lower_gain_bound = minimum_over_budget_gain;
+                if (lower_gain_bound < minimum_unclipped_gain)
+                    lower_gain_bound = minimum_unclipped_gain;
+                if (maximum_fit_gain - lower_gain_bound <= 1)
+                    goto rate_control_complete;
+                gain = (maximum_fit_gain + lower_gain_bound) / 2;
+            } else {
+                int lower_gain = gain > 8 ? gain - 8 : 0;
+                if (lower_gain < minimum_unclipped_gain)
+                    goto rate_control_complete;
+                gain = lower_gain;
             }
+            ++gain_adjustments;
+            goto retry_quantization;
         }
-        if (max_sf > 15 && !gi.scalefac_scale) {
-            gi.scalefac_scale = 1;
-            for (int sfb = 0; sfb < 21; sfb++) {
-                gi.scalefac_l[sfb] = (gi.scalefac_l[sfb] + 1) / 2;
-            }
-        }
+    }
+rate_control_complete:
 
-        // Clamp to 15
-        for (int sfb = 0; sfb < 21; sfb++) {
-            if (gi.scalefac_l[sfb] > 15) {
-                gi.scalefac_l[sfb] = 15;
-            }
-        }
-
-        // Update scalefac_compress and compute part2 bits
-        gi.scalefac_compress = mpeg_layer3_best_scalefac_compress(gi.scalefac_l);
-        int part2            = mpeg_layer3_part2_length(gi, gr, scfsi);
-        int huff_budget      = available_bits - part2;
-        if (huff_budget < 0) {
-            break;
-        }
-
-        // Re-run inner loop
-        huff_bits = mpeg_layer3_inner_loop(xr, ix, gi, huff_budget, sfb_table, sr_index);
-        int total = part2 + huff_bits;
-
-        if (total <= available_bits) {
-            gi.part2_3_length = total;
-        } else {
+    /* Use the actual coefficient distribution to size the Huffman payload.
+     * The current implementation is still scalar/reference, but it must not
+     * send an empty packet or a degenerate zero-valued big_values region. */
+    int bv = 0, ts[3] = { 13, 13, 13 }, r0 = 10, r1 = 13, c1 = 0;
+    for (int i = 575; i >= 0; --i) {
+        if (out_ix[i] != 0) {
+            bv = (i + 1 + 1) / 2;
             break;
         }
     }
-
-    // Restore best result
-    gi = best_gi;
-    memcpy(ix, best_ix, sizeof(best_ix));
-    gi.part2_3_length = best_total;
-    
-    static int f_cnt = 0;
-    if (f_cnt == 100 && gr == 0) {
-        FILE* f = fopen(".data/debug_final.txt", "w");
-        if (f) {
-            fprintf(f, "FRAME 100\nGAIN %d\nSCALEFACS:\n", gi.global_gain);
-            for(int i=0; i<21; i++) fprintf(f, "%d ", gi.scalefac_l[i]);
-            fprintf(f, "\nIX MAX: ");
-            int m = 0;
-            for(int i=0; i<576; i++) { if (abs(ix[i])>m) m = abs(ix[i]); }
-            fprintf(f, "%d\n", m);
-            fclose(f);
-        }
+    /* MPEG Layer III permits up to 288 big-value pairs for 576 lines.
+     * Values beyond pair 128 must remain in the pair-coded region; sending
+     * them through count1 corrupts any magnitude greater than one. */
+    if (bv > 288) bv = 288;
+    int bits = mpeg_layer3_huffman_count_bits(out_ix, 576, &bv, ts, &r0, &r1, &c1);
+    if (bits < 0) bits = 0;
+    if (sample_rate < 32000) {
+        int compress = mpeg_layer3_mpeg2_choose_scalefac_compress(out_scalefac);
+        if (block_type == MPEG_LAYER3_BLOCK_SHORT)
+            compress = mpeg_layer3_mpeg2_choose_short_scalefac_compress(
+                out_scalefac);
+        bits += block_type == MPEG_LAYER3_BLOCK_SHORT
+            ? mpeg_layer3_mpeg2_short_scalefac_bits(compress)
+            : mpeg_layer3_mpeg2_scalefac_bits(compress);
     }
-    if (gr == 0) f_cnt++;
 
-    return gi.part2_3_length;
+    *out_global_gain = effective_gain;
+    *out_bits_used = bits;
+    *out_big_values = bv;
+    memcpy(out_table_select, ts, sizeof(ts));
+    *out_region0 = r0;
+    *out_region1 = r1;
+    *out_count1_table = c1;
 }
+
+/* ------------------------------------------------------------------ */
+/* Frame-level quantization dispatcher                               */
+/* ------------------------------------------------------------------ */
+
+static inline void mpeg_layer3_quantize_frame(
+    const float (*mdct_out)[2][576],     /* [gr][ch] */
+    const float (*xmin)[2][39],
+    const mpeg_layer3_block_type (*block_types)[2],
+    int   n_gr, int n_ch, int sample_rate,
+    int   bitrate_kbps, int reservoir_bits,
+    mpeg_layer3_rate_mode rate_mode, int vbr_quality,
+    int  (*out_ix)[2][576],
+    int  (*out_scalefac)[2][57],
+    mpeg_layer3_frame_quant_result *out)
+{
+    (void)vbr_quality;
+
+    memset(out_ix, 0, sizeof(int) * 2 * 2 * 576);
+    memset(out_scalefac, 0, sizeof(int) * 2 * 2 * 57);
+    memset(out, 0, sizeof(*out));
+
+    for (int gr = 0; gr < n_gr; ++gr) {
+        for (int ch = 0; ch < n_ch; ++ch) {
+            int bit_budget;
+            if (rate_mode == MPEG_LAYER3_RATE_MODE_VBR) {
+                bit_budget = 4095 * 8;  /* near-unconstrained for VBR */
+            } else {
+                int coefficient = sample_rate < 32000 ? 72 : 144;
+                int frame_bits = coefficient * bitrate_kbps * 1000 / sample_rate * 8;
+                int side_bytes;
+                if (sample_rate < 32000)
+                    side_bytes = n_ch == 1 ? 9 : 17;
+                else
+                    side_bytes = n_ch == 1 ? 17 : 32;
+                /* frame_bits includes the 4-byte MPEG header; only the
+                 * remaining bytes are available to side info and main data. */
+                int main_bits = frame_bits - (4 + side_bytes) * 8 - 1;
+                if (main_bits < 0) main_bits = 0;
+                bit_budget = main_bits / (n_gr * n_ch);
+                bit_budget += reservoir_bits / (n_gr * n_ch);
+            }
+            int gain, bits, big_values, table_select[3], region0, region1, count1;
+            int scalefac_scale;
+            mpeg_layer3_quantize_outer_loop(
+                mdct_out[gr][ch], xmin[gr][ch],
+                sample_rate,
+                bit_budget,
+                block_types[gr][ch],
+                out_ix[gr][ch],
+                out_scalefac[gr][ch],
+                &gain, &bits, &big_values, table_select,
+                &region0, &region1, &count1, &scalefac_scale);
+
+            out->global_gain[gr][ch]     = gain;
+            out->part2_3_length[gr][ch]  = bits;
+            if (sample_rate < 32000) {
+                out->scalefac_compress[gr][ch] =
+                    (block_types[gr][ch] == MPEG_LAYER3_BLOCK_SHORT)
+                    ? mpeg_layer3_mpeg2_choose_short_scalefac_compress(
+                        out_scalefac[gr][ch])
+                    : mpeg_layer3_mpeg2_choose_scalefac_compress(
+                        out_scalefac[gr][ch]);
+            } else if (block_types[gr][ch] != MPEG_LAYER3_BLOCK_SHORT) {
+                out->scalefac_compress[gr][ch] =
+                    mpeg_layer3_mpeg1_choose_scalefac_compress(
+                        out_scalefac[gr][ch]);
+            } else {
+                out->scalefac_compress[gr][ch] =
+                    mpeg_layer3_mpeg1_choose_short_scalefac_compress(
+                        out_scalefac[gr][ch], 0);
+            }
+            out->big_values[gr][ch]      = big_values;
+            memcpy(out->table_select[gr][ch], table_select, sizeof(table_select));
+            out->region0_count[gr][ch]   = region0;
+            out->region1_count[gr][ch]   = region1;
+            out->count1table_select[gr][ch] = count1;
+            out->window_switching[gr][ch]= (block_types[gr][ch] != MPEG_LAYER3_BLOCK_LONG);
+            out->block_type[gr][ch]      = (int)block_types[gr][ch];
+            out->scalefac_scale[gr][ch]  = scalefac_scale;
+
+            int actual_tables[3] = {13, 13, 13};
+            int actual_big_values = 0;
+            int actual_region0 = 0;
+            int actual_region1 = 0;
+            int actual_count1 = 0;
+            int actual_bits = mpeg_layer3_huffman_count_bits(
+                out_ix[gr][ch], 576, &actual_big_values, actual_tables,
+                &actual_region0, &actual_region1, &actual_count1);
+            out->big_values[gr][ch] = actual_big_values;
+            memcpy(out->table_select[gr][ch], actual_tables,
+                   sizeof(actual_tables));
+            out->region0_count[gr][ch] = actual_region0;
+            out->region1_count[gr][ch] = actual_region1;
+            out->count1table_select[gr][ch] = actual_count1;
+
+            if (sample_rate < 32000) {
+                actual_bits += block_types[gr][ch] == MPEG_LAYER3_BLOCK_SHORT
+                    ? mpeg_layer3_mpeg2_short_scalefac_bits(
+                        out->scalefac_compress[gr][ch])
+                    : mpeg_layer3_mpeg2_scalefac_bits(
+                        out->scalefac_compress[gr][ch]);
+            } else if (block_types[gr][ch] != MPEG_LAYER3_BLOCK_SHORT) {
+                actual_bits += mpeg_layer3_mpeg1_scalefac_payload_bits(
+                    out->scalefac_compress[gr][ch]);
+            } else if (block_types[gr][ch] == MPEG_LAYER3_BLOCK_SHORT) {
+                actual_bits +=
+                    mpeg_layer3_mpeg1_short_scalefac_payload_bits(
+                        out->scalefac_compress[gr][ch], 0);
+            }
+            out->part2_3_length[gr][ch] = actual_bits;
+        }
+    }
+}
+
+#endif /* MPEG_LAYER3_QUANTIZER_H */

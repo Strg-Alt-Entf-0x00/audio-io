@@ -1,0 +1,29 @@
+# Detect text files and normalize them to LF in the repository.
+* text=auto
+
+# Preserve Windows command-script line endings in working trees.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Keep source code, build files, and documentation consistent across platforms.
+*.c text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+
+# Audio and generated binary files must not be normalized as text.
+*.mp3 binary
+*.wav binary
+*.flac binary
+*.oga binary
+*.ogg binary
+*.zip binary
+*.rar binary
+*.exe binary
+*.dll binary
+*.lib binary
+*.obj binary
+*.pdb binary

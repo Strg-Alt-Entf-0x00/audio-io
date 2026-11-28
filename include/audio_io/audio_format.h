@@ -23,7 +23,8 @@ enum class SampleFormat {
 enum class FileFormat {
     Unknown,
     Wave,           // WAV/WAVE (RIFF)
-    Mp3             // MPEG-1/2/2.5 Layer III
+    Mp3,            // MPEG-1/2/2.5 Layer III
+    Flac            // FLAC codec, in native FLAC or Ogg-FLAC container
 };
 
 // Complete audio format description

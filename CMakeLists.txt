@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
-project(audio-io VERSION 1.0.0 LANGUAGES CXX)
+project(audio-io VERSION 1.0.0 LANGUAGES C CXX)
+
+include(GNUInstallDirs)
 
 # C++20 required
 set(CMAKE_CXX_STANDARD 20)
@@ -24,9 +26,9 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
 else()
     message(STATUS "Compiler:       ${CMAKE_CXX_COMPILER_ID}")
 endif()
-message(STATUS "Codecs:         WAV, MP3 (decode + encode)")
+message(STATUS "Codecs:         WAV, MP3, FLAC/Ogg-FLAC (decode + encode)")
 message(STATUS "Features:       Resampling (Kaiser-Sinc), Channel Mix")
-message(STATUS "Metadata:       ID3v2 (MP3), RIFF INFO (WAV)")
+message(STATUS "Metadata:       ID3v2 (MP3), RIFF INFO (WAV), Vorbis comments/PICTURE (FLAC)")
 message(STATUS "========================================")
 message(STATUS "")
 
@@ -64,6 +66,7 @@ add_library(audio-io SHARED
     include/audio_io/audio_reader.h
     include/audio_io/audio_writer.h
     include/audio_io/audio_metadata.h
+    include/audio_io/flac.h
     include/audio_io/audio_stream.h
     include/audio_io/expected.h
     include/audio_io/export.h
@@ -94,26 +97,20 @@ add_library(audio-io SHARED
     src/metadata/riff_metadata_reader.cpp
     src/metadata/riff_info_writer.h
     src/metadata/riff_info_writer.cpp
+    src/metadata/flac_metadata_adapter.h
+    src/metadata/flac_metadata_adapter.cpp
     
     # WAV decoder
     src/wave/wave_decoder.h
     src/wave/wave_decoder.cpp
+
+    # FLAC codec
+    src/flac/flac_codec.cpp
     
     # MP3 codec (encode + decode)
     src/mp3/mpeg_layer3_codec.h
     src/mp3/mpeg_layer3_codec.cpp
-    src/mp3/mpeg_layer3_decoder.h
-    
-    # MP3 encoder
-    src/mp3/encoder/mpeg_layer3_encoder.h
-    src/mp3/encoder/mpeg_layer3_psychoacoustic.h
-    src/mp3/encoder/mpeg_layer3_tables.h
-    src/mp3/encoder/mpeg_layer3_quantizer.h
-    src/mp3/encoder/mpeg_layer3_bitstream.h
-    src/mp3/encoder/mpeg_layer3_polyphase_filter.h
-    src/mp3/encoder/mpeg_layer3_mdct.h
-    src/mp3/encoder/mpeg_layer3_huffman.h
-    src/mp3/encoder/mpeg_layer3_tables_data.h
+    src/mp3/mpeg_layer3_unity.c
 )
 
 # Windows-optimized I/O (optional, Windows only)
@@ -132,6 +129,7 @@ target_include_directories(audio-io
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mp3/include
 )
 
 # Platform-specific libraries
@@ -151,23 +149,51 @@ target_compile_definitions(audio-io
         AUDIO_IO_BUILDING_DLL
 )
 
+function(audio_io_copy_runtime_dll target)
+    if(WIN32)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:audio-io>
+                $<TARGET_FILE_DIR:${target}>
+        )
+    endif()
+endfunction()
+
 # Install rules (namespaced target: audio-io::audio-io)
 install(TARGETS audio-io
     EXPORT audio-io-targets
-    RUNTIME DESTINATION bin
-    LIBRARY DESTINATION lib
-    ARCHIVE DESTINATION lib
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT Runtime
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT Runtime NAMELINK_COMPONENT Development
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT Development
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
 install(DIRECTORY include/
-    DESTINATION include
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    COMPONENT Development
+)
+
+if(MSVC)
+    install(FILES "$<TARGET_PDB_FILE:audio-io>"
+        DESTINATION ${CMAKE_INSTALL_BINDIR}
+        COMPONENT Runtime
+        OPTIONAL
+    )
+endif()
+
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+    "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/audio-io"
+    COMPONENT Documentation
 )
 
 # Export cmake targets
 install(EXPORT audio-io-targets
     FILE audio-io-targets.cmake
     NAMESPACE audio-io::
-    DESTINATION lib/cmake/audio-io
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/audio-io
+    COMPONENT Development
 )
 
 # Package config
@@ -176,7 +202,7 @@ include(CMakePackageConfigHelpers)
 configure_package_config_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/audio-io-config.cmake.in
     ${CMAKE_CURRENT_BINARY_DIR}/audio-io-config.cmake
-    INSTALL_DESTINATION lib/cmake/audio-io
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/audio-io
 )
 
 write_basic_package_version_file(
@@ -188,7 +214,8 @@ write_basic_package_version_file(
 install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/audio-io-config.cmake
     ${CMAKE_CURRENT_BINARY_DIR}/audio-io-config-version.cmake
-    DESTINATION lib/cmake/audio-io
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/audio-io
+    COMPONENT Development
 )
 
 # Optional: Build tests (auto-disabled when used as subdirectory/FetchContent)
@@ -196,6 +223,7 @@ option(AUDIO_IO_BUILD_TESTS "Build audio-io tests" ${PROJECT_IS_TOP_LEVEL})
 
 if(AUDIO_IO_BUILD_TESTS)
     message(STATUS "Building tests: ENABLED")
+    enable_testing()
     add_subdirectory(tests)
 else()
     message(STATUS "Building tests: DISABLED (not top-level project)")
@@ -209,5 +237,27 @@ if(AUDIO_IO_BUILD_TOOLS)
     add_subdirectory(tools)
 else()
     message(STATUS "Building tools: DISABLED (not top-level project)")
+endif()
+
+# Optional: Build usage examples
+option(AUDIO_IO_BUILD_EXAMPLES "Build audio-io examples" ${PROJECT_IS_TOP_LEVEL})
+
+if(AUDIO_IO_BUILD_EXAMPLES)
+    message(STATUS "Building examples: ENABLED")
+    add_subdirectory(examples)
+else()
+    message(STATUS "Building examples: DISABLED (not top-level project)")
+endif()
+
+if(PROJECT_IS_TOP_LEVEL)
+    set(CPACK_PACKAGE_NAME "audio-io")
+    set(CPACK_PACKAGE_VENDOR "Strg-Alt-Entf-0x00")
+    set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+    set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "C++20 WAV, MP3, and FLAC audio I/O library")
+    set(CPACK_PACKAGE_CONTACT "Strg-Alt-Entf-0x00")
+    set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+    set(CPACK_COMPONENTS_ALL Runtime Development Documentation Tools)
+    set(CPACK_GENERATOR "ZIP")
+    include(CPack)
 endif()
 

@@ -1,697 +1,526 @@
-#pragma once
+// ============================================================
+// Datei:    mpeg_layer3_encoder.h
+// Zweck:    Public-API-Implementierung des Encoders. Hält den
+//           gesamten Encoder-State und ruft alle Pipeline-Stufen
+//           in der richtigen Reihenfolge auf:
+//
+//   1. polyphase_analysis_filter  → 32 Subband-Samples/Zeitschritt
+//   2. transient_detector         → Block-Switch-Entscheidung
+//   3. psychoacoustic_model       → xmin[sfb] (Maskierungsschwellen)
+//   4. stereo_mode_selector       → LR/MS/Intensity-Entscheidung
+//   5. mdct_forward               → MDCT-Koeffizienten
+//   6. quantizer                  → ix[576] + Scalefactoren
+//   7. huffman_encoder            → Bit-Strings + Regionsgrenzen
+//   8. bit_reservoir_writer       → Reservoir-Buchhaltung
+//   9. bitstream_writer           → Frame-Bytes
+//
+// Davor:    —  (Entry Point für den Nutzer)
+// Danach:   alle Encoder-Stufen-Header
+// ============================================================
 
-#ifdef _MSC_VER
-#pragma warning(disable: 4996) // Disable 'fopen' unsafe warnings
+#ifndef MPEG_LAYER3_ENCODER_H
+#define MPEG_LAYER3_ENCODER_H
+
+#include "../include/mpeg_layer3.h"
+
+#include "../common/mpeg_layer3_bit_writer.h"
+#include "../common/mpeg_layer3_frame_header_format.h"
+#include "../common/mpeg_layer3_scalefactor_bands.h"
+#include "../common/mpeg_layer3_window_functions.h"
+#include "../common/mpeg_layer3_tables.h"
+#include "../common/mpeg_layer3_simd_dispatch.h"
+
+/* Internal constants are needed by the early pipeline headers. */
+#define MPEG_LAYER3_PCM_BUFFER_SAMPLES  4096
+#define MPEG_LAYER3_FRAME_BUFFER_BYTES  4096
+#define MPEG_LAYER3_RESERVOIR_MAX_BYTES  511
+
+#include "mpeg_layer3_polyphase_analysis_filter.h"
+#include "mpeg_layer3_transient_detector.h"
+#include "mpeg_layer3_psychoacoustic_model.h"
+#include "mpeg_layer3_stereo_mode_selector.h"
+#include "mpeg_layer3_mdct_forward.h"
+#include "mpeg_layer3_quantizer.h"
+#include "mpeg_layer3_huffman_encoder.h"
+#include "mpeg_layer3_bit_reservoir_writer.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+#if defined(_WIN32)
+#include <windows.h>
 #endif
 
-// mpeg_layer3_encoder.h
-// MPEG-1 Layer III audio encoder, CBR, 32/44.1/48 kHz, mono/stereo.
-//
-// Usage:
-//   mpeg_layer3_t * encoder = mpeg_layer3_init(44100, 2, 128);
-//   while (have_audio) {
-//       const uint8_t * mp3 = mpeg_layer3_encode(encoder, pcm, samples, &size);
-//       fwrite(mp3, 1, size, fp);
-//   }
-//   const uint8_t * mp3 = mpeg_layer3_flush(encoder, &size);
-//   fwrite(mp3, 1, size, fp);
-//   mpeg_layer3_free(encoder);
-//
-// PCM input: planar float [ch0: N samples] [ch1: N samples]
-// Output: raw MP3 frames (no ID3 tags)
-//
-// clang-format off
-// Order matters: tables.h defines constants used by all other headers.
-#include "mpeg_layer3_tables.h"
-#include "mpeg_layer3_bitstream.h"
-#include "mpeg_layer3_polyphase_filter.h"
-#include "mpeg_layer3_huffman.h"
-#include "mpeg_layer3_mdct.h"
-#include "mpeg_layer3_psychoacoustic.h"
-#include "mpeg_layer3_quantizer.h"
-// clang-format on
+/* ------------------------------------------------------------------ */
+/* Internal constants                                                 */
+/* ------------------------------------------------------------------ */
 
-#include <cstdlib>
-#include <cstring>
+/* ------------------------------------------------------------------ */
+/* Encoder state struct                                               */
+/* ------------------------------------------------------------------ */
 
-// Encoder state.
 struct mpeg_layer3_encoder {
-  // Config
-  int sample_rate;
-  int channels;
-  int bitrate_kbps;
-  int sr_index; // 0=44100, 1=48000, 2=32000
+    mpeg_layer3_encoder_config cfg;
+    mpeg_layer3_simd_table     simd;
 
-  // Frame geometry
-  int frame_samples;   // always 1152 for MPEG1 Layer III
-  int slots_per_frame; // frame size in bytes (varies with padding)
+    /* ---- Input PCM ring buffer ---- */
+    float   pcm_buf[2][MPEG_LAYER3_PCM_BUFFER_SAMPLES]; /* [ch][sample] */
+    int     pcm_write;    /* next write position */
+    int     pcm_read;     /* next read position  */
+    int     pcm_avail;    /* samples available per channel */
 
-  // Per channel state
-  mpeg_layer3_filter filter[2];  // analysis filterbank
-  float subband_previous[2][32][18]; // subband overlap memory
-  float subband_current[2][32][18];  // current granule subbands
-  mpeg_layer3_psy psychoacoustic;           // psychoacoustic model
+    /* ---- Polyphase analysis state ---- */
+    float   analysis_buf[2][512];  /* history per channel */
+    int     analysis_offset[2];    /* circular write offset for the 512-sample analysis FIFO */
 
-  // Bit reservoir: tracks unused bits from previous frames that can be borrowed.
-  int reservoir_size; // current reservoir size in bits
-  int reservoir_max;  // max: 511 bytes * 8 = 4088 bits
+    /* ---- MDCT overlap-add state ---- */
+    float   mdct_overlap[2][32][18];
 
-  // Adaptive lowpass: MDCT line index above which coefficients are zeroed.
-  // Saves bits at low bitrates by not encoding inaudible HF content.
-  int lowpass_line;
+    /* ---- Psychoacoustic model state ---- */
+    float   psy_prev_pcm[2][1024];    /* previous PCM for FFT */
+    float   psy_prev_phase[2][1024];  /* previous FFT phases   */
+    float   psy_prev_amp[2][1024];    /* previous FFT amps     */
 
-  // PCM input buffer (accumulates until we have 1152 samples)
-  float *pcm_buf; // interleaved buffer: [ch0_1152][ch1_1152]
-  int pcm_fill;   // samples accumulated per channel
+    /* ---- Transient detector state ---- */
+    float   transient_prev_energy[2][8]; /* prior sub-window energies */
+    int     transient_short_state[2];    /* previous long/short mode */
 
-  // Output buffer (holds accumulated MP3 frames for one encode call)
-  uint8_t *out_buf;
-  int out_capacity;
-  int out_written;
+    /* ---- Bit reservoir ---- */
+    int     reservoir_bits;  /* bits currently in reservoir */
+    int     padding_remainder;
 
-  // Scratch buffer for one frame (max ~1441 bytes at 320kbps/32kHz)
-  uint8_t frame_buf[2048];
+    /* ---- VBR/ABR state ---- */
+    long long total_frames;
+    long long total_bytes;
 
-  // Main data scratch: written separately from header+sideinfo for reservoir
-  uint8_t main_data_scratch[2048];
+    /* ---- Xing header support ---- */
+    uint32_t xing_toc[100];     /* seek table */
+    uint32_t xing_frame_count;
+    uint64_t xing_byte_count;
+    /* byte offset where the first frame starts in the output stream */
+    size_t   xing_frame_offset;
 
-  // Pending frame: we delay output by one frame so we can write the next
-  // frame's main_data overflow into the current frame's unused tail.
-  // This is how the bit reservoir works.
-  uint8_t pending_frame[2048];
-  int pending_bytes;  // size of pending frame (0 = no pending frame)
-  int pending_main_data_end; // byte offset where main_data ends in pending_frame
+    /* ---- Current-frame scratchpad ---- */
+    float   subband[2][2][18][32]; /* [gr][ch][time][sb] */
+    float   mdct_out[2][2][576]; /* [gr][ch][freq_line] */
+    int     ix[2][2][576];       /* [gr][ch]: quantized */
+    int     scalefac[2][2][57];  /* long bands + 12 short bands x 3 windows */
+    float   xmin[2][2][39];      /* [gr][ch][sfb]: masking thresholds */
+    mpeg_layer3_block_type block_type[2][2]; /* [gr][ch] */
 
-  // Padding state (for 44100 Hz which needs alternating padding)
-  int pad_remainder;
+    /* ---- Frame output scratch ---- */
+    uint8_t frame_buf[MPEG_LAYER3_FRAME_BUFFER_BYTES];
 
-  // VBR parameters
-  int vbr_min_kbps;
-  int vbr_max_kbps;
-  float vbr_quality; // 0.0 to 1.0
-  bool is_vbr;
+    /* Optional forensic trace, enabled with MPEG_LAYER3_TRACE=<csv path>. */
+    FILE    *trace_file;
+    uint64_t trace_frame;
 };
 
-// Initialize encoder.
-static mpeg_layer3_encoder *mpeg_layer3_init(int sample_rate, int channels, int bitrate_kbps,
-                             int vbr_max = 0, float vbr_qual = 0.5f) {
-  mpeg_layer3_encoder *encoder = (mpeg_layer3_encoder *)calloc(1, sizeof(mpeg_layer3_encoder));
-  if (!encoder) {
-    return nullptr;
-  }
-
-  encoder->sample_rate = sample_rate;
-  encoder->channels = channels;
-  encoder->bitrate_kbps = bitrate_kbps;
-  encoder->is_vbr = (vbr_max > 0);
-  encoder->vbr_min_kbps = bitrate_kbps;
-  encoder->vbr_max_kbps = vbr_max;
-  encoder->vbr_quality = vbr_qual;
-  encoder->frame_samples = 1152;
-
-  // Determine sample rate index
-  if (sample_rate == 44100) {
-    encoder->sr_index = 0;
-  } else if (sample_rate == 48000) {
-    encoder->sr_index = 1;
-  } else if (sample_rate == 32000) {
-    encoder->sr_index = 2;
-  } else {
-    free(encoder);
-    return nullptr;
-  }
-
-  // Init subsystems
-  for (int ch = 0; ch < channels; ch++) {
-    encoder->filter[ch].init();
-  }
-  memset(encoder->subband_previous, 0, sizeof(encoder->subband_previous));
-  encoder->psychoacoustic.init();
-  encoder->psychoacoustic.init_ath(encoder->sr_index, mpeg_layer3_sfb_long[encoder->sr_index], sample_rate);
-
-  // Bit reservoir: max 511 bytes (9 bit field main_data_begin)
-  encoder->reservoir_size = 0;
-  encoder->reservoir_max = 511 * 8;
-
-  // Adaptive lowpass: cut HF that wastes bits at low bitrates.
-  // Cutoff per total bitrate in Hz. Higher bitrates preserve more bandwidth.
-  {
-    static const struct {
-      int kbps;
-      int hz;
-    } lp_table[] = {{8, 2000},    {16, 3700},   {24, 3900},   {32, 5500},
-                    {40, 7000},   {48, 7500},   {56, 10000},  {64, 11000},
-                    {80, 13500},  {96, 15100},  {112, 15600}, {128, 17000},
-                    {160, 17500}, {192, 18600}, {224, 19400}, {256, 19700},
-                    {320, 20500}};
-
-    static const int lp_count = (int)(sizeof(lp_table) / sizeof(lp_table[0]));
-
-    // Find nearest bitrate in table
-    int best = 0;
-    int best_dist = 999;
-    for (int i = 0; i < lp_count; i++) {
-      int dist = abs(bitrate_kbps - lp_table[i].kbps);
-      if (dist < best_dist) {
-        best_dist = dist;
-        best = i;
-      }
-    }
-    float cutoff_hz = (float)lp_table[best].hz;
-
-    // MDCT line corresponding to cutoff: 576 lines cover 0..samplerate/2
-    float freq_per_line = (float)sample_rate / (2.0f * 576.0f);
-    encoder->lowpass_line = (int)(cutoff_hz / freq_per_line);
-    if (encoder->lowpass_line > 576) {
-      encoder->lowpass_line = 576;
-    }
-  }
-
-  // Allocate buffers
-  encoder->pcm_buf = (float *)calloc(1152 * channels, sizeof(float));
-  encoder->pcm_fill = 0;
-
-  encoder->out_capacity = 2048;
-  encoder->out_buf = (uint8_t *)malloc(encoder->out_capacity);
-  encoder->out_written = 0;
-
-  encoder->pad_remainder = 0;
-
-  // No pending frame at start
-  encoder->pending_bytes = 0;
-  encoder->pending_main_data_end = 0;
-
-  return encoder;
+static inline double mpeg_layer3_trace_now(void)
+{
+#if defined(_WIN32)
+    LARGE_INTEGER counter;
+    LARGE_INTEGER frequency;
+    QueryPerformanceCounter(&counter);
+    QueryPerformanceFrequency(&frequency);
+    return (double)counter.QuadPart / (double)frequency.QuadPart;
+#else
+    return (double)clock() / (double)CLOCKS_PER_SEC;
+#endif
 }
 
-// Free encoder.
-static void mpeg_layer3_free(mpeg_layer3_encoder *encoder) {
-  if (!encoder) {
-    return;
-  }
-  free(encoder->pcm_buf);
-  free(encoder->out_buf);
-  free(encoder);
+/* This stage needs the complete encoder state, so include it after the struct. */
+#include "mpeg_layer3_bitstream_writer.h"
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                            */
+/* ------------------------------------------------------------------ */
+
+static inline int mpeg_layer3_enc_validate_config(
+    const mpeg_layer3_encoder_config *cfg)
+{
+    if (!cfg) return MPEG_LAYER3_ERR_NULL_PTR;
+    if (cfg->channels < 1 || cfg->channels > 2) return MPEG_LAYER3_ERR_CONFIG;
+    if (mpeg_layer3_sfb_index(cfg->sample_rate) < 0) return MPEG_LAYER3_ERR_CONFIG;
+    if (cfg->enable_xing_header != 0 || cfg->enable_gapless_info != 0)
+        return MPEG_LAYER3_ERR_CONFIG;
+    if (cfg->rate_mode == MPEG_LAYER3_RATE_MODE_VBR) {
+        if (cfg->vbr_quality < 0 || cfg->vbr_quality > 9)
+            return MPEG_LAYER3_ERR_CONFIG;
+    } else {
+        if (cfg->bitrate_kbps <= 0) return MPEG_LAYER3_ERR_CONFIG;
+    }
+    return MPEG_LAYER3_OK;
 }
 
-// Compute padding for this frame (needed at 44100 Hz).
-static int mpeg_layer3_get_padding(mpeg_layer3_encoder *encoder) {
-  int dif = (144 * encoder->bitrate_kbps * 1000) % encoder->sample_rate;
-  encoder->pad_remainder -= dif;
-  if (encoder->pad_remainder < 0) {
-    encoder->pad_remainder += encoder->sample_rate;
-    return 1;
-  }
-  return 0;
+/* ------------------------------------------------------------------ */
+/* API implementations                                                */
+/* ------------------------------------------------------------------ */
+
+mpeg_layer3_encoder *mpeg_layer3_encoder_create(
+    const mpeg_layer3_encoder_config *cfg)
+{
+    if (mpeg_layer3_enc_validate_config(cfg) != MPEG_LAYER3_OK)
+        return NULL;
+
+    mpeg_layer3_encoder *enc =
+        (mpeg_layer3_encoder *)calloc(1, sizeof(mpeg_layer3_encoder));
+    if (!enc) return NULL;
+
+    enc->cfg = *cfg;
+    mpeg_layer3_simd_table_init(&enc->simd, cfg->simd_override);
+
+    const char *trace_path = getenv("MPEG_LAYER3_TRACE");
+    if (trace_path && trace_path[0] != '\0') {
+        if (fopen_s(&enc->trace_file, trace_path, "w") == 0) {
+            fprintf(enc->trace_file, "# trace_version=3,encoder=mpeg_layer3,sample_rate=%d,channels=%d,bitrate_kbps=%d\n",
+                cfg->sample_rate, cfg->channels, cfg->bitrate_kbps);
+            fprintf(enc->trace_file,
+                "frame,granule,channel,block_type,global_gain,part2_3_length,"
+                "scalefac_compress,scalefac_scale,preflag,big_values,table0,table1,table2,frame_bytes,analysis_seconds,"
+                "quant_seconds,pack_seconds,subband_energy,mdct_energy,mdct_peak,quant_energy,psy_threshold_energy,"
+                "nonzero,max_abs,mdct_peak_index,quant_peak_index,"
+                "short_scalefac_nonzero,short_scalefac_max");
+            for (int sfb = 0; sfb < 22; ++sfb)
+                fprintf(enc->trace_file, ",mdct_energy_sfb_%02d", sfb);
+            for (int sfb = 0; sfb < 22; ++sfb)
+                fprintf(enc->trace_file, ",scalefac_sfb_%02d", sfb);
+            fputc('\n', enc->trace_file);
+        }
+    }
+    return enc;
 }
 
-// Encode one complete frame (1152 samples per channel).
-// pcm: planar float [ch0: 1152 samples][ch1: 1152 samples]
-// Returns number of bytes written to encoder->frame_buf.
-static int mpeg_layer3_encode_frame(mpeg_layer3_encoder *encoder, const float *pcm) {
-  int num_channels = encoder->channels;
-  int padding = mpeg_layer3_get_padding(encoder);
+void mpeg_layer3_encoder_destroy(mpeg_layer3_encoder *enc) {
+    if (enc && enc->trace_file)
+        fclose(enc->trace_file);
+    free(enc);
+}
 
-  // DEBUG: Check if input PCM has data
-  float pcm_sum = 0.0f;
-  for (int i = 0; i < 1152 * num_channels; i++) {
-    pcm_sum += fabsf(pcm[i]);
-  }
-  if (pcm_sum < 1.0f) {
-    // Input is essentially silence - this is a bug!
-    printf("WARNING: encode_frame got near-zero PCM input! sum=%.6f\n", pcm_sum);
-  }
+static inline void mpeg_layer3_encoder_trace_frame(
+    mpeg_layer3_encoder *enc,
+    const mpeg_layer3_frame_quant_result *quant,
+    int n_gr,
+    int n_ch,
+    size_t frame_bytes,
+    double analysis_seconds,
+    double quant_seconds,
+    double pack_seconds)
+{
+    if (!enc || !enc->trace_file || !quant) return;
 
-  // MS stereo decision is deferred until after MDCT energy analysis.
-  // mode=1 (joint) allows switching M/S on or off per frame.
-  // mode=0 (stereo) would force L/R always. mode=3 (mono).
-  // Since MS is currently broken, we force mode=0 for safe L/R.
-  int mode = (num_channels == 1) ? 3 : 0;
-  int mode_ext = 0; // set after MDCT energy analysis
-
-  if (encoder->is_vbr) {
-    // ABSVBR: Adaptive Bit Allocation based on perceptual entropy
-    float pe_total = encoder->psychoacoustic.pe;
-    int target = encoder->vbr_min_kbps;
-    if (pe_total > 1000.0f)
-      target += 32;
-    if (pe_total > 2000.0f)
-      target += 64;
-    if (pe_total > 3000.0f)
-      target += 128;
-    target = static_cast<int>(target * encoder->vbr_quality * 2.0f);
-    if (target > encoder->vbr_max_kbps)
-      target = encoder->vbr_max_kbps;
-    if (target < encoder->vbr_min_kbps)
-      target = encoder->vbr_min_kbps;
-
-    static const int brTable[] = {32,  40,  48,  56,  64,  80,  96,
-                                  112, 128, 160, 192, 224, 256, 320};
-    int best_br = brTable[0];
-    for (int i = 0; i < 14; i++) {
-      if (brTable[i] <= target)
-        best_br = brTable[i];
-    }
-    encoder->bitrate_kbps = best_br;
-  }
-
-  // Setup header
-  mpeg_layer3_header hdr;
-  hdr.bitrate_kbps = encoder->bitrate_kbps;
-  hdr.samplerate = encoder->sample_rate;
-  hdr.mode = mode;
-  hdr.mode_ext = mode_ext;
-  hdr.padding = padding;
-
-  int frame_bytes = hdr.frame_bytes();
-  int side_info_bytes = (num_channels == 1) ? 17 : 32;
-  int main_data_bytes = frame_bytes - 4 - side_info_bytes;
-  int main_data_bits = main_data_bytes * 8;
-
-  // SFB tables for this sample rate
-  const uint8_t *sfb_long = mpeg_layer3_sfb_long[encoder->sr_index];
-
-  // Process 2 granules (each is 576 samples = 18 subband slots of 32 samples)
-  mpeg_layer3_side_info si;
-  memset(&si, 0, sizeof(si));
-
-  // Cross-frame bit reservoir for variable bitrate allocation.
-  // Unused bytes at the end of the previous frame can be borrowed by this
-  // frame. The pending_frame holds the previous frame; its unused tail is the
-  // reservoir.
-  int resv_bytes = 0;
-  if (encoder->pending_bytes > 0) {
-    resv_bytes = encoder->pending_bytes - encoder->pending_main_data_end;
-    if (resv_bytes < 0) {
-      resv_bytes = 0;
-    }
-    if (resv_bytes > 511) {
-      resv_bytes = 511;
-    }
-  }
-  si.main_data_begin = resv_bytes;
-
-  // Total main_data bits: this frame's area + reservoir from previous frame
-  int total_md_bits = main_data_bits + resv_bytes * 8;
-
-  // Phase 1: compute MDCT + psychoacoustic for ALL granules before bit allocation.
-  // We need PE from both granules to weight the bit budget.
-  float mdct_all[2][2][576]; // [granule][channel][576 MDCT lines]
-  float saved_xmin[2][2][mpeg_layer3_PSY_SFB_MAX];
-  float saved_pe[2] = {0.0f, 0.0f};
-
-  // Accumulators for MS stereo decision
-  float energy_mid = 0.0f;
-  float energy_side = 0.0f;
-
-  for (int gr = 0; gr < 2; gr++) {
-    int pcm_offset = gr * 576;
-
-    // filterbank + MDCT for all channels
-    for (int ch = 0; ch < num_channels; ch++) {
-      const float *ch_pcm = pcm + ch * 1152 + pcm_offset;
-      float sb_out[32];
-      for (int slot = 0; slot < 18; slot++) {
-        encoder->filter[ch].process(ch_pcm + slot * 32, sb_out);
-        for (int sb = 0; sb < 32; sb++) {
-          encoder->subband_current[ch][sb][slot] = sb_out[sb];
-        }
-        // frequency inversion: negate odd subbands at odd time slots
-        if (slot & 1) {
-          for (int sb = 1; sb < 32; sb += 2) {
-            encoder->subband_current[ch][sb][slot] = -encoder->subband_current[ch][sb][slot];
-          }
-        }
-      }
-
-      // Transient detection (Short blocks)
-      float total_energy = 0.0f;
-      for (int slot = 0; slot < 18; slot++) {
-        for (int sb = 0; sb < 32; sb++) {
-          float v = encoder->subband_current[ch][sb][slot];
-          total_energy += v * v;
-        }
-      }
-
-      int block_type = 0; // Forced to LONG_BLOCK for now
-      // Short block quantization is missing in mpeg_layer3_quantizer.h.
-      // If we enable short blocks here, the MDCT is short, but the bitstream
-      // formats it as long, causing complete audio corruption.
-      encoder->psychoacoustic.prev_energy[ch] = total_energy;
-
-      si.gr[gr][ch].block_type = block_type;
-      si.gr[gr][ch].mixed_block_flag = 0;
-
-      mpeg_layer3_mdct_granule(encoder->subband_previous[ch], encoder->subband_current[ch], mdct_all[gr][ch],
-                          block_type);
-      memcpy(encoder->subband_previous[ch], encoder->subband_current[ch], sizeof(encoder->subband_current[ch]));
-    }
-
-    // MS stereo energy analysis (before transform, on L/R data).
-    // Accumulate mid and side energy across both granules to decide
-    // whether M/S coding is beneficial for this frame.
-    // M/S wins when L and R are correlated (side energy is small).
-    if (num_channels == 2) {
-      for (int i = 0; i < encoder->lowpass_line && i < 576; i++) {
-        float l = mdct_all[gr][0][i];
-        float r = mdct_all[gr][1][i];
-        float m = l + r;
-        float s = l - r;
-        energy_mid += m * m;
-        energy_side += s * s;
-      }
-    }
-
-    // DEBUG: print mdct max value for channel 0
-    if (gr == 0) {
-        static int debug_frame = 0;
-        if (debug_frame < 5) {
-            float mmax = 0.0f;
-            for(int i=0; i<576; i++) {
-                if(abs(mdct_all[gr][0][i]) > mmax) mmax = abs(mdct_all[gr][0][i]);
+    int sfb_idx = mpeg_layer3_sfb_index(enc->cfg.sample_rate);
+    for (int gr = 0; gr < n_gr; ++gr) {
+        for (int ch = 0; ch < n_ch; ++ch) {
+            double mdct_energy = 0.0;
+            double subband_energy = 0.0;
+            double psy_threshold_energy = 0.0;
+            double quant_energy = 0.0;
+            int nonzero = 0;
+            int max_abs = 0;
+            int short_scalefac_nonzero = 0;
+            int short_scalefac_max = 0;
+            int mdct_peak_index = 0;
+            int quant_peak_index = 0;
+            float mdct_peak = 0.0f;
+            int quant_peak = 0;
+            for (int i = 0; i < 576; ++i) {
+                float mdct = enc->mdct_out[gr][ch][i];
+                int value = enc->ix[gr][ch][i];
+                mdct_energy += (double)mdct * (double)mdct;
+                if (fabsf(mdct) > mdct_peak) {
+                    mdct_peak = fabsf(mdct);
+                    mdct_peak_index = i;
+                }
+                quant_energy += (double)value * (double)value;
+                if (value != 0) ++nonzero;
+                if (abs(value) > max_abs) max_abs = abs(value);
+                if (abs(value) > quant_peak) {
+                    quant_peak = abs(value);
+                    quant_peak_index = i;
+                }
             }
-            FILE* f = fopen(".data/debug_mdct.txt", "a");
-            if (f) {
-                fprintf(f, "DEBUG FRAME %d: MDCT MAX = %f\n", debug_frame, mmax);
-                fclose(f);
+            for (int time = 0; time < 18; ++time)
+                for (int band = 0; band < 32; ++band) {
+                    float sample = enc->subband[gr][ch][time][band];
+                    subband_energy += (double)sample * (double)sample;
+                }
+            for (int sfb = 0; sfb < 21; ++sfb)
+                psy_threshold_energy += enc->xmin[gr][ch][sfb];
+            for (int i = 21; i < 57; ++i) {
+                if (enc->scalefac[gr][ch][i] != 0) ++short_scalefac_nonzero;
+                if (enc->scalefac[gr][ch][i] > short_scalefac_max)
+                    short_scalefac_max = enc->scalefac[gr][ch][i];
             }
-            debug_frame++;
-        }
-    }
-  }
 
-  // MS stereo decision: use M/S when channels are correlated enough
-  // that the side channel is cheap to encode. M/S is beneficial for
-  // highly correlated stereo signals. We use it unless side energy dominates,
-  // which means the channels are very different (rare for music).
-  bool use_ms = false;
-  if (num_channels == 2) {
-    // Force L/R stereo because M/S is buggy in the quantizer loop right now.
-    // Wait for the author to fix the MS quantizer before enabling.
-    use_ms = false;
-    mode_ext = use_ms ? 2 : 0;
-    hdr.mode_ext = mode_ext;
-  }
-
-  // Now apply M/S transform + lowpass + psychoacoustic for both granules
-  for (int gr = 0; gr < 2; gr++) {
-    // MS stereo transform
-    if (use_ms) {
-      static const float ms_scale = 0.7071067811865476f; // 1/sqrt(2)
-      for (int i = 0; i < 576; i++) {
-        float l = mdct_all[gr][0][i];
-        float r = mdct_all[gr][1][i];
-        mdct_all[gr][0][i] = (l + r) * ms_scale;
-        mdct_all[gr][1][i] = (l - r) * ms_scale;
-      }
-    }
-
-    // adaptive lowpass
-    for (int ch = 0; ch < num_channels; ch++) {
-      for (int i = encoder->lowpass_line; i < 576; i++) {
-        mdct_all[gr][ch][i] = 0.0f;
-      }
-    }
-
-    // psy: compute masking thresholds and perceptual entropy
-    for (int ch = 0; ch < num_channels; ch++) {
-      encoder->psychoacoustic.compute(mdct_all[gr][ch], sfb_long, encoder->sr_index, ch);
-      memcpy(saved_xmin[gr][ch], encoder->psychoacoustic.xmin, sizeof(encoder->psychoacoustic.xmin));
-      saved_pe[gr] += encoder->psychoacoustic.pe;
-    }
-  }
-
-  // Phase 2: PE-weighted bit allocation + quantization.
-  // Give more bits to granules with higher perceptual entropy (more complex
-  // signal). We use the Perceptual Entropy to drive the bit reservoir. We weight the per-granule
-  // budget proportionally to PE, clamped to avoid starving either granule.
-  int gr_budget[2];
-  float pe_sum = saved_pe[0] + saved_pe[1];
-  if (pe_sum > 1e-6f) {
-    float frac0 = saved_pe[0] / pe_sum;
-    gr_budget[0] = (int)((float)total_md_bits * frac0);
-    gr_budget[1] = total_md_bits - gr_budget[0];
-    // clamp: neither granule gets less than 20% or more than 80%
-    int lo = total_md_bits / 5;
-    int hi = total_md_bits * 4 / 5;
-    for (int gr = 0; gr < 2; gr++) {
-      if (gr_budget[gr] < lo) {
-        gr_budget[gr] = lo;
-      }
-      if (gr_budget[gr] > hi) {
-        gr_budget[gr] = hi;
-      }
-    }
-    // re-normalize after clamp
-    int clamped_sum = gr_budget[0] + gr_budget[1];
-    int bits_to_spread = total_md_bits - clamped_sum;
-    gr_budget[0] += bits_to_spread / 2;
-    gr_budget[1] += bits_to_spread - bits_to_spread / 2;
-  } else {
-    gr_budget[0] = total_md_bits / 2;
-    gr_budget[1] = total_md_bits - gr_budget[0];
-  }
-
-  int ix[2][2][576];
-  int total_bits_used = 0;
-  int intra_resv = 0;
-
-  for (int gr = 0; gr < 2; gr++) {
-    int max_bits = gr_budget[gr] + intra_resv;
-
-    // don't exceed remaining budget
-    int remaining_bits = total_md_bits - total_bits_used;
-    if (max_bits > remaining_bits) {
-      max_bits = remaining_bits;
-    }
-    if (max_bits > 4095 * num_channels) {
-      max_bits = 4095 * num_channels;
-    }
-
-    int bits_per_ch = max_bits / num_channels;
-
-    // quantize each channel with psy thresholds
-    int gr_bits_used = 0;
-    for (int ch = 0; ch < num_channels; ch++) {
-      int bits = mpeg_layer3_outer_loop(mdct_all[gr][ch], ix[gr][ch], si.gr[gr][ch],
-                                   saved_xmin[gr][ch], bits_per_ch, sfb_long,
-                                   encoder->sr_index, gr, si.scfsi[ch]);
-      gr_bits_used += bits;
-    }
-
-    // intra-frame savings: unused bits carry to next granule
-    intra_resv += gr_budget[gr] - gr_bits_used;
-    if (intra_resv < 0) {
-      intra_resv = 0;
-    }
-    total_bits_used += gr_bits_used;
-  }
-
-  // Write header + side_info to frame_buf
-  mpeg_layer3_bitstream hdr_bs;
-  hdr_bs.init(encoder->frame_buf, sizeof(encoder->frame_buf));
-  hdr.write(hdr_bs);
-  si.write(hdr_bs, num_channels);
-  int hdr_si_bytes = (hdr_bs.total_bits() + 7) / 8;
-
-  // Write main_data to md_scratch (separate buffer for reservoir assembly)
-  mpeg_layer3_bitstream md_bs;
-  md_bs.init(encoder->main_data_scratch, sizeof(encoder->main_data_scratch));
-
-  for (int gr = 0; gr < 2; gr++) {
-    for (int ch = 0; ch < num_channels; ch++) {
-      const mpeg_layer3_granule_info &gi = si.gr[gr][ch];
-
-      // Scalefactors
-      mpeg_layer3_write_scalefactors(md_bs, gi, gr, num_channels, si.scfsi[ch]);
-
-      // Huffman data: big_values region (3 regions for long blocks)
-      int prev_end = 0;
-      for (int r = 0; r < 3; r++) {
-        int reg_end;
-        if (r == 0) {
-          int acc = 0;
-          for (int s = 0; s <= gi.region0_count; s++) {
-            acc += sfb_long[s];
-          }
-          reg_end = (acc < gi.big_values * 2) ? acc : gi.big_values * 2;
-        } else if (r == 1) {
-          int acc = 0;
-          for (int s = 0; s <= gi.region0_count + gi.region1_count + 1; s++) {
-            acc += sfb_long[s];
-          }
-          reg_end = (acc < gi.big_values * 2) ? acc : gi.big_values * 2;
-        } else {
-          reg_end = gi.big_values * 2;
-        }
-
-        int pairs = (reg_end - prev_end) / 2;
-        for (int p = 0; p < pairs; p++) {
-          int i = prev_end + p * 2;
-          mpeg_layer3_write_pair(md_bs, gi.table_select[r], ix[gr][ch][i],
-                            ix[gr][ch][i + 1]);
-        }
-        prev_end = reg_end;
-      }
-
-      // Count1 region
-      int c1_start = gi.big_values * 2;
-      int nz_end = 576 - mpeg_layer3_count_rzero(ix[gr][ch], 576) * 2;
-      int c1_count = (nz_end - c1_start) / 4;
-      mpeg_layer3_write_count1(md_bs, ix[gr][ch], c1_start, c1_count,
-                          gi.count1table_select);
-    }
-  }
-  int md_bytes = (md_bs.total_bits() + 7) / 8;
-
-  // Assemble output: write overflow to pending frame, output it, save current
-  // as pending.
-  //
-  // The first resv_bytes of main_data go into the previous frame's unused tail.
-  // The rest goes into the current frame's main data area.
-  // This is how the decoder's main_data_begin backpointer works.
-  int output_bytes = 0;
-
-  if (encoder->pending_bytes > 0) {
-    // Write main_data overflow into pending frame's unused tail
-    int overflow = (md_bytes < resv_bytes) ? md_bytes : resv_bytes;
-    if (overflow > 0) {
-      memcpy(encoder->pending_frame + encoder->pending_main_data_end, encoder->main_data_scratch,
-             overflow);
-    }
-
-    // Grow out_buf if needed
-    int need = encoder->out_written + encoder->pending_bytes + frame_bytes;
-    if (need > encoder->out_capacity) {
-      encoder->out_capacity = need * 2;
-      encoder->out_buf = (uint8_t *)realloc(encoder->out_buf, encoder->out_capacity);
-    }
-
-    // Output the pending frame (now complete with overflow data)
-    memcpy(encoder->out_buf + encoder->out_written, encoder->pending_frame,
-           encoder->pending_bytes);
-    encoder->out_written += encoder->pending_bytes;
-    output_bytes = encoder->pending_bytes;
-  }
-
-  // Build current frame: header+sideinfo already in frame_buf, add main_data +
-  // padding
-  int md_in_frame = md_bytes - resv_bytes;
-  if (md_in_frame < 0) {
-    md_in_frame = 0;
-  }
-  int md_area = frame_bytes - hdr_si_bytes;
-
-  // Copy the portion of main_data that goes in this frame
-  if (md_in_frame > 0) {
-    memcpy(encoder->frame_buf + hdr_si_bytes, encoder->main_data_scratch + resv_bytes,
-           md_in_frame);
-  }
-  // Zero-pad the unused tail (this becomes reservoir for the next frame)
-  if (md_in_frame < md_area) {
-    memset(encoder->frame_buf + hdr_si_bytes + md_in_frame, 0,
-           md_area - md_in_frame);
-  }
-
-  // Save current frame as pending (will be output when next frame is encoded)
-  memcpy(encoder->pending_frame, encoder->frame_buf, frame_bytes);
-  encoder->pending_bytes = frame_bytes;
-  encoder->pending_main_data_end = hdr_si_bytes + md_in_frame;
-
-  return output_bytes;
-}
-
-// Public API: encode PCM samples.
-// audio: planar float [ch0: n_samples][ch1: n_samples]
-// n_samples: number of samples per channel
-// out_size: receives the total MP3 bytes produced
-// Returns pointer to MP3 data (internal buffer, valid until next call).
-static const uint8_t *mpeg_layer3_encode(mpeg_layer3_encoder *encoder, const float *audio,
-                                    int n_samples, int *out_size) {
-  *out_size = 0;
-  int num_channels = encoder->channels;
-  int consumed = 0;
-
-  // NOTE: Do NOT reset out_written here! We accumulate frames across multiple encode() calls.
-  // The out_written is only reset in flush() when we start a new encoding session.
-  // REMOVED: encoder->out_written = 0;
-
-  while (consumed < n_samples) {
-    // Fill PCM buffer up to 1152 samples per channel
-    int space = 1152 - encoder->pcm_fill;
-    int avail = n_samples - consumed;
-    int copy = (avail < space) ? avail : space;
-
-    for (int ch = 0; ch < num_channels; ch++) {
-      memcpy(encoder->pcm_buf + ch * 1152 + encoder->pcm_fill,
-             audio + ch * n_samples + consumed, copy * sizeof(float));
-    }
-    encoder->pcm_fill += copy;
-    consumed += copy;
-
-    // When we have 1152 samples, encode a frame.
-    // encode_frame handles writing to out_buf (including pending frame delay).
-    if (encoder->pcm_fill == 1152) {
-      // DEBUG
-      {
-        static int frame_dbg = 0;
-        if (frame_dbg < 3) {
-          FILE* f = fopen("debug_encoder_pcm.txt", "a");
-          if (f) {
-            fprintf(f, "=== ENCODING FRAME %d ===\n", frame_dbg);
-            fprintf(f, "pcm_buf ch0 first 10: ");
-            for (int i = 0; i < 10; i++) fprintf(f, "%.4f ", encoder->pcm_buf[i]);
-            fprintf(f, "\n");
-            if (num_channels > 1) {
-              fprintf(f, "pcm_buf ch1 first 10: ");
-              for (int i = 0; i < 10; i++) fprintf(f, "%.4f ", encoder->pcm_buf[1152 + i]);
-              fprintf(f, "\n");
+            fprintf(enc->trace_file,
+                "%llu,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%zu,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%d,%d,%d,%d,%d,%d,",
+                (unsigned long long)enc->trace_frame, gr, ch,
+                (int)enc->block_type[gr][ch],
+                quant->global_gain[gr][ch],
+                quant->part2_3_length[gr][ch],
+                quant->scalefac_compress[gr][ch],
+                quant->scalefac_scale[gr][ch],
+                quant->preflag[gr][ch],
+                quant->big_values[gr][ch],
+                quant->table_select[gr][ch][0],
+                quant->table_select[gr][ch][1],
+                quant->table_select[gr][ch][2],
+                frame_bytes,
+                analysis_seconds,
+                quant_seconds,
+                pack_seconds,
+                subband_energy, mdct_energy, (double)mdct_peak, quant_energy,
+                psy_threshold_energy, nonzero, max_abs, mdct_peak_index,
+                quant_peak_index,
+                short_scalefac_nonzero, short_scalefac_max);
+            for (int sfb = 0; sfb < 22; ++sfb) {
+                int start = mpeg_layer3_sfb_long[sfb_idx][sfb];
+                int end = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
+                double band_energy = 0.0;
+                for (int i = start; i < end; ++i) {
+                    float value = enc->mdct_out[gr][ch][i];
+                    band_energy += (double)value * (double)value;
+                }
+                fprintf(enc->trace_file, ",%.9g", band_energy);
             }
-            fclose(f);
-          }
-          frame_dbg++;
+            for (int sfb = 0; sfb < 22; ++sfb)
+                fprintf(enc->trace_file, ",%d", enc->scalefac[gr][ch][sfb]);
+            fputc('\n', enc->trace_file);
         }
-      }
-      mpeg_layer3_encode_frame(encoder, encoder->pcm_buf);
-      encoder->pcm_fill = 0;
     }
-  }
-
-  *out_size = encoder->out_written;
-  return encoder->out_buf;
+    fflush(enc->trace_file);
+    ++enc->trace_frame;
 }
 
-// Flush remaining samples (zero pad to 1152, encode last frame).
-// Also outputs the final pending frame from the bit reservoir delay.
-static const uint8_t *mpeg_layer3_flush(mpeg_layer3_encoder *encoder, int *out_size) {
-  *out_size = 0;
-  encoder->out_written = 0;
+/*
+ * Internal: encode one complete MPEG frame worth of PCM (1152 samples for
+ * MPEG-1, 576 samples for MPEG-2/2.5).
+ * Returns bytes written into out, or (size_t)-1 on error.
+ */
+static inline size_t mpeg_layer3_enc_encode_frame(
+    mpeg_layer3_encoder *enc,
+    uint8_t             *out,
+    size_t               out_cap)
+{
+    int n_ch = enc->cfg.channels;
+    int n_gr = (enc->cfg.sample_rate >= 32000) ? 2 : 1;
+    double analysis_start = mpeg_layer3_trace_now();
+    /* MPEG-1 = 2 granules (44.1/48/32 kHz), MPEG-2/2.5 = 1 granule */
 
-  if (encoder->pcm_fill > 0) {
-    // Zero pad to 1152
-    int num_channels = encoder->channels;
-    for (int ch = 0; ch < num_channels; ch++) {
-      memset(encoder->pcm_buf + ch * 1152 + encoder->pcm_fill, 0,
-             (1152 - encoder->pcm_fill) * sizeof(float));
+    /* ---- Steps 1-5: per granule ---- */
+    for (int gr = 0; gr < n_gr; ++gr) {
+        for (int ch = 0; ch < n_ch; ++ch) {
+            /* Step 1: Analysis filterbank → 32 subband samples with hybrid inversion. */
+            mpeg_layer3_analysis_filter_step(
+                enc->pcm_buf[ch], enc->pcm_read + gr * MPEG_LAYER3_SAMPLES_PER_GRANULE,
+                enc->analysis_buf[ch], &enc->analysis_offset[ch],
+                &enc->subband[gr][ch][0][0], &enc->simd,
+                MPEG_LAYER3_PCM_BUFFER_SAMPLES);
+
+            /* Step 2: Transient detection → block type.
+             * The quantizer and MDCT must respect the transient decision; the
+             * previous unconditional forcing to LONG caused poor attack handling
+             * and distorted transient-heavy music. */
+            /*
+             * Release fallback: keep all MPEG-1 granules on the long-block
+             * path. The experimental short/mixed-block reorder and mixed-block
+             * side-info path has not passed independent external-decoder
+             * validation on transients and broadband noise. Disabling it avoids
+             * emitting a structurally valid but perceptually defective stream
+             * until a per-band implementation is repeatably proven.
+             */
+            const char *force_short = getenv("MPEG_LAYER3_FORCE_SHORT");
+            if (force_short && force_short[0] == '1') {
+                enc->block_type[gr][ch] = enc->transient_short_state[ch]
+                    ? MPEG_LAYER3_BLOCK_SHORT : MPEG_LAYER3_BLOCK_START;
+                enc->transient_short_state[ch] = 1;
+            } else {
+                enc->block_type[gr][ch] = MPEG_LAYER3_BLOCK_LONG;
+                enc->transient_short_state[ch] = 0;
+            }
+
+        }
+
+        /* Step 4: Stereo mode selection (needs both channels) */
+        if (n_ch == 2) {
+            mpeg_layer3_stereo_mode_select_slices(
+                enc->subband[gr][0], enc->subband[gr][1],
+                &enc->cfg);
+        }
+
+        for (int ch = 0; ch < n_ch; ++ch) {
+            /* Step 5: Forward MDCT */
+            mpeg_layer3_mdct_forward_compute(
+                enc->subband[gr][ch],
+                enc->mdct_overlap[ch],
+                enc->block_type[gr][ch],
+                enc->mdct_out[gr][ch],
+                &enc->simd);
+
+            /* Step 6: Psychoacoustic thresholds for the quantizer. */
+            mpeg_layer3_psychoacoustic_compute(
+                enc->pcm_buf[ch],
+                enc->pcm_read + gr * MPEG_LAYER3_SAMPLES_PER_GRANULE,
+                enc->cfg.sample_rate,
+                enc->psy_prev_phase[ch],
+                enc->psy_prev_amp[ch],
+                enc->xmin[gr][ch]);
+        }
     }
-    encoder->pcm_fill = 1152;
-    mpeg_layer3_encode_frame(encoder, encoder->pcm_buf);
-    encoder->pcm_fill = 0;
-  }
+    double analysis_seconds =
+        mpeg_layer3_trace_now() - analysis_start;
+    /* ---- Step 6: Quantization (both granules) ---- */
+    double quant_start = mpeg_layer3_trace_now();
+    mpeg_layer3_frame_quant_result quant;
+    mpeg_layer3_quantize_frame(
+        (const float (*)[2][576])enc->mdct_out,
+        (const float (*)[2][39])enc->xmin,
+        (const mpeg_layer3_block_type (*)[2])enc->block_type,
+        n_gr, n_ch, enc->cfg.sample_rate,
+        enc->cfg.bitrate_kbps, enc->reservoir_bits,
+        enc->cfg.rate_mode, enc->cfg.vbr_quality,
+        (int (*)[2][576])enc->ix,
+        (int (*)[2][57])enc->scalefac,
+        &quant);
+    double quant_seconds =
+        mpeg_layer3_trace_now() - quant_start;
 
-  // Output the final pending frame (delayed by one frame for reservoir)
-  if (encoder->pending_bytes > 0) {
-    int need = encoder->out_written + encoder->pending_bytes;
-    if (need > encoder->out_capacity) {
-      encoder->out_capacity = need * 2;
-      encoder->out_buf = (uint8_t *)realloc(encoder->out_buf, encoder->out_capacity);
-    }
-    memcpy(encoder->out_buf + encoder->out_written, encoder->pending_frame,
-           encoder->pending_bytes);
-    encoder->out_written += encoder->pending_bytes;
-    encoder->pending_bytes = 0;
-  }
+    /* ---- Step 7-9: Huffman + reservoir + bitstream ---- */
+    double pack_start = mpeg_layer3_trace_now();
+    size_t written = mpeg_layer3_bitstream_pack(
+        enc, out, out_cap, &quant, n_gr, n_ch);
+    if (written == (size_t)-1)
+        return (size_t)-1;
+    double pack_seconds =
+        mpeg_layer3_trace_now() - pack_start;
 
-  *out_size = encoder->out_written;
-  return encoder->out_buf;
+    mpeg_layer3_encoder_trace_frame(
+        enc, &quant, n_gr, n_ch, written,
+        analysis_seconds, quant_seconds, pack_seconds);
+
+    /* Advance PCM read pointer */
+    int samples_per_frame = (enc->cfg.sample_rate >= 32000)
+        ? MPEG_LAYER3_SAMPLES_PER_FRAME : MPEG_LAYER3_SAMPLES_PER_GRANULE;
+    enc->pcm_read = (enc->pcm_read + samples_per_frame)
+                    % MPEG_LAYER3_PCM_BUFFER_SAMPLES;
+    enc->pcm_avail -= samples_per_frame;
+    ++enc->total_frames;
+    enc->total_bytes += (long long)written;
+
+    return written;
 }
+
+/* ------------------------------------------------------------------ */
+/* Public encode function                                             */
+/* ------------------------------------------------------------------ */
+
+size_t mpeg_layer3_encoder_encode(
+    mpeg_layer3_encoder *enc,
+    const float         *pcm,
+    size_t               n_samples,
+    uint8_t             *out,
+    size_t               out_cap)
+{
+    if (!enc || !pcm || !out) return (size_t)-1;
+
+    int     n_ch     = enc->cfg.channels;
+    int     samples_per_frame = (enc->cfg.sample_rate >= 32000)
+        ? MPEG_LAYER3_SAMPLES_PER_FRAME : MPEG_LAYER3_SAMPLES_PER_GRANULE;
+    size_t  written  = 0;
+    size_t  in_pos   = 0;
+
+    /* Buffer incoming PCM */
+    while (in_pos < n_samples) {
+        int w = enc->pcm_write;
+        enc->pcm_buf[0][w] = pcm[in_pos * n_ch];
+        if (n_ch == 2)
+            enc->pcm_buf[1][w] = pcm[in_pos * n_ch + 1];
+        else
+            enc->pcm_buf[1][w] = enc->pcm_buf[0][w];
+
+        enc->pcm_write = (w + 1) % MPEG_LAYER3_PCM_BUFFER_SAMPLES;
+        ++enc->pcm_avail;
+        ++in_pos;
+
+        /* MPEG-1 frames hold 1152 samples; MPEG-2/2.5 hold 576. */
+        if (enc->pcm_avail >= samples_per_frame) {
+            if (written + MPEG_LAYER3_FRAME_BUFFER_BYTES > out_cap)
+                return (size_t)-1;   /* MPEG_LAYER3_ERR_OVERFLOW */
+            size_t w2 = mpeg_layer3_enc_encode_frame(
+                enc, out + written, out_cap - written);
+            if (w2 == (size_t)-1) return (size_t)-1;
+            written += w2;
+        }
+    }
+    return written;
+}
+
+size_t mpeg_layer3_encoder_encode_int16(
+    mpeg_layer3_encoder *enc,
+    const int16_t       *pcm,
+    size_t               n_samples,
+    uint8_t             *out,
+    size_t               out_cap)
+{
+    if (!enc || !pcm || !out) return (size_t)-1;
+
+    float tmp[2304];
+    int n_ch = enc->cfg.channels;
+    size_t max_samples = sizeof(tmp) / (sizeof(tmp[0]) * (size_t)n_ch);
+    size_t written = 0;
+    size_t input_pos = 0;
+
+    while (input_pos < n_samples) {
+        size_t chunk = n_samples - input_pos;
+        if (chunk > max_samples) chunk = max_samples;
+
+        size_t values = chunk * (size_t)n_ch;
+        for (size_t i = 0; i < values; ++i)
+            tmp[i] = (float)pcm[input_pos * (size_t)n_ch + i] / 32768.0f;
+
+        size_t bytes = mpeg_layer3_encoder_encode(
+            enc, tmp, chunk, out + written, out_cap - written);
+        if (bytes == (size_t)-1) return (size_t)-1;
+        written += bytes;
+        input_pos += chunk;
+    }
+
+    return written;
+}
+
+size_t mpeg_layer3_encoder_flush(
+    mpeg_layer3_encoder *enc,
+    uint8_t             *out,
+    size_t               out_cap)
+{
+    if (!enc || !out) return (size_t)-1;
+
+    /* Pad with zeros to fill the last frame */
+    size_t written = 0;
+    int samples_per_frame = (enc->cfg.sample_rate >= 32000)
+        ? MPEG_LAYER3_SAMPLES_PER_FRAME : MPEG_LAYER3_SAMPLES_PER_GRANULE;
+    while (enc->pcm_avail > 0 &&
+           enc->pcm_avail < samples_per_frame)
+    {
+        enc->pcm_buf[0][enc->pcm_write] = 0.0f;
+        enc->pcm_buf[1][enc->pcm_write] = 0.0f;
+        enc->pcm_write = (enc->pcm_write + 1) % MPEG_LAYER3_PCM_BUFFER_SAMPLES;
+        ++enc->pcm_avail;
+    }
+    if (enc->pcm_avail >= samples_per_frame) {
+        if (out_cap < MPEG_LAYER3_FRAME_BUFFER_BYTES)
+            return (size_t)-1;
+        size_t w = mpeg_layer3_enc_encode_frame(enc, out, out_cap);
+        if (w == (size_t)-1)
+            return (size_t)-1;
+        written += w;
+    }
+
+    /* TODO: write Xing/Info header into first frame slot if enabled */
+
+    return written;
+}
+
+#endif /* MPEG_LAYER3_ENCODER_H */

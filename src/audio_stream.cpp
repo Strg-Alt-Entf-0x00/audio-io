@@ -7,12 +7,12 @@
 #include "mp3/mpeg_layer3_codec.h"
 #include "resampler/sinc_resampler.h"
 #include "io/file_reader.h"
-#define MPEG_FLOAT_OUTPUT
-#include "mp3/mpeg_layer3_decoder.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <cctype>
+#include <cstring>
+#include <utility>
 #include <vector>
 #include <algorithm>
 
@@ -43,14 +43,16 @@ struct Mp3StreamData {
     AudioFormat format;
     int64_t currentPosition;
     HANDLE fileHandle;
-    MpegDecoderContext decoder;
+    mp3::Mp3Decoder decoder;
     std::vector<uint8_t> readBuffer;
-    size_t bufferPos;
-    size_t bufferLength;
     std::vector<float> overflowPcm;
+    bool decoderFinished;
     
-    Mp3StreamData() : currentPosition(0), fileHandle(INVALID_HANDLE_VALUE), bufferPos(0), bufferLength(0) {
-        mpeg_decoder_initialize(&decoder);
+    Mp3StreamData()
+        : currentPosition(0),
+          fileHandle(INVALID_HANDLE_VALUE),
+          decoderFinished(false)
+    {
         readBuffer.resize(16384);
     }
 };
@@ -169,63 +171,52 @@ Expected<std::vector<float>, AudioError> AudioStream::StreamImpl::readChunkMp3(s
     std::vector<float> outPcm;
     outPcm.reserve(targetSamples);
 
-    if (!mp3Data.overflowPcm.empty()) {
-        size_t toCopy = mp3Data.overflowPcm.size() < targetSamples ? mp3Data.overflowPcm.size() : targetSamples;
-        outPcm.insert(outPcm.end(), mp3Data.overflowPcm.begin(), mp3Data.overflowPcm.begin() + toCopy);
-        mp3Data.overflowPcm.erase(mp3Data.overflowPcm.begin(), mp3Data.overflowPcm.begin() + toCopy);
-    }
-
-    float framePcm[MAX_MPEG_SAMPLES_PER_FRAME];
-    MpegFrameInfo info;
-
     while (outPcm.size() < targetSamples) {
-        // Refill buffer if empty
-        if (mp3Data.bufferPos >= mp3Data.bufferLength) {
-            mp3Data.bufferPos = 0;
-            DWORD bytesRead = 0;
-            if (!ReadFile(mp3Data.fileHandle, mp3Data.readBuffer.data(), static_cast<DWORD>(mp3Data.readBuffer.size()), &bytesRead, nullptr)) {
-                return makeUnexpected(AudioError{"Failed to read MP3 data", static_cast<int>(GetLastError())});
-            }
-            mp3Data.bufferLength = bytesRead;
-            if (bytesRead == 0) break; // EOF
-        }
-
-        int decodedSamples = mpeg_decode_frame(
-            &mp3Data.decoder,
-            mp3Data.readBuffer.data() + mp3Data.bufferPos,
-            static_cast<int>(mp3Data.bufferLength - mp3Data.bufferPos),
-            framePcm,
-            &info
-        );
-
-        if (info.frame_bytes > 0) {
-            mp3Data.bufferPos += info.frame_bytes;
-        } else {
-            // Need more data for a full frame, shift remaining to start and refill
-            size_t remaining = mp3Data.bufferLength - mp3Data.bufferPos;
-            if (remaining > 0) {
-                std::memmove(mp3Data.readBuffer.data(), mp3Data.readBuffer.data() + mp3Data.bufferPos, remaining);
-            }
-            mp3Data.bufferPos = 0;
-            DWORD bytesRead = 0;
-            if (!ReadFile(mp3Data.fileHandle, mp3Data.readBuffer.data() + remaining, static_cast<DWORD>(mp3Data.readBuffer.size() - remaining), &bytesRead, nullptr)) {
-                return makeUnexpected(AudioError{"Failed to read MP3 data", static_cast<int>(GetLastError())});
-            }
-            mp3Data.bufferLength = remaining + bytesRead;
-            if (bytesRead == 0) break; // EOF
+        if (!mp3Data.overflowPcm.empty()) {
+            const size_t toCopy = std::min(
+                mp3Data.overflowPcm.size(), targetSamples - outPcm.size());
+            outPcm.insert(outPcm.end(), mp3Data.overflowPcm.begin(),
+                          mp3Data.overflowPcm.begin() + toCopy);
+            mp3Data.overflowPcm.erase(
+                mp3Data.overflowPcm.begin(),
+                mp3Data.overflowPcm.begin() + toCopy);
             continue;
         }
 
-        if (decodedSamples > 0) {
-            size_t needed = targetSamples - outPcm.size();
-            size_t decodedCount = static_cast<size_t>(decodedSamples);
-            if (decodedCount <= needed) {
-                outPcm.insert(outPcm.end(), framePcm, framePcm + decodedCount);
-            } else {
-                outPcm.insert(outPcm.end(), framePcm, framePcm + needed);
-                mp3Data.overflowPcm.assign(framePcm + needed, framePcm + decodedCount);
-            }
+        if (mp3Data.decoderFinished) {
+            break;
         }
+
+        DWORD bytesRead = 0;
+        if (!ReadFile(mp3Data.fileHandle, mp3Data.readBuffer.data(),
+                      static_cast<DWORD>(mp3Data.readBuffer.size()),
+                      &bytesRead, nullptr)) {
+            return makeUnexpected(AudioError{
+                "Failed to read MP3 data", static_cast<int>(GetLastError())});
+        }
+
+        if (bytesRead == 0) {
+            auto tail = mp3Data.decoder.finish();
+            if (!tail) {
+                return makeUnexpected(tail.error());
+            }
+            mp3Data.overflowPcm = std::move(*tail);
+            mp3Data.decoderFinished = true;
+            continue;
+        }
+
+        auto decoded = mp3Data.decoder.decode(
+            mp3Data.readBuffer.data(), static_cast<size_t>(bytesRead));
+        if (!decoded) {
+            return makeUnexpected(decoded.error());
+        }
+        if (mp3Data.decoder.channelCount() != 0 &&
+            (mp3Data.decoder.channelCount() != mp3Data.format.channelCount ||
+             mp3Data.decoder.sampleRateHz() != mp3Data.format.sampleRateHz)) {
+            return makeUnexpected(AudioError{
+                "Decoded MP3 format differs from the stream header", 0});
+        }
+        mp3Data.overflowPcm = std::move(*decoded);
     }
 
     mp3Data.currentPosition += outPcm.size() / mp3Data.format.channelCount;
@@ -242,11 +233,10 @@ Expected<bool, AudioError> AudioStream::StreamImpl::seekMp3(int64_t sampleFrame)
         LARGE_INTEGER offset;
         offset.QuadPart = 0;
         SetFilePointerEx(mp3Data.fileHandle, offset, nullptr, FILE_BEGIN);
-        mpeg_decoder_initialize(&mp3Data.decoder);
-        mp3Data.bufferPos = 0;
-        mp3Data.bufferLength = 0;
+        mp3Data.decoder.reset();
         mp3Data.currentPosition = 0;
         mp3Data.overflowPcm.clear();
+        mp3Data.decoderFinished = false;
     }
 
     // Seek forward by decoding and discarding

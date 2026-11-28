@@ -1,415 +1,398 @@
-# Audio-IO Library
+# audio-io
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](https://github.com/Strg-Alt-Entf-0x00/audio-io)
-[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![C++](https://img.shields.io/badge/C++-20-orange.svg)](https://isocpp.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/Strg-Alt-Entf-0x00/audio-io)
+audio-io ist eine C++20-Bibliothek für das Lesen, Schreiben und Verarbeiten von
+WAV-, MP3- und FLAC-Audiodaten. Die Implementierung enthält native Dekoder und
+Encoder für MP3 und FLAC sowie portables C++-Datei-I/O.
 
-**Cross-platform C++20 audio file I/O library.** Read and write WAV and MP3 files with modern API, optimized backends for each platform.
+Die Bibliothek besitzt keine externen Laufzeitabhängigkeiten für die
+Audio-Codecs. WAV-, MP3- und FLAC-Funktionen sind direkt in dieser
+Implementierung enthalten.
 
-## Features
+## Projektstatus
 
-- **WAV Support** - Read/Write PCM WAV files (16-bit, 24-bit, 32-bit float)
-- **MP3 Encoding** - MPEG-1 Audio Layer III encoding (VBR/CBR, 32-320 kbps)
-- **MP3 Decoding** - Native MPEG-1/2/2.5 Layer III decoder
-- **Streaming** - Chunk-based AudioStream for large files with low memory usage
-- **Resampling** - AVX2-optimized Sinc resampler (on-the-fly in AudioStream)
-- **Metadata** - ID3v2 tags (MP3) and RIFF INFO/BEXT chunks (WAV)
-- **Modern C++20** - Expected<T,E>, std::filesystem::path, move semantics, no exceptions
-- **Cross-Platform** - Optimized platform-specific backends (Win32 API on Windows, std::fstream on Linux/macOS)
-- **Zero External Dependencies** - Self-contained codecs and portable file I/O
+Die Version `1.0.0` bezeichnet den aktuellen Quellstand, nicht automatisch eine
+umfangreich interoperabilitätsgeprüfte Veröffentlichung.
 
-## Requirements
+| Teil | Aktueller Stand |
+|---|---|
+| WAV lesen und schreiben | Implementiert |
+| MP3 lesen | Native MPEG-1/2/2.5-Layer-III-Decodierung implementiert |
+| MP3 schreiben | Native MPEG-1-Layer-III-CBR-Codierung implementiert |
+| FLAC lesen und schreiben | Native FLAC und Ogg-FLAC implementiert |
+| Metadaten | ID3v2 für MP3, RIFF INFO für WAV, Vorbis-Kommentare und PICTURE für FLAC |
+| BWF-Metadaten | Struktur und WAV-Reader teilweise implementiert |
+| Vollständiges Streaming | Nur unter Windows implementiert |
+| Streaming für FLAC | Nicht implementiert |
+| MP4/M4A/AAC | Nicht implementiert |
 
-- **CMake**: 3.21 or higher
-- **Compiler**: C++20 support required
-  - **Windows**: MSVC 2019 16.11+ or MSVC 2022 (recommended)
-  - **Linux**: GCC 10+ or Clang 12+
-  - **macOS**: Clang 12+ (Xcode 12.5+)
-- **Platform**: Windows 10+, Linux (kernel 4.0+), macOS 10.15+
+## Unterstützte Formate
 
-### Platform-Specific Notes
-- **Windows**: Uses optimized Win32 API (CreateFileW, ReadFile, WriteFile) for maximum I/O performance
-- **Linux/macOS**: Uses portable std::filesystem and std::ifstream/ofstream with buffered I/O
+### WAV
 
-## Quick Start
+Lesen:
 
-### Building
+- PCM: 8-, 16-, 24- und 32-Bit
+- IEEE-Float: 32-Bit und im Decoder 64-Bit
+- 1 bis 8 Kanäle
+- PCM-Sampleraten 8 kHz bis 192 kHz
+- WAVE_FORMAT_PCM
+- WAVE_FORMAT_IEEE_FLOAT
+- WAVE_FORMAT_EXTENSIBLE
+- Erweiterte und unbekannte PCM-Container werden nicht als Kompressionstypen unterstützt
 
-#### Windows (Visual Studio)
-```bash
-# Using the provided build script
+Schreiben:
+
+- 16-Bit PCM
+- 24-Bit PCM
+- 32-Bit IEEE-Float
+- Anzahl Kanäle und Bitrate werden in die API-Aufrufe übernommen
+
+Beim Schreiben mit 16 oder 24 Bit kann TPDF-Dithering verwendet werden.
+
+### MP3
+
+Lesen:
+
+- MPEG-1, MPEG-2 und MPEG-2.5 Layer III
+- mono und stereo
+- CBR- und VBR-Dateien werden anhand ihrer MPEG-Frame-Daten erkannt
+- MPEG-Frame-Scanning für Formatinformationen
+- ID3v2 am Dateianfang wird übersprungen
+
+Schreiben:
+
+- MPEG-1 Layer III
+- CBR
+- mono oder stereo
+- Sampleraten: 32 kHz, 44,1 kHz und 48 kHz
+- Bitraten: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 und 320 kbit/s
+- optional ID3v2.3-Tags
+
+Der Encoder erzeugt keine XING-/Info-Seek- und Gapless-Header und verwendet
+keine adaptive VBR-Auswahl. Joint-Stereo wird für stereo PCM als
+Encoder-Channel-Mode-Hinweis verwendet. Der reguläre C++-API-Pfad unterstützt
+keine 2-Kanal-Intensitätsspezifikation oder eine separate Auswahl des
+Stereo-Modus.
+
+Der MP3-Decoder unterstützt MPEG-2.5 und die Frame-Strukturen von MPEG-2/
+MPEG-1. Interoperabilität mit einzelnen Encoder/Tag/Konfigurationen ist über
+die vorhandenen Decoder- und Integrationsprüfungen zu validieren.
+
+### FLAC
+
+Implementierte Container:
+
+- natives FLAC
+- Ogg-FLAC
+
+PCM-Grenzen:
+
+- 1 bis 8 Kanäle
+- 4 bis 32 Bit pro Sample
+- Samplefrequenzen bis zu 1.048.575 Hz
+- maximal 2^36 - 1 Sample-Frames laut Encoderprüfung
+- 16 bis 65.535 Samples Blockgröße
+- maximal 32 Encoder-Threads
+
+Unterstützte FLAC-Spezialfunktionen:
+
+- Vorbis-Kommentare
+- PICTURE-Blöcke
+- SEEKTABLE
+- zusätzliche und undurchsichtige Metadatenblöcke
+- PCM-MD5-Verifikation nach der Dekodierung
+- frameweises Dekodieren über einen Callback
+- natives und Ogg-FLAC-Packetisieren
+
+Ogg-Chaining und inkrementelles Lesen komprimierter Eingabedaten sind nicht
+implementiert. Die allgemeine `AudioReader`-/`AudioWriter`-API arbeitet mit
+normalisierten `float`-Samples. Für verlustfreie ganzzahlige Daten steht
+`FlacCodec::encodePcm()` und `FlacCodec::decodePcm()` zur Verfügung.
+
+## Anforderungen
+
+- C++20
+- CMake 3.21 oder neuer
+- Windows: MSVC
+- Linux/macOS: GCC oder Clang
+
+Unter Windows werden `WIN32`-Dateifunktionen verwendet. Ohne Windows wird auf
+die C++-/std-File-I/O-Implementierung zurückgegriffen.
+
+## Erstellen
+
+### Windows
+
+Das mitgelieferte Skript konfiguriert Visual Studio:
+
+```bat
 build.bat
-
-# Or manually
-mkdir build && cd build
-cmake .. -G "Visual Studio 17 2022" -A x64
-cmake --build . --config Release
+build.bat debug
+build.bat clean
 ```
 
-#### Linux/macOS
-```bash
-mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-cmake --build .
-sudo cmake --install . --prefix /usr/local
+Die Standardkonfiguration ist `Release`. Das Skript schreibt alle Buildmeldungen in eine Build-Logdatei.
+
+Manuelle CMake-Konfiguration:
+
+```bat
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64 ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DAUDIO_IO_BUILD_TESTS=ON ^
+  -DAUDIO_IO_BUILD_TOOLS=ON
+cmake --build build --config Release
 ```
 
-### Reading Audio Files
+### Linux und macOS
+
+```sh
+cmake -S . -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DAUDIO_IO_BUILD_TESTS=ON \
+  -DAUDIO_IO_BUILD_TOOLS=ON
+cmake --build build
+cmake --install build --prefix /usr/local
+```
+
+## CMake-Integration
+
+Als Quellverzeichnis:
+
+```cmake
+add_subdirectory(path/to/audio-io)
+
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE audio-io::audio-io)
+```
+
+Nach der Installation:
+
+```cmake
+find_package(audio-io CONFIG REQUIRED)
+target_link_libraries(app PRIVATE audio-io::audio-io)
+```
+
+## CMake-Optionen
+
+| Option | Standard beim Top-Level-Build | Bedeutung |
+|---|---:|---|
+| `AUDIO_IO_BUILD_TESTS` | `ON` | Baut Test- und Diagnoseprogramme |
+| `AUDIO_IO_BUILD_TOOLS` | `ON` | Baut das Kommandozeilenwerkzeug |
+| `AUDIO_IO_BUILD_EXAMPLES` | `ON` | Baut die Beispielprogramme |
+
+Als eingebundenes Unterprojekt sind alle drei Optionen standardmäßig deaktiviert.
+
+## Öffentliche C++-API
+
+Die Installationsschnittstelle besteht aus den öffentlichen Headern:
+
+- `include/audio_io/audio_format.h`
+- `include/audio_io/audio_reader.h`
+- `include/audio_io/audio_writer.h`
+- `include/audio_io/audio_metadata.h`
+- `include/audio_io/audio_stream.h`
+- `include/audio_io/flac.h`
+- `include/audio_io/expected.h`
+- `include/audio_io/export.h`
+
+Die Bibliothek exportiert das CMake-Ziel `audio-io::audio-io`.
+
+### AudioReader
 
 ```cpp
-#include <audio_io/audio_reader.h>
-#include <iostream>
+audio_io::AudioReader reader;
 
-using namespace audio_io;
+auto data = reader.readFile("input.flac");
+if (!data) {
+    // data.error().message
+}
 
-int main() {
-    AudioReader reader;
-    
-    // Portable path handling (works on Windows, Linux, macOS)
-    auto result = reader.readFile("music.wav");  // UTF-8 path
-    
-    if (!result) {
-        std::cerr << "Error: " << result.error().message << "\n";
-        return 1;
-    }
-    
-    const AudioData& audio = *result;
-    
-    std::cout << "Sample Rate: " << audio.format.sampleRateHz << " Hz\n";
-    std::cout << "Channels: " << audio.format.channelCount << "\n";
-    std::cout << "Samples: " << audio.samples.size() << "\n";
-    std::cout << "Duration: " << (audio.samples.size() / audio.format.channelCount) 
-              / (float)audio.format.sampleRateHz << " seconds\n";
-    
-    // Samples are normalized floats [-1.0, 1.0]
-    // Interleaved: L,R,L,R,... for stereo
-    
-    return 0;
+auto format = reader.readFormat("input.mp3");
+auto metadata = reader.readMetadata("input.wav");
+```
+
+Unterstützte Pfadtypen:
+
+- `std::filesystem::path`
+- `std::string`
+- `const char*`
+- unter Windows zusätzlich `std::wstring` und `const wchar_t*`
+
+Unterstützte Dateiendungen für das Lesen:
+
+- `.wav`, `.wave`
+- `.mp3`
+- `.flac`, `.oga`, `.ogg`
+
+`ReadOptions` kann nach dem Dekodieren einen Ziel-Samplerate-Wert und einen
+Zielkanalwert setzen:
+
+```cpp
+audio_io::ReadOptions options;
+options.targetSampleRateHz = 48000;
+options.targetChannelCount = 1;
+
+auto data = reader.readFile("input.mp3", options);
+```
+
+Aktuelle Kanalumwandlungen:
+
+- stereo zu mono durch arithmetisches Mitteln
+- mono zu stereo durch Duplizieren
+- alle anderen Kanalzahlen und Umwandlungen werden abgelehnt
+
+Die Ratenumwandlung verwendet einen Kaiser-Fenster-Sinc-Resampler mit
+64 Filtertaps. Die Ausgabe wird für jeden Kanal separat berechnet und
+anschließend wieder interleaved.
+
+### AudioWriter
+
+```cpp
+audio_io::AudioWriter writer;
+
+auto result = writer.writeFile("output.wav", *data, 16);
+if (!result) {
+    // result.error().message
 }
 ```
 
-### Writing MP3 Files
+Ohne Qualitätsargument verwendet `writeFile()`:
 
-```cpp
-#include <audio_io/audio_writer.h>
-#include <vector>
-#include <cmath>
+- MP3: 192 kbit/s
+- alle anderen unterstützten Formate: 16 Bit
 
-using namespace audio_io;
+Mit Qualitätsargument gilt:
 
-int main() {
-    // Generate 1 second 440 Hz sine wave (stereo)
-    const int sampleRate = 44100;
-    const int channels = 2;
-    const int duration = 1;
-    
-    std::vector<float> samples(sampleRate * duration * channels);
-    
-    for (int i = 0; i < sampleRate * duration; i++) {
-        float t = static_cast<float>(i) / sampleRate;
-        float value = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * t);
-        samples[i * 2 + 0] = value; // Left
-        samples[i * 2 + 1] = value; // Right
-    }
-    
-    // Encode and write in one step
-    AudioData audioData;
-    audioData.samples = samples;
-    audioData.format.sampleRateHz = sampleRate;
-    audioData.format.channelCount = channels;
-    
-    AudioWriter writer;
-    auto result = writer.writeFile("output.mp3", audioData, 320);  // 320 kbps
-    
-    if (!result) {
-        std::cerr << "Write failed: " << result.error().message << "\n";
-        return 1;
-    }
-    
-    return 0;
-}
-```
+- MP3: CBR-Bitrate
+- WAV: 16, 24 oder 32
+- FLAC: 4 bis 32 Bit
 
-### Writing WAV Files
+Dateierweiterungen für das Schreiben:
 
-```cpp
-#include <audio_io/audio_writer.h>
+- `.wav`, `.wave`
+- `.mp3`
+- `.flac`
+- `.oga`, `.ogg`
 
-using namespace audio_io;
+Direkte Codierfunktionen:
 
-int main() {
-    AudioReader reader;
-    auto audioResult = reader.readFile("input.mp3");
-    
-    if (!audioResult) return 1;
-    
-    // Convert MP3 to WAV (16-bit)
-    AudioWriter writer;
-    auto result = writer.writeFile("output.wav", *audioResult, 16);
-    
-    if (!result) {
-        std::cerr << "Write failed: " << result.error().message << "\n";
-        return 1;
-    }
-    
-    return 0;
-}
-```
+- `encodeMp3()`
+- `encodeWav()`
+- `encodeFlac()`
+- `writeToFile()`
 
-### Streaming and Resampling (AudioStream)
+Die Float-Sample-API erwartet interleaved PCM mit normierten Werten. Nicht
+endliche Samples werden von MP3 und FLAC geprüft und abgelehnt. Werte außerhalb
+der Repräsentationsgrenze werden bei MP3 auf `[-1, 1]` begrenzt.
 
-> **Note**: AudioStream with chunk-based reading and write streaming is currently Windows-only (uses Win32 HANDLE). Cross-platform support planned for future release. For full cross-platform compatibility, use `AudioReader::readFile()` for complete file loading.
+### AudioData
 
-```cpp
-#include <audio_io/audio_stream.h>
-#include <iostream>
-
-using namespace audio_io;
-
-int main() {
-#ifdef _WIN32
-    AudioStream stream;
-    AudioStreamConfig config;
-    config.targetSampleRateHz = 48000; // On-the-fly Sinc Resampling
-    config.chunkSizeFrames = 4096;
-    
-    if (!stream.open("large_audio.mp3", config)) {
-        return 1;
-    }
-    
-    while (!stream.isEndOfStream()) {
-        auto chunk = stream.readChunk();
-        if (chunk && !chunk->empty()) {
-            // Process 4096 frames of audio data (resampled to 48kHz)
-            const float* samples = chunk->data();
-        }
-    }
-#endif
-    
-    return 0;
-}
-```
-
-### Chunked File Writing (AudioWriteStream)
-
-> **Note**: AudioWriteStream is currently Windows-only (uses Win32 HANDLE). Cross-platform support planned for future release. For full cross-platform compatibility, use `AudioWriter::writeFile()` for complete file writing.
-
-```cpp
-#include <audio_io/audio_writer.h>
-
-using namespace audio_io;
-
-int main() {
-#ifdef _WIN32
-    AudioWriteStream writer;
-    
-    // Open a 24-bit WAV file for streaming writes
-    if (writer.open("output.wav", FileFormat::Wav, 48000, 2, 24)) {
-        // Write chunks in a loop
-        // writer.writeChunk(pcmData, frameCount);
-        
-        // Finalizes headers (e.g. RIFF chunk sizes, gapless tags)
-        writer.close();
-    }
-#endif
-    return 0;
-}
-```
-
-## API Reference
-
-### AudioReader Class
-
-#### Read Audio Data
-```cpp
-Expected<AudioData, AudioError> readFile(const std::filesystem::path& filePath);
-Expected<AudioData, AudioError> readFile(const std::string& filePath);  // UTF-8
-Expected<AudioData, AudioError> readFile(const char* filePath);        // UTF-8
-```
-Loads entire audio file into memory. Supports WAV and MP3. Paths are UTF-8 encoded on all platforms.
-
-#### Read Format Only (Fast)
-```cpp
-Expected<AudioFormat, AudioError> readFormat(const std::filesystem::path& filePath);
-```
-Reads only format metadata without loading samples. Fast for getting duration/sample rate.
-
-#### Read Metadata Tags
-```cpp
-Expected<AudioMetadata, AudioError> readMetadata(const std::filesystem::path& filePath);
-```
-Reads ID3v2 tags (MP3) or RIFF INFO chunks (WAV).
-
-### AudioWriter Class
-
-#### Encode MP3
-```cpp
-Expected<std::vector<uint8_t>, AudioError> encodeMp3(
-    const float* pcmSamples,
-    int64_t sampleFrameCount,
-    int sampleRateHz,           // 32000, 44100, or 48000 Hz
-    int channelCount,            // 1 (mono) or 2 (stereo)
-    int bitrateKbps = 320        // 128, 192, 256, 320 kbps (VBR average)
-);
-```
-Encodes PCM float samples to MP3 format.
-
-#### Encode WAV
-```cpp
-Expected<std::vector<uint8_t>, AudioError> encodeWav(
-    const float* pcmSamples,
-    int64_t sampleFrameCount,
-    int sampleRateHz,
-    int channelCount,
-    int bitDepth = 16            // 16, 24, or 32 bits
-);
-```
-Encodes PCM float samples to WAV format.
-
-#### Write File
-```cpp
-Expected<bool, AudioError> writeFile(
-    const std::filesystem::path& filePath,
-    const AudioData& audioData,
-    int quality = 320            // MP3: kbps, WAV: bit depth
-);
-```
-Writes audio data to file. Format detected from file extension. Paths are UTF-8 encoded on all platforms.
-
-### Data Structures
-
-#### AudioData
 ```cpp
 struct AudioData {
-    std::vector<float> samples;  // Normalized [-1.0, 1.0], interleaved
+    std::vector<float> samples;
     AudioFormat format;
 };
 ```
 
-#### AudioFormat
-```cpp
-struct AudioFormat {
-    int sampleRateHz;            // Sample rate (e.g., 44100)
-    int channelCount;            // 1 = mono, 2 = stereo
-    SampleFormat sampleFormat;   // Int16, Int24, Float32
-    FileFormat fileFormat;       // WAV, MP3
-};
-```
+`samples` enthält interleaved, normalisierte Float-Samples. Bei Stereo lautet
+die Reihenfolge `L, R, L, R, ...`. Die Dauer eines Datenbuffers ergibt sich aus
+`totalSampleFrames / sampleRateHz`.
 
-#### AudioMetadata
-```cpp
-struct AudioMetadata {
-    std::wstring title;
-    std::wstring artist;
-    std::wstring album;
-    std::wstring year;
-    std::wstring genre;
-    std::wstring comment;
-};
-```
+### AudioFormat
 
-#### AudioError
-```cpp
-struct AudioError {
-    std::string message;
-    int systemErrorCode;         // Windows GetLastError() or 0
-};
-```
+`AudioFormat` enthält:
 
-## Supported Formats
+- `sampleRateHz`
+- `channelCount`
+- `sampleFormat`
+- `fileFormat`
+- `bitDepth`
+- `bitrateKbps`
+- `isVbr`
+- `totalSampleFrames`
+- berechnete Dauer
+- Bytes pro Sample-Frame
 
-### WAV (Read/Write)
-- **PCM 16-bit**: CD quality, most common
-- **PCM 24-bit**: Professional audio
-- **IEEE Float 32-bit**: DAW standard
-- **Sample Rates**: Any (typically 44.1 kHz, 48 kHz)
-- **Channels**: Mono, Stereo
+### AudioMetadata
 
-### MP3 (Read/Write)
-- **Encoding**: MPEG-1 Audio Layer III
-- **Bitrates**: 32-320 kbps (CBR), adaptive VBR
-- **Sample Rates**: 32 kHz, 44.1 kHz, 48 kHz
-- **Channels**: Mono, Stereo (Joint Stereo M/S)
-- **Gapless Playback**: XING/Info header with encoder delay/padding
-- **Decoder**: Native MPEG-1/2/2.5 Layer III implementation
-- **Encoder**: Native implementation with psychoacoustic model
+Die gemeinsame Struktur enthält Titel, Interpret, Album, Genre, Kommentar,
+Aufnahmejahr, Tracknummer, Laufzeit, Cover-Daten und MIME-Typ sowie optional
+BWF-Metadaten.
 
-## CMake Integration
+FLAC bietet zusätzlich über `audio_io::flac::FlacMetadata`:
 
-```cmake
-# In your CMakeLists.txt
-add_subdirectory(third-party-cpp/audio-io-1.0.0)
+- mehrere PICTURE-Blöcke
+- zusätzliche Vorbis-Kommentare
+- SEEKTABLE-Einträge
+- undurchsichtige Metadatenblöcke
+- Vendor-Zeichenkette
 
-add_executable(your_audio_app main.cpp)
-target_link_libraries(your_audio_app PRIVATE audio-io)
-```
-
-## Configuration Options
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `AUDIO_IO_BUILD_TESTS` | `ON` | Build test programs |
-
-Build without tests:
-```bash
-cmake -DAUDIO_IO_BUILD_TESTS=OFF ..
-```
-
-## Examples
-
-### Convert MP3 to WAV
+### FLAC-Spezial-API
 
 ```cpp
-#include <audio_io/audio_reader.h>
-#include <audio_io/audio_writer.h>
+audio_io::flac::FlacCodec flac;
 
-int main() {
-    audio_io::AudioReader reader;
-    audio_io::AudioWriter writer;
-    
-    // Read MP3
-    auto audioResult = reader.readFile("input.mp3");
-    if (!audioResult) return 1;
-    
-    // Write as 16-bit WAV
-    writer.writeFile("output.wav", *audioResult, 16);
-    
-    return 0;
+auto pcm = flac.decodePcm("input.flac");
+if (!pcm) {
+    // pcm.error().message
 }
+
+auto encoded = flac.encodePcm(*pcm);
+auto nativeFormat = flac.readFormat("input.flac");
+auto flacMetadata = flac.readMetadata("input.flac");
 ```
 
-### Mix Two Audio Files
+`decodePcmFrames()` dekodiert frameweise und prüft den STREAMINFO-MD5 am Ende.
+Der Callback erhält nach CRC- und Wertebereichsprüfung ein Frame. Der Rückgabewert
+`false` bricht die Dekodierung ab.
+
+## Streaming
+
+`AudioStream` stellt einen lesenden Chunk-Decoder bereit.
+
+Aktuell:
+
+- nur unter Windows implementiert
+- WAV-Streaming
+- MP3-Streaming
+- kein FLAC-Streaming
+- optionales Resampling beim Auslesen
+- Position und Sequenzielles Seek
+- MP3-Seek ist wegen MPEG-Frame-Grenzen keine direkten Dateiadressen-Zugriffe
+
+Linux und macOS melden für Streaming einen Implementierungsfehler.
 
 ```cpp
-#include <audio_io/audio_reader.h>
-#include <audio_io/audio_writer.h>
-#include <algorithm>
+audio_io::AudioStream stream;
 
-int main() {
-    audio_io::AudioReader reader;
-    
-    auto audio1 = reader.readFile("track1.wav");
-    auto audio2 = reader.readFile("track2.wav");
-    
-    if (!audio1 || !audio2) return 1;
-    
-    // Mix (simple addition, should normalize after)
-    size_t minSize = std::min(audio1->samples.size(), audio2->samples.size());
-    
-    for (size_t i = 0; i < minSize; i++) {
-        audio1->samples[i] = (audio1->samples[i] + audio2->samples[i]) * 0.5f;
+audio_io::AudioStreamConfig config;
+config.chunkSizeFrames = 4096;
+config.bufferChunks = 3;
+config.targetSampleRateHz = 48000;
+
+auto opened = stream.open("input.wav", config);
+if (!opened) {
+    // opened.error().message
+}
+
+while (!stream.isEndOfStream()) {
+    auto chunk = stream.readChunk();
+    if (!chunk) {
+        break;
     }
-    
-    // Save mixed audio as MP3
-    audio_io::AudioWriter writer;
-    writer.writeFile("mixed.mp3", *audio1, 320);
-    
-    return 0;
+    if (!chunk->empty()) {
+        // chunk->size() float-Samples
+    }
 }
 ```
 
-### Extract Audio Segment
+Die Schreibseite `AudioWriteStream` ist ebenfalls nur unter Windows
+implementiert. Sie unterstützt WAV- und MP3-Ausgabe, sammelt MP3-Payload bis
+zum Schließen und patcht anschließend die WAV-RIFF-Größen.
+
+## Beispiele
+
+### Formatkonvertierung über die API
 
 ```cpp
 #include <audio_io/audio_reader.h>
@@ -417,179 +400,200 @@ int main() {
 
 int main() {
     audio_io::AudioReader reader;
-    auto audioResult = reader.readFile("long_track.mp3");
-    
-    if (!audioResult) return 1;
-    
-    audio_io::AudioData& audio = *audioResult;
-    
-    // Extract 5 seconds starting at 10 seconds
-    int startSample = 10 * audio.format.sampleRateHz * audio.format.channelCount;
-    int endSample = 15 * audio.format.sampleRateHz * audio.format.channelCount;
-    
-    audio_io::AudioData segment;
-    segment.format = audio.format;
-    segment.samples = std::vector<float>(
-        audio.samples.begin() + startSample,
-        audio.samples.begin() + endSample
-    );
-    
-    // Save segment
     audio_io::AudioWriter writer;
-    writer.writeFile("segment.mp3", segment, 256);
-    
-    return 0;
+
+    auto input = reader.readFile("input.mp3");
+    if (!input) return 1;
+
+    auto output = writer.writeFile("output.flac", *input, 24);
+    return output && *output ? 0 : 1;
 }
 ```
 
-## Project Structure
+Quelle und Zielformat werden jeweils aus der Dateiendung bestimmt. Damit sind
+Konvertierungen zwischen den unterstützten Formaten möglich: WAV, MP3, natives
+FLAC und Ogg-FLAC. Die Audiodaten werden dekodiert und neu codiert; MP3-Ausgabe
+ist verlustbehaftet. Gemeinsame Metadaten können beim Einsatz des CLI-Konverters
+übernommen werden.
 
-```
-audio-io-1.0.0/
-├── include/
-│   └── audio_io/
-│       ├── audio_format.h       # Format definitions
-│       ├── audio_reader.h       # Reading API
-│       ├── audio_writer.h       # Writing/encoding API
-│       ├── audio_metadata.h     # Metadata structures
-│       ├── audio_stream.h       # Streaming support
-│       ├── expected.h           # Expected<T,E> type
-│       └── export.h             # DLL export macros
-├── src/
-│   ├── audio_reader.cpp
-│   ├── audio_writer.cpp
-│   ├── audio_stream.cpp
-│   ├── io/
-│   │   ├── file_reader.h        # File I/O utility
-│   │   └── file_reader.cpp
-│   ├── resampler/
-│   │   ├── sinc_resampler.h     # AVX2 Sinc resampler
-│   │   └── sinc_resampler.cpp
-│   ├── metadata/
-│   │   ├── id3v2_reader.cpp     # MP3 ID3v2 tags
-│   │   ├── riff_metadata_reader.cpp  # WAV INFO/BEXT
-│   │   ├── id3v2_writer.cpp
-│   │   └── riff_info_writer.cpp
-│   ├── wave/
-│   │   └── wave_decoder.cpp     # WAV decoder
-│   └── mp3/
-│       ├── mpeg_layer3_codec.cpp        # MP3 encoder/decoder
-│       ├── mpeg_layer3_decoder.h        # MP3 decoder implementation
-│       ├── mpeg_layer3_decoder_wrapper.h # MP3 decoder wrapper
-│       └── encoder/
-│           ├── mpeg_layer3_encoder.h          # Encoder core
-│           ├── mpeg_layer3_psychoacoustic.h   # Psychoacoustic model
-│           ├── mpeg_layer3_quantizer.h        # Quantization / outer loop
-│           ├── mpeg_layer3_huffman.h          # Huffman table selection
-│           ├── mpeg_layer3_bitstream.h        # Bitstream writer
-│           ├── mpeg_layer3_mdct.h             # MDCT transform
-│           ├── mpeg_layer3_polyphase_filter.h # Polyphase filter
-│           ├── mpeg_layer3_tables.h           # Constants tables
-│           └── mpeg_layer3_tables_data.h      # Table data
-├── tests/
-│   ├── test_mp3_encoder.cpp
-│   └── test_wave_decoder.cpp
-├── build.bat
-├── CMakeLists.txt
-├── LICENSE
-└── README.md
+### Resampling beim Lesen
+
+```cpp
+#include <audio_io/audio_reader.h>
+
+int main() {
+    audio_io::AudioReader reader;
+
+    audio_io::ReadOptions options;
+    options.targetSampleRateHz = 48000;
+    options.targetChannelCount = 2;
+
+    auto input = reader.readFile("input.wav", options);
+    return input ? 0 : 1;
+}
 ```
 
-## Performance & Audio Quality
+## Kommandozeilen-Konverter
 
-We continuously track the performance of the audio-io codecs through our automated `audio-io-benchmark` tool and the Python evaluation suite (`tools/eval_suite.py`). The following metrics are measured on a modern CPU processing 5 minutes of a highly complex stereo audio "torture test" (44.1kHz, 2 channels, containing sweeps, impulses, and noise):
+`audio-io-cli` liest das Quellformat und wählt das Zielformat anhand der
+Ausgabe-Endung:
 
-### Speed (I/O & Codecs)
-- **WAV Reading**: Memory-mapped I/O, ~500 MB/s
-- **WAV Writing**: Buffered writes, ~300 MB/s
-- **MP3 Encoding**: **~8x - 12x realtime** (320 kbps, stereo)
-- **MP3 Decoding**: **~450x - 1300x realtime** (Native decoder, highly optimized)
+```text
+audio-io-cli convert <input> <output> [--quality <value>] [--overwrite]
+audio-io-cli --help
+```
 
-### Objective Quality Metrics (MP3 320 kbps)
-*Compared against the uncompressed PCM reference signal.*
-- **Segmental SNR (SegSNR)**: **~17.4 dB** (Solid performance. The encoder preserves transients and basic waveforms well).
-- **Log-Spectral Distance (LSD)**: **~33.7 dB** (Basic Psychoacoustic Model. The encoder uses an aggressive low-pass filter to save bits, resulting in a loss of high frequencies above ~15kHz).
+Unterstützte Ein- und Ausgabe-Endungen sind `.wav`, `.wave`, `.mp3`, `.flac`,
+`.oga` und `.ogg`. `.flac` wählt den nativen FLAC-Container; `.oga` und `.ogg`
+wählen Ogg-FLAC. So kann jede unterstützte Quelle in jedes unterstützte
+Zielformat konvertiert werden.
 
-> **Honest Assessment:** 
-> From an engineering standpoint, this is a highly stable, exception-free, and incredibly fast C++20 MP3 codec written from scratch. However, the psychoacoustic tuning is currently at a "basic/prototype" level. It cannot yet compete with the audio quality of 25-year tuned encoders like LAME, particularly in the high-frequency spectrum.
+`--quality` bedeutet je nach Ziel:
 
-## Best Practices
+- MP3: CBR-Bitrate in kbit/s
+- WAV: 16- oder 24-Bit PCM, oder 32-Bit IEEE-Float
+- FLAC/Ogg-FLAC: Integer-Bittiefe von 4 bis 32 Bit
 
-### Sample Format
-- Always normalize to [-1.0, 1.0] range
-- Samples are interleaved: L,R,L,R for stereo
-- Use `float` for processing, convert to int only for storage
+Ohne `--quality` gelten die `AudioWriter::writeFile()`-Standardwerte:
+192 kbit/s für MP3 und 16 Bit für WAV/FLAC. Bestehende Ausgabedateien werden
+nicht überschrieben, außer `--overwrite` ist angegeben. Gemeinsame Metadaten
+werden gelesen und an den Writer übergeben; formatabhängige Metadaten, die das
+Zielformat nicht unterstützt, können einen Schreibfehler verursachen.
 
-### Error Handling
+## Projektstruktur
+
+```text
+include/audio_io/
+├── audio_format.h
+├── audio_reader.h
+├── audio_writer.h
+├── audio_metadata.h
+├── audio_stream.h
+├── flac.h
+├── expected.h
+└── export.h
+
+src/
+├── audio_reader.cpp
+├── audio_writer.cpp
+├── audio_stream.cpp
+├── io/
+├── resampler/
+├── metadata/
+├── wave/
+├── flac/
+└── mp3/
+
+tests/
+├── wave/
+│   └── test_wav_codec.cpp
+├── mp3/
+│   ├── test_encoder.cpp
+│   ├── test_encoder_roundtrip.cpp
+│   └── test_planar_conversion.cpp
+├── flac/
+│   ├── test_flac_codec.cpp
+│   └── test_flac_integration.cpp
+└── integration/
+    ├── test_public_api.cpp
+    └── test_streaming.cpp
+
+tools/
+├── audio_converter.cpp
+├── codec_benchmark.cpp
+├── resampler_inspector.cpp
+├── mp3_decoder_probe.cpp
+└── mp3_decoder_probe_wav.cpp
+
+examples/
+├── read_audio_file.cpp
+└── stream_and_resample.cpp
+
+build.bat
+CMakeLists.txt
+LICENSE
+README.md
+```
+
+## Fehlerbehandlung
+
+Operationen geben `Expected<T, AudioError>` oder `FlacCodec`-
+`Expected<T, FlacError>` zurück.
+
 ```cpp
 auto result = reader.readFile("audio.mp3");
 if (!result) {
-    // Handle error
-    std::cerr << "Error: " << result.error().message << "\n";
-    std::cerr << "System Error: " << result.error().systemErrorCode << "\n";
-    return;
+    std::cerr << result.error().message << '\n';
+    std::cerr << "Systemfehlercode: "
+              << result.error().systemErrorCode << '\n';
 }
-
-// Use result
-const AudioData& audio = *result;
 ```
 
-### Memory Management
-- `AudioData` owns its sample buffer
-- Move semantics supported for efficient transfers
-- Large files (>100 MB) will consume significant RAM
+`systemErrorCode` enthält unter Windows einen Win32-/Dateisystemfehlercode.
+Auf anderen Plattformen oder für formatbezogene Fehler ist der Wert typischerweise
+`0`.
 
-### MP3 Encoding Quality
-- **VBR**: Adaptive bitrate based on signal complexity (recommended)
-- **128 kbps**: Acceptable for voice
-- **192 kbps**: Good for music
-- **256 kbps**: Very good quality
-- **320 kbps**: Maximum quality, near-transparent
+## Tests
 
-## Troubleshooting
+Die CMake-Testkonfiguration enthält Audio-, MP3-, FLAC-, Streaming-, Resampler-
+und Integrationsprogramme.
 
-### MP3 Encoding Fails
-- Verify sample rate is 32000, 44100, or 48000 Hz
-- Check channel count is 1 or 2
-- Ensure bitrate is between 128-320 kbps
+```sh
+ctest --test-dir build --output-on-failure
+```
 
-### WAV File Won't Load
-- Verify file is valid PCM WAV
-- Check for unsupported formats (compressed WAV, u-law, etc.)
-- Ensure file path is UTF-8 encoded (use std::filesystem::path or std::string)
+Unter einem Multi-Config-Generator wie Visual Studio muss die Konfiguration
+angegeben werden:
 
-### Samples Sound Distorted
-- Check for clipping (values outside [-1.0, 1.0])
-- Verify sample rate matches playback device
-- Ensure channel interleaving is correct
+```bat
+ctest --test-dir build -C Release --output-on-failure
+```
 
-## License
+Die Tests validieren Implementierungseigenschaften, sind aber keine Garantie für
+vollständige MPEG- oder FLAC-Interoperabilität mit allen vorhandenen
+Encoder-, Container- und Tag-Kombinationen.
 
-This project is licensed under the [MIT License](LICENSE) - see the LICENSE file for details.
+Der optionale Corpus-Integrationstest verwendet alle unterstützten Audiodateien
+im Verzeichnisbaum aus `AUDIO_IO_CORPUS_DIR`. Ist die Variable nicht gesetzt,
+überspringt er diesen zusätzlichen Test. Ist sie gesetzt, muss sie auf ein
+Verzeichnis mit mindestens einer unterstützten Audiodatei zeigen; nicht
+dekodierbare Dateien lassen den Test fehlschlagen. Die übrigen Tests verwenden
+synthetische Daten und benötigen keinen externen Corpus. Der Pfad kann lokal
+oder in der CI-Umgebung gesetzt werden und gehört nicht in eine versionierte
+Projektkonfiguration. Bei Ausführung über CTest werden relative Pfade relativ
+zum Repository-Root aufgelöst.
 
-**Free for everyone - commercial and non-commercial use.**
+## Installation und Pakete
 
-## Technical Details
+Eine lokale Installation enthält die öffentliche SDK-Struktur:
 
-### MP3 Encoder
-Native C++ implementation (ISO/IEC 11172-3):
-- Psychoacoustic Model 2 (MDCT-domain masking thresholds)
-- MDCT long blocks (576 lines) and short blocks (192 lines, transient detection)
-- Huffman encoding with exhaustive table selection
-- Bit reservoir management
-- M/S Joint Stereo with energy-based channel correlation
-- VBR via Perceptual Entropy-driven bitrate adaptation
-- XING/Info header for gapless playback
+```text
+install/
+├── bin/
+│   └── audio-io.dll
+├── lib/
+│   ├── audio-io.lib
+│   └── cmake/audio-io/
+└── include/audio_io/
+```
 
-### MP3 Decoder
-Native C++ implementation:
-- MPEG-1/2/2.5 Layer III compliant
-- Huffman decoding
-- Inverse MDCT
-- Synthesis filterbank
+Auf Windows ist `audio-io.dll` die Laufzeitbibliothek und `audio-io.lib` die
+Importbibliothek für den Linker. Beide Dateien werden zusammen benötigt.
+Unter Linux oder macOS werden die entsprechenden Laufzeit- und
+Archivdateien in `lib/` installiert.
 
-### Sinc Resampler
-- Windowed-sinc FIR filter (Kaiser window)
-- AVX2 vectorized inner loop (`_mm256_fmadd_ps`)
-- Arbitrary sample rate conversion
+Das Windows-Buildskript erstellt zusätzlich unter `package/` ein ZIP-Paket.
+Es enthält Laufzeitbibliothek, CLI-Konverter, Importbibliothek, öffentliche
+Header, CMake-Pakete und Dokumentation. Der CLI-Konverter wird in `bin/`
+neben der DLL installiert. Diagnosewerkzeuge, Tests und Lernbeispiele werden
+nicht in das SDK-Paket aufgenommen.
 
+## Lizenz
+
+Dieses Projekt wird unter der
+[PolyForm Noncommercial License 1.0.0](LICENSE) veröffentlicht.
+
+Erlaubt sind unter anderem private Nutzung, Hobby-Anwendungen, Bildung,
+Forschung und andere nicht kommerzielle Zwecke. Kommerzielle Nutzung ist unter
+dieser Lizenz nicht erlaubt. Für kommerzielle Nutzung ist eine separate Lizenz
+des Rechteinhabers erforderlich.

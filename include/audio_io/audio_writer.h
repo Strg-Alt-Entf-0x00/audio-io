@@ -7,6 +7,7 @@
 #include "audio_format.h"
 #include "audio_metadata.h"
 #include "audio_reader.h"
+#include "flac.h"
 #include "expected.h"
 #include "export.h"
 #include <vector>
@@ -79,24 +80,76 @@ public:
         const AudioMetadata* metadata = nullptr
     );
 
+    // Encode FLAC. The float overload quantizes to the requested integer
+    // depth; use FlacCodec::encodePcm to preserve existing integer PCM exactly.
+    Expected<std::vector<uint8_t>, AudioError> encodeFlac(
+        const float* pcmSamples,
+        int64_t sampleFrameCount,
+        int sampleRateHz,
+        int channelCount,
+        int bitDepth = 16,
+        const AudioMetadata* metadata = nullptr,
+        flac::FlacEncodeOptions options = {}
+    );
+
+    Expected<std::vector<uint8_t>, AudioError> encodeFlac(
+        const AudioData& audioData,
+        int bitDepth = 16,
+        const AudioMetadata* metadata = nullptr,
+        flac::FlacEncodeOptions options = {}
+    );
+
     // FILE WRITING
-    // Write audio data to file. Format is determined by file extension (.wav / .mp3).
-    // If metadata is provided it is embedded natively in the output file.
-    // quality: For MP3 = bitrate in kbps; For WAV = bit depth (16 or 32)
+    // Write audio data to file. Format is determined by the file extension:
+    // WAV, MP3, FLAC (.flac), or Ogg-FLAC (.oga/.ogg).
+    // quality: MP3 bitrate; WAV depth (16/24-bit PCM or 32-bit float); FLAC
+    // integer depth (4-32 bits). The overload without quality chooses a
+    // format-appropriate default.
     Expected<bool, AudioError> writeFile(
         const std::filesystem::path& filePath,
         const AudioData& audioData,
-        int quality = 192,
+        int quality,
+        const AudioMetadata* metadata = nullptr
+    );
+
+    Expected<bool, AudioError> writeFile(
+        const std::filesystem::path& filePath,
+        const AudioData& audioData,
         const AudioMetadata* metadata = nullptr
     );
 
     Expected<bool, AudioError> writeFile(
         const std::string& utf8Path,
         const AudioData& audioData,
-        int quality = 192,
+        int quality,
         const AudioMetadata* metadata = nullptr
     ) {
         return writeFile(std::filesystem::path{utf8Path}, audioData, quality, metadata);
+    }
+
+    Expected<bool, AudioError> writeFile(
+        const std::string& utf8Path,
+        const AudioData& audioData,
+        const AudioMetadata* metadata = nullptr
+    ) {
+        return writeFile(std::filesystem::path{utf8Path}, audioData, metadata);
+    }
+
+    Expected<bool, AudioError> writeFile(
+        const char* utf8Path,
+        const AudioData& audioData,
+        int quality,
+        const AudioMetadata* metadata = nullptr
+    ) {
+        return writeFile(std::filesystem::path{utf8Path}, audioData, quality, metadata);
+    }
+
+    Expected<bool, AudioError> writeFile(
+        const char* utf8Path,
+        const AudioData& audioData,
+        const AudioMetadata* metadata = nullptr
+    ) {
+        return writeFile(std::filesystem::path{utf8Path}, audioData, metadata);
     }
 
     Expected<bool, AudioError> writeToFile(
@@ -109,19 +162,35 @@ public:
     Expected<bool, AudioError> writeFile(
         const wchar_t* filePathUtf16,
         const AudioData& audioData,
-        int quality = 192,
+        int quality,
         const AudioMetadata* metadata = nullptr
     ) {
         return writeFile(std::filesystem::path{filePathUtf16}, audioData, quality, metadata);
     }
 
     Expected<bool, AudioError> writeFile(
+        const wchar_t* filePathUtf16,
+        const AudioData& audioData,
+        const AudioMetadata* metadata = nullptr
+    ) {
+        return writeFile(std::filesystem::path{filePathUtf16}, audioData, metadata);
+    }
+
+    Expected<bool, AudioError> writeFile(
         const std::wstring& filePath,
         const AudioData& audioData,
-        int quality = 192,
+        int quality,
         const AudioMetadata* metadata = nullptr
     ) {
         return writeFile(std::filesystem::path{filePath}, audioData, quality, metadata);
+    }
+
+    Expected<bool, AudioError> writeFile(
+        const std::wstring& filePath,
+        const AudioData& audioData,
+        const AudioMetadata* metadata = nullptr
+    ) {
+        return writeFile(std::filesystem::path{filePath}, audioData, metadata);
     }
 
     Expected<bool, AudioError> writeToFile(

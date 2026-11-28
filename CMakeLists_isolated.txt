@@ -1,6 +1,0 @@
-cmake_minimum_required(VERSION 3.15)
-project(isolated_test)
-
-set(CMAKE_CXX_STANDARD 20)
-
-add_executable(isolated_test test_isolated_decoder.cpp)

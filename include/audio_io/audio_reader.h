@@ -75,7 +75,8 @@ public:
         return readFormat(std::filesystem::path{utf8Path});
     }
 
-    // Read metadata tags (ID3v2 for MP3, RIFF INFO for WAV)
+    // Read common metadata tags (ID3v2 for MP3, RIFF INFO for WAV, Vorbis
+    // comments and PICTURE data for FLAC).
     Expected<AudioMetadata, AudioError> readMetadata(const std::filesystem::path& filePath);
     Expected<AudioMetadata, AudioError> readMetadata(const std::string& utf8Path) {
         return readMetadata(std::filesystem::path{utf8Path});
@@ -112,9 +113,11 @@ private:
     // Format-specific readers (return native format, no conversion)
     Expected<AudioData, AudioError> readWaveFile(const std::filesystem::path& filePath);
     Expected<AudioData, AudioError> readMp3File(const std::filesystem::path& filePath);
+    Expected<AudioData, AudioError> readFlacFile(const std::filesystem::path& filePath);
 
     Expected<AudioFormat, AudioError> readWaveFormat(const std::filesystem::path& filePath);
     Expected<AudioFormat, AudioError> readMp3Format(const std::filesystem::path& filePath);
+    Expected<AudioFormat, AudioError> readFlacFormat(const std::filesystem::path& filePath);
 
     // Apply ReadOptions (channel conversion + resampling) to decoded audio.
     // Modifies audioData in-place.

@@ -6,11 +6,16 @@
 #include "io/file_writer.h"
 #include "metadata/id3v2_writer.h"
 #include "metadata/riff_info_writer.h"
+#include "metadata/flac_metadata_adapter.h"
+#include "audio_io/flac.h"
 #include "mp3/mpeg_layer3_codec.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>  // For memcpy, memset
 #include <immintrin.h>
+#include <limits>
+#include <new>
+#include <stdexcept>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -18,6 +23,23 @@
 #endif
 
 namespace audio_io {
+namespace {
+
+AudioError toAudioError(const flac::FlacError& error) {
+    return AudioError{error.message, error.systemErrorCode};
+}
+
+std::string lowercaseExtension(const std::filesystem::path& filePath) {
+    std::string extension = filePath.extension().string();
+    if (!extension.empty() && extension.front() == '.') {
+        extension.erase(extension.begin());
+    }
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return extension;
+}
+
+} // namespace
 
 // Encode PCM to MP3 (with optional metadata)
 Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeMp3(
@@ -220,6 +242,82 @@ Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeWav(
     return wavData;
 }
 
+Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeFlac(
+    const float* pcmSamples,
+    int64_t sampleFrameCount,
+    int sampleRateHz,
+    int channelCount,
+    int bitDepth,
+    const AudioMetadata* metadata,
+    flac::FlacEncodeOptions options
+) try {
+    if (sampleFrameCount < 0 || channelCount < 1 || channelCount > 8) {
+        return makeUnexpected(AudioError{"Invalid FLAC input dimensions", 0});
+    }
+    const uint64_t frameCount = static_cast<uint64_t>(sampleFrameCount);
+    if (frameCount > (std::numeric_limits<size_t>::max)()
+            / static_cast<size_t>(channelCount)) {
+        return makeUnexpected(AudioError{"FLAC input sample count overflows", 0});
+    }
+    const size_t sampleCount = static_cast<size_t>(frameCount)
+        * static_cast<size_t>(channelCount);
+    if (sampleCount != 0 && pcmSamples == nullptr) {
+        return makeUnexpected(AudioError{"FLAC input samples are null", 0});
+    }
+
+    flac::FlacAudio audio;
+    audio.format.sampleRateHz = sampleRateHz;
+    audio.format.channelCount = channelCount;
+    audio.format.bitDepth = bitDepth;
+    if (sampleCount != 0) {
+        audio.samples.assign(pcmSamples, pcmSamples + sampleCount);
+    }
+
+    flac::FlacMetadata flacMetadata;
+    const flac::FlacMetadata* metadataPointer = nullptr;
+    if (metadata != nullptr) {
+        auto converted = metadata::toFlacMetadata(*metadata);
+        if (!converted) return makeUnexpected(converted.error());
+        flacMetadata = std::move(*converted);
+        metadataPointer = &flacMetadata;
+    }
+
+    flac::FlacCodec codec;
+    auto encoded = codec.encode(audio, bitDepth, metadataPointer, options);
+    if (!encoded) return makeUnexpected(toAudioError(encoded.error()));
+    return std::move(*encoded);
+} catch (const std::bad_alloc&) {
+    return makeUnexpected(AudioError{"Insufficient memory while preparing FLAC input", 0});
+} catch (const std::length_error&) {
+    return makeUnexpected(AudioError{"FLAC input exceeds container limits", 0});
+}
+
+Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeFlac(
+    const AudioData& audioData,
+    int bitDepth,
+    const AudioMetadata* metadata,
+    flac::FlacEncodeOptions options
+) try {
+    const int channelCount = audioData.format.channelCount;
+    if (channelCount <= 0
+        || audioData.samples.size() % static_cast<size_t>(channelCount) != 0) {
+        return makeUnexpected(AudioError{
+            "FLAC audio sample count is not divisible by channel count", 0});
+    }
+    const size_t frameCount = audioData.samples.size()
+        / static_cast<size_t>(channelCount);
+    if (frameCount > static_cast<size_t>((std::numeric_limits<int64_t>::max)())) {
+        return makeUnexpected(AudioError{"FLAC input has too many sample frames", 0});
+    }
+    return encodeFlac(
+        audioData.samples.data(), static_cast<int64_t>(frameCount),
+        audioData.format.sampleRateHz, channelCount, bitDepth, metadata, options);
+} catch (const std::bad_alloc&) {
+    return makeUnexpected(AudioError{"Insufficient memory while preparing FLAC input", 0});
+} catch (const std::length_error&) {
+    return makeUnexpected(AudioError{"FLAC input exceeds container limits", 0});
+}
+
 // Convenience wrapper
 Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeWav(
     const AudioData& audioData,
@@ -249,28 +347,22 @@ Expected<bool, AudioError> AudioWriter::writeFile(
     int quality,
     const AudioMetadata* metadata
 ) {
-    // Detect format from extension
-    std::string ext = filePath.extension().string();
-    if (!ext.empty() && ext[0] == '.') {
-        ext = ext.substr(1);
-    }
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    
-    bool isMp3 = (ext == "mp3");
-    
-    // DEBUG
-    FILE* f = fopen("debug_writefile.txt", "a");
-    if (f) {
-        fprintf(f, "writeFile: isMp3=%d, ext=%s\n", isMp3, ext.c_str());
-        fclose(f);
-    }
-    
-    // Encode based on format
+    const std::string extension = lowercaseExtension(filePath);
     Expected<std::vector<uint8_t>, AudioError> encodeResult =
-        isMp3 ? encodeMp3(audioData, quality, metadata)
-              : encodeWav(audioData, quality, metadata);
-    
+        makeUnexpected(AudioError{"Unsupported output format", 0});
+    if (extension == "mp3") {
+        encodeResult = encodeMp3(audioData, quality, metadata);
+    } else if (extension == "flac" || extension == "oga" || extension == "ogg") {
+        flac::FlacEncodeOptions options;
+        options.container = extension == "flac"
+            ? flac::FlacContainer::Native : flac::FlacContainer::Ogg;
+        encodeResult = encodeFlac(audioData, quality, metadata, options);
+    } else if (extension == "wav" || extension == "wave" || extension.empty()) {
+        encodeResult = encodeWav(audioData, quality, metadata);
+    } else {
+        return makeUnexpected(AudioError{"Unsupported output file extension", 0});
+    }
+
     if (!encodeResult) {
         return makeUnexpected(encodeResult.error());
     }
@@ -284,6 +376,16 @@ Expected<bool, AudioError> AudioWriter::writeFile(
     }
     
     return true;
+}
+
+Expected<bool, AudioError> AudioWriter::writeFile(
+    const std::filesystem::path& filePath,
+    const AudioData& audioData,
+    const AudioMetadata* metadata
+) {
+    const std::string extension = lowercaseExtension(filePath);
+    const int defaultQuality = extension == "mp3" ? 192 : 16;
+    return writeFile(filePath, audioData, defaultQuality, metadata);
 }
 
 // writeToFile - properly scoped as AudioWriter member

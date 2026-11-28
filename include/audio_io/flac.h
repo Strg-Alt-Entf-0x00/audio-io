@@ -1,0 +1,139 @@
+#pragma once
+
+#include "audio_io/expected.h"
+#include "audio_io/export.h"
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace audio_io::flac {
+
+inline constexpr uint32_t kFlacMinimumBlockSize = 16;
+inline constexpr uint32_t kFlacDefaultBlockSize = 4608;
+inline constexpr uint32_t kFlacMaximumBlockSize = 65535;
+
+struct FlacError {
+    std::string message;
+    int systemErrorCode = 0;
+};
+
+struct FlacFormat {
+    int sampleRateHz = 0;
+    int channelCount = 0;
+    int bitDepth = 0;
+    uint64_t totalSampleFrames = 0;
+};
+
+struct FlacAudio {
+    std::vector<float> samples; // Interleaved normalized samples in [-1, 1].
+    FlacFormat format;
+};
+
+struct FlacPcmAudio {
+    // Interleaved signed PCM, right-aligned in int32_t and within bitDepth range.
+    std::vector<int32_t> samples;
+    FlacFormat format;
+};
+
+struct FlacMetadataBlock {
+    uint8_t type = 0;
+    std::vector<uint8_t> data;
+};
+
+struct FlacVorbisComment {
+    std::string name;
+    std::string value;
+};
+
+inline constexpr uint64_t kFlacSeekPointPlaceholder = ~uint64_t{0};
+
+struct FlacSeekPoint {
+    uint64_t sampleNumber = 0;
+    uint64_t streamOffset = 0;
+    uint16_t frameSamples = 0;
+};
+
+enum class FlacContainer : uint8_t {
+    Native, // Native FLAC bitstream.
+    Ogg     // Ogg-FLAC mapping.
+};
+
+struct FlacMetadata {
+    std::string title;
+    std::string artist;
+    std::string album;
+    std::string genre;
+    std::string comment;
+    int year = 0;
+    int trackNumber = 0;
+    int64_t durationMs = 0;
+    std::vector<uint8_t> coverArtData;
+    std::string coverArtMimeType;
+    // Raw PICTURE blocks take precedence over the cover-art convenience fields.
+    std::vector<FlacMetadataBlock> pictureBlocks;
+    std::vector<FlacSeekPoint> seekPoints;
+    std::vector<FlacMetadataBlock> opaqueBlocks;
+    std::string vorbisVendor = "audio-io FLAC";
+    std::vector<FlacVorbisComment> additionalComments;
+};
+
+struct FlacEncodeOptions {
+    unsigned threadCount = 0;
+    uint32_t blockSize = kFlacDefaultBlockSize;
+    FlacContainer container = FlacContainer::Native;
+};
+
+using FlacPcmFrameCallback =
+    std::function<Expected<bool, FlacError>(const FlacPcmAudio&)>;
+
+class AUDIO_IO_API FlacCodec {
+public:
+    Expected<std::vector<uint8_t>, FlacError> encode(
+        const FlacAudio& audio,
+        int bitDepth = 16,
+        const FlacMetadata* metadata = nullptr,
+        FlacEncodeOptions options = {}) const;
+
+    Expected<std::vector<uint8_t>, FlacError> encodePcm(
+        const FlacPcmAudio& audio,
+        const FlacMetadata* metadata = nullptr,
+        FlacEncodeOptions options = {}) const;
+
+    Expected<FlacAudio, FlacError> decode(
+        const std::filesystem::path& filePath) const;
+
+    Expected<FlacPcmAudio, FlacError> decodePcm(
+        const std::filesystem::path& filePath) const;
+    Expected<FlacAudio, FlacError> decode(
+        std::span<const uint8_t> flacBytes) const;
+    Expected<FlacPcmAudio, FlacError> decodePcm(
+        std::span<const uint8_t> flacBytes) const;
+
+    // Called per frame after CRC and sample-range checks; samples holds one frame.
+    // False aborts; STREAMINFO PCM MD5 is checked after the final callback.
+    Expected<FlacFormat, FlacError> decodePcmFrames(
+        const std::filesystem::path& filePath,
+        const FlacPcmFrameCallback& callback) const;
+    Expected<FlacFormat, FlacError> decodePcmFrames(
+        std::span<const uint8_t> flacBytes,
+        const FlacPcmFrameCallback& callback) const;
+
+    Expected<FlacFormat, FlacError> readFormat(
+        const std::filesystem::path& filePath) const;
+
+    Expected<FlacMetadata, FlacError> readMetadata(
+        const std::filesystem::path& filePath) const;
+    Expected<FlacFormat, FlacError> readFormat(
+        std::span<const uint8_t> flacBytes) const;
+    Expected<FlacMetadata, FlacError> readMetadata(
+        std::span<const uint8_t> flacBytes) const;
+
+    Expected<bool, FlacError> writeFile(
+        const std::filesystem::path& filePath,
+        const std::vector<uint8_t>& bytes) const;
+};
+
+} // namespace audio_io::flac
