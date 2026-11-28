@@ -1,129 +1,130 @@
 # audio-io
 
-audio-io ist eine C++20-Bibliothek für das Lesen, Schreiben und Verarbeiten von
-WAV-, MP3- und FLAC-Audiodaten. Die Implementierung enthält native Dekoder und
-Encoder für MP3 und FLAC sowie portables C++-Datei-I/O.
+audio-io is a C++20 library for reading, writing, and processing WAV, MP3, and
+FLAC audio. It includes native MP3 and FLAC codec implementations.
 
-Die Bibliothek besitzt keine externen Laufzeitabhängigkeiten für die
-Audio-Codecs. WAV-, MP3- und FLAC-Funktionen sind direkt in dieser
-Implementierung enthalten.
+The codec implementations do not require external runtime codec libraries.
+File I/O uses Windows-specific implementations on Windows and standard C++
+file I/O on other platforms.
 
-## Projektstatus
+## Project status
 
-Die Version `1.0.0` bezeichnet den aktuellen Quellstand, nicht automatisch eine
-umfangreich interoperabilitätsgeprüfte Veröffentlichung.
+Version `1.0.0` identifies the current source version; it does not by itself
+indicate a release with broad interoperability testing.
 
-| Teil | Aktueller Stand |
+| Area | Current status |
 |---|---|
-| WAV lesen und schreiben | Implementiert |
-| MP3 lesen | Native MPEG-1/2/2.5-Layer-III-Decodierung implementiert |
-| MP3 schreiben | Native MPEG-1-Layer-III-CBR-Codierung implementiert |
-| FLAC lesen und schreiben | Native FLAC und Ogg-FLAC implementiert |
-| Metadaten | ID3v2 für MP3, RIFF INFO für WAV, Vorbis-Kommentare und PICTURE für FLAC |
-| BWF-Metadaten | Struktur und WAV-Reader teilweise implementiert |
-| Vollständiges Streaming | Nur unter Windows implementiert |
-| Streaming für FLAC | Nicht implementiert |
-| MP4/M4A/AAC | Nicht implementiert |
+| WAV read and write | Implemented |
+| MP3 read | Native MPEG-1/2/2.5 Layer III decoding |
+| MP3 write | Native MPEG-1 Layer III CBR encoding |
+| FLAC read and write | Native FLAC and Ogg-FLAC |
+| Metadata | ID3v2 for MP3, RIFF INFO for WAV, Vorbis comments and PICTURE for FLAC |
+| BWF metadata | Structure and WAV reader partially implemented |
+| Streaming | Implemented on Windows only |
+| FLAC streaming | Not implemented |
 
-## Unterstützte Formate
+The current codec scope is WAV, MP3, and FLAC/Ogg-FLAC. MP4/M4A/AAC support is
+not planned.
+
+## Supported formats
 
 ### WAV
 
-Lesen:
+Reading:
 
-- PCM: 8-, 16-, 24- und 32-Bit
-- IEEE-Float: 32-Bit und im Decoder 64-Bit
-- 1 bis 8 Kanäle
-- PCM-Sampleraten 8 kHz bis 192 kHz
+- PCM: 8-, 16-, 24-, and 32-bit
+- IEEE float: 32-bit and 64-bit in the decoder
+- 1 to 8 channels
+- PCM sample rates from 8 kHz to 192 kHz
 - WAVE_FORMAT_PCM
 - WAVE_FORMAT_IEEE_FLOAT
 - WAVE_FORMAT_EXTENSIBLE
-- Erweiterte und unbekannte PCM-Container werden nicht als Kompressionstypen unterstützt
+- Other or unknown compressed formats are not supported
 
-Schreiben:
+Writing:
 
-- 16-Bit PCM
-- 24-Bit PCM
-- 32-Bit IEEE-Float
-- Anzahl Kanäle und Bitrate werden in die API-Aufrufe übernommen
+- 16-bit PCM
+- 24-bit PCM
+- 32-bit IEEE float
+- Channel count and bit depth are specified through the API
 
-Beim Schreiben mit 16 oder 24 Bit kann TPDF-Dithering verwendet werden.
+TPDF dithering can be used when writing 16- or 24-bit PCM.
 
 ### MP3
 
-Lesen:
+Reading:
 
-- MPEG-1, MPEG-2 und MPEG-2.5 Layer III
-- mono und stereo
-- CBR- und VBR-Dateien werden anhand ihrer MPEG-Frame-Daten erkannt
-- MPEG-Frame-Scanning für Formatinformationen
-- ID3v2 am Dateianfang wird übersprungen
+- MPEG-1, MPEG-2, and MPEG-2.5 Layer III
+- Mono and stereo
+- CBR and VBR streams identified from MPEG frame data
+- MPEG frame scanning for format information
+- ID3v2 tags at the start of the file are skipped
 
-Schreiben:
+Writing:
 
 - MPEG-1 Layer III
 - CBR
-- mono oder stereo
-- Sampleraten: 32 kHz, 44,1 kHz und 48 kHz
-- Bitraten: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 und 320 kbit/s
-- optional ID3v2.3-Tags
+- Mono or stereo
+- Sample rates: 32 kHz, 44.1 kHz, and 48 kHz
+- Bit rates: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, and
+  320 kbit/s
+- Optional ID3v2.3 tags
 
-Der Encoder erzeugt keine XING-/Info-Seek- und Gapless-Header und verwendet
-keine adaptive VBR-Auswahl. Joint-Stereo wird für stereo PCM als
-Encoder-Channel-Mode-Hinweis verwendet. Der reguläre C++-API-Pfad unterstützt
-keine 2-Kanal-Intensitätsspezifikation oder eine separate Auswahl des
-Stereo-Modus.
+The encoder does not write XING/Info seek or gapless headers and does not
+perform adaptive VBR encoding. For stereo PCM, joint stereo is used as an
+encoder channel-mode hint. The public C++ API does not expose a separate stereo
+mode selection or two-channel intensity-stereo mode.
 
-Der MP3-Decoder unterstützt MPEG-2.5 und die Frame-Strukturen von MPEG-2/
-MPEG-1. Interoperabilität mit einzelnen Encoder/Tag/Konfigurationen ist über
-die vorhandenen Decoder- und Integrationsprüfungen zu validieren.
+The decoder supports MPEG-2.5 and MPEG-2/MPEG-1 frame structures. Compatibility
+with specific encoder, tag, and configuration combinations should be validated
+with the available decoder and integration tests.
 
 ### FLAC
 
-Implementierte Container:
+Implemented containers:
 
-- natives FLAC
+- Native FLAC
 - Ogg-FLAC
 
-PCM-Grenzen:
+PCM limits:
 
-- 1 bis 8 Kanäle
-- 4 bis 32 Bit pro Sample
-- Samplefrequenzen bis zu 1.048.575 Hz
-- maximal 2^36 - 1 Sample-Frames laut Encoderprüfung
-- 16 bis 65.535 Samples Blockgröße
-- maximal 32 Encoder-Threads
+- 1 to 8 channels
+- 4 to 32 bits per sample
+- Sample rates up to 1,048,575 Hz
+- Up to 2^36 - 1 sample frames, as checked by the encoder
+- Block sizes from 16 to 65,535 samples
+- Up to 32 encoder threads
 
-Unterstützte FLAC-Spezialfunktionen:
+Implemented FLAC features:
 
-- Vorbis-Kommentare
-- PICTURE-Blöcke
+- Vorbis comments
+- PICTURE blocks
 - SEEKTABLE
-- zusätzliche und undurchsichtige Metadatenblöcke
-- PCM-MD5-Verifikation nach der Dekodierung
-- frameweises Dekodieren über einen Callback
-- natives und Ogg-FLAC-Packetisieren
+- Additional opaque metadata blocks
+- PCM MD5 verification after decoding
+- Frame-by-frame decoding through a callback
+- Native FLAC and Ogg-FLAC packetization
 
-Ogg-Chaining und inkrementelles Lesen komprimierter Eingabedaten sind nicht
-implementiert. Die allgemeine `AudioReader`-/`AudioWriter`-API arbeitet mit
-normalisierten `float`-Samples. Für verlustfreie ganzzahlige Daten steht
-`FlacCodec::encodePcm()` und `FlacCodec::decodePcm()` zur Verfügung.
+Ogg chaining and incremental reading of compressed input are not implemented.
+The general `AudioReader`/`AudioWriter` API uses normalized `float` samples.
+For lossless integer PCM, use `FlacCodec::encodePcm()` and
+`FlacCodec::decodePcm()`.
 
-## Anforderungen
+## Requirements
 
 - C++20
-- CMake 3.21 oder neuer
+- CMake 3.21 or newer
 - Windows: MSVC
-- Linux/macOS: GCC oder Clang
+- Linux/macOS: GCC or Clang
 
-Unter Windows werden `WIN32`-Dateifunktionen verwendet. Ohne Windows wird auf
-die C++-/std-File-I/O-Implementierung zurückgegriffen.
+Windows builds use Win32 file APIs. Other platforms use the standard C++ file
+I/O implementation.
 
-## Erstellen
+## Build
 
 ### Windows
 
-Das mitgelieferte Skript konfiguriert Visual Studio:
+The supplied script configures and builds with Visual Studio:
 
 ```bat
 build.bat
@@ -131,19 +132,18 @@ build.bat debug
 build.bat clean
 ```
 
-Die Standardkonfiguration ist `Release`. Das Skript schreibt alle Buildmeldungen in eine Build-Logdatei.
+The default configuration is `Release`. Build output is written to a log file.
 
-Manuelle CMake-Konfiguration:
+To configure and build manually:
 
 ```bat
-cmake -S . -B build -G "Visual Studio 18 2026" -A x64 ^
-  -DCMAKE_BUILD_TYPE=Release ^
+cmake -S . -B build -A x64 ^
   -DAUDIO_IO_BUILD_TESTS=ON ^
   -DAUDIO_IO_BUILD_TOOLS=ON
 cmake --build build --config Release
 ```
 
-### Linux und macOS
+### Linux and macOS
 
 ```sh
 cmake -S . -B build \
@@ -154,37 +154,37 @@ cmake --build build
 cmake --install build --prefix /usr/local
 ```
 
-## CMake-Integration
+## CMake integration
 
-Als Quellverzeichnis:
+When adding the source tree to another CMake project:
 
 ```cmake
 add_subdirectory(path/to/audio-io)
 
 add_executable(app main.cpp)
-target_link_libraries(app PRIVATE audio-io::audio-io)
+target_link_libraries(app PRIVATE audio-io)
 ```
 
-Nach der Installation:
+After installing the package:
 
 ```cmake
 find_package(audio-io CONFIG REQUIRED)
 target_link_libraries(app PRIVATE audio-io::audio-io)
 ```
 
-## CMake-Optionen
+## CMake options
 
-| Option | Standard beim Top-Level-Build | Bedeutung |
+| Option | Default for a top-level build | Description |
 |---|---:|---|
-| `AUDIO_IO_BUILD_TESTS` | `ON` | Baut Test- und Diagnoseprogramme |
-| `AUDIO_IO_BUILD_TOOLS` | `ON` | Baut das Kommandozeilenwerkzeug |
-| `AUDIO_IO_BUILD_EXAMPLES` | `ON` | Baut die Beispielprogramme |
+| `AUDIO_IO_BUILD_TESTS` | `ON` | Build test executables |
+| `AUDIO_IO_BUILD_TOOLS` | `ON` | Build the converter and developer tools |
+| `AUDIO_IO_BUILD_EXAMPLES` | `ON` | Build the example programs |
 
-Als eingebundenes Unterprojekt sind alle drei Optionen standardmäßig deaktiviert.
+All three options default to `OFF` when audio-io is included as a subproject.
 
-## Öffentliche C++-API
+## Public C++ API
 
-Die Installationsschnittstelle besteht aus den öffentlichen Headern:
+The installed public headers are:
 
 - `include/audio_io/audio_format.h`
 - `include/audio_io/audio_reader.h`
@@ -195,7 +195,7 @@ Die Installationsschnittstelle besteht aus den öffentlichen Headern:
 - `include/audio_io/expected.h`
 - `include/audio_io/export.h`
 
-Die Bibliothek exportiert das CMake-Ziel `audio-io::audio-io`.
+The installed CMake package exports the target `audio-io::audio-io`.
 
 ### AudioReader
 
@@ -204,28 +204,27 @@ audio_io::AudioReader reader;
 
 auto data = reader.readFile("input.flac");
 if (!data) {
-    // data.error().message
+    // Handle data.error().message
 }
 
 auto format = reader.readFormat("input.mp3");
 auto metadata = reader.readMetadata("input.wav");
 ```
 
-Unterstützte Pfadtypen:
+Supported path types:
 
 - `std::filesystem::path`
 - `std::string`
 - `const char*`
-- unter Windows zusätzlich `std::wstring` und `const wchar_t*`
+- On Windows: `std::wstring` and `const wchar_t*`
 
-Unterstützte Dateiendungen für das Lesen:
+Supported input extensions:
 
 - `.wav`, `.wave`
 - `.mp3`
 - `.flac`, `.oga`, `.ogg`
 
-`ReadOptions` kann nach dem Dekodieren einen Ziel-Samplerate-Wert und einen
-Zielkanalwert setzen:
+`ReadOptions` can request a target sample rate and channel count after decoding:
 
 ```cpp
 audio_io::ReadOptions options;
@@ -235,15 +234,14 @@ options.targetChannelCount = 1;
 auto data = reader.readFile("input.mp3", options);
 ```
 
-Aktuelle Kanalumwandlungen:
+Implemented channel conversions:
 
-- stereo zu mono durch arithmetisches Mitteln
-- mono zu stereo durch Duplizieren
-- alle anderen Kanalzahlen und Umwandlungen werden abgelehnt
+- Stereo to mono by arithmetic mean
+- Mono to stereo by duplication
+- Other channel counts and conversions are rejected
 
-Die Ratenumwandlung verwendet einen Kaiser-Fenster-Sinc-Resampler mit
-64 Filtertaps. Die Ausgabe wird für jeden Kanal separat berechnet und
-anschließend wieder interleaved.
+Sample-rate conversion uses a Kaiser-windowed sinc resampler with 64 filter
+taps. Output is computed for each channel and then interleaved.
 
 ### AudioWriter
 
@@ -252,38 +250,38 @@ audio_io::AudioWriter writer;
 
 auto result = writer.writeFile("output.wav", *data, 16);
 if (!result) {
-    // result.error().message
+    // Handle result.error().message
 }
 ```
 
-Ohne Qualitätsargument verwendet `writeFile()`:
+Without a quality argument, `writeFile()` uses:
 
 - MP3: 192 kbit/s
-- alle anderen unterstützten Formate: 16 Bit
+- Other supported formats: 16-bit
 
-Mit Qualitätsargument gilt:
+The quality argument means:
 
-- MP3: CBR-Bitrate
-- WAV: 16, 24 oder 32
-- FLAC: 4 bis 32 Bit
+- MP3: CBR bit rate
+- WAV: 16-, 24-, or 32-bit
+- FLAC: 4 to 32 bits per sample
 
-Dateierweiterungen für das Schreiben:
+Supported output extensions:
 
 - `.wav`, `.wave`
 - `.mp3`
 - `.flac`
 - `.oga`, `.ogg`
 
-Direkte Codierfunktionen:
+Direct encoding and file-writing functions include:
 
 - `encodeMp3()`
 - `encodeWav()`
 - `encodeFlac()`
 - `writeToFile()`
 
-Die Float-Sample-API erwartet interleaved PCM mit normierten Werten. Nicht
-endliche Samples werden von MP3 und FLAC geprüft und abgelehnt. Werte außerhalb
-der Repräsentationsgrenze werden bei MP3 auf `[-1, 1]` begrenzt.
+The float-sample API expects interleaved normalized PCM. MP3 and FLAC reject
+non-finite samples. MP3 samples outside the representable range are clipped to
+`[-1, 1]`.
 
 ### AudioData
 
@@ -294,13 +292,13 @@ struct AudioData {
 };
 ```
 
-`samples` enthält interleaved, normalisierte Float-Samples. Bei Stereo lautet
-die Reihenfolge `L, R, L, R, ...`. Die Dauer eines Datenbuffers ergibt sich aus
+`samples` contains interleaved normalized float samples. For stereo, the order
+is `L, R, L, R, ...`. Buffer duration is
 `totalSampleFrames / sampleRateHz`.
 
 ### AudioFormat
 
-`AudioFormat` enthält:
+`AudioFormat` contains:
 
 - `sampleRateHz`
 - `channelCount`
@@ -310,31 +308,31 @@ die Reihenfolge `L, R, L, R, ...`. Die Dauer eines Datenbuffers ergibt sich aus
 - `bitrateKbps`
 - `isVbr`
 - `totalSampleFrames`
-- berechnete Dauer
-- Bytes pro Sample-Frame
+- Calculated duration
+- Bytes per sample frame
 
 ### AudioMetadata
 
-Die gemeinsame Struktur enthält Titel, Interpret, Album, Genre, Kommentar,
-Aufnahmejahr, Tracknummer, Laufzeit, Cover-Daten und MIME-Typ sowie optional
-BWF-Metadaten.
+The common metadata structure contains title, artist, album, genre, comment,
+recording year, track number, duration, cover art and MIME type, and optional
+BWF metadata.
 
-FLAC bietet zusätzlich über `audio_io::flac::FlacMetadata`:
+`audio_io::flac::FlacMetadata` additionally supports:
 
-- mehrere PICTURE-Blöcke
-- zusätzliche Vorbis-Kommentare
-- SEEKTABLE-Einträge
-- undurchsichtige Metadatenblöcke
-- Vendor-Zeichenkette
+- Multiple PICTURE blocks
+- Additional Vorbis comments
+- SEEKTABLE entries
+- Opaque metadata blocks
+- Vendor string
 
-### FLAC-Spezial-API
+### FLAC-specific API
 
 ```cpp
 audio_io::flac::FlacCodec flac;
 
 auto pcm = flac.decodePcm("input.flac");
 if (!pcm) {
-    // pcm.error().message
+    // Handle pcm.error().message
 }
 
 auto encoded = flac.encodePcm(*pcm);
@@ -342,25 +340,26 @@ auto nativeFormat = flac.readFormat("input.flac");
 auto flacMetadata = flac.readMetadata("input.flac");
 ```
 
-`decodePcmFrames()` dekodiert frameweise und prüft den STREAMINFO-MD5 am Ende.
-Der Callback erhält nach CRC- und Wertebereichsprüfung ein Frame. Der Rückgabewert
-`false` bricht die Dekodierung ab.
+`decodePcmFrames()` decodes one frame at a time and verifies the STREAMINFO MD5
+at completion. The callback receives a frame after CRC and value-range checks.
+Returning `false` from the callback stops decoding.
 
 ## Streaming
 
-`AudioStream` stellt einen lesenden Chunk-Decoder bereit.
+`AudioStream` provides a chunk-based decoder.
 
-Aktuell:
+Current support:
 
-- nur unter Windows implementiert
-- WAV-Streaming
-- MP3-Streaming
-- kein FLAC-Streaming
-- optionales Resampling beim Auslesen
-- Position und Sequenzielles Seek
-- MP3-Seek ist wegen MPEG-Frame-Grenzen keine direkten Dateiadressen-Zugriffe
+- Windows only
+- WAV streaming
+- MP3 streaming
+- No FLAC streaming
+- Optional resampling during reads
+- Position reporting and seeking
+- MP3 seeking follows MPEG frame boundaries; it is not direct byte-address
+  seeking
 
-Linux und macOS melden für Streaming einen Implementierungsfehler.
+Streaming reports an implementation error on Linux and macOS.
 
 ```cpp
 audio_io::AudioStream stream;
@@ -372,7 +371,7 @@ config.targetSampleRateHz = 48000;
 
 auto opened = stream.open("input.wav", config);
 if (!opened) {
-    // opened.error().message
+    // Handle opened.error().message
 }
 
 while (!stream.isEndOfStream()) {
@@ -381,18 +380,18 @@ while (!stream.isEndOfStream()) {
         break;
     }
     if (!chunk->empty()) {
-        // chunk->size() float-Samples
+        // chunk->size() float samples
     }
 }
 ```
 
-Die Schreibseite `AudioWriteStream` ist ebenfalls nur unter Windows
-implementiert. Sie unterstützt WAV- und MP3-Ausgabe, sammelt MP3-Payload bis
-zum Schließen und patcht anschließend die WAV-RIFF-Größen.
+`AudioWriteStream` is also implemented only on Windows. It supports WAV and
+MP3 output. WAV RIFF sizes are patched when the stream is closed; MP3 audio is
+buffered until close.
 
-## Beispiele
+## Examples
 
-### Formatkonvertierung über die API
+### Convert formats through the API
 
 ```cpp
 #include <audio_io/audio_reader.h>
@@ -410,13 +409,12 @@ int main() {
 }
 ```
 
-Quelle und Zielformat werden jeweils aus der Dateiendung bestimmt. Damit sind
-Konvertierungen zwischen den unterstützten Formaten möglich: WAV, MP3, natives
-FLAC und Ogg-FLAC. Die Audiodaten werden dekodiert und neu codiert; MP3-Ausgabe
-ist verlustbehaftet. Gemeinsame Metadaten können beim Einsatz des CLI-Konverters
-übernommen werden.
+Source and destination formats are selected from their file extensions. Any
+conversion between the supported formats is possible: WAV, MP3, native FLAC,
+and Ogg-FLAC. Audio is decoded and re-encoded; MP3 output is lossy. The CLI
+converter can forward common metadata.
 
-### Resampling beim Lesen
+### Resample while reading
 
 ```cpp
 #include <audio_io/audio_reader.h>
@@ -433,34 +431,34 @@ int main() {
 }
 ```
 
-## Kommandozeilen-Konverter
+## Command-line converter
 
-`audio-io-cli` liest das Quellformat und wählt das Zielformat anhand der
-Ausgabe-Endung:
+`audio-io-cli` reads the source format and selects the output format from the
+destination extension:
 
 ```text
 audio-io-cli convert <input> <output> [--quality <value>] [--overwrite]
 audio-io-cli --help
 ```
 
-Unterstützte Ein- und Ausgabe-Endungen sind `.wav`, `.wave`, `.mp3`, `.flac`,
-`.oga` und `.ogg`. `.flac` wählt den nativen FLAC-Container; `.oga` und `.ogg`
-wählen Ogg-FLAC. So kann jede unterstützte Quelle in jedes unterstützte
-Zielformat konvertiert werden.
+Supported input and output extensions are `.wav`, `.wave`, `.mp3`, `.flac`,
+`.oga`, and `.ogg`. `.flac` selects native FLAC; `.oga` and `.ogg` select
+Ogg-FLAC. Every supported source format can be converted to every supported
+destination format.
 
-`--quality` bedeutet je nach Ziel:
+`--quality` is output-specific:
 
-- MP3: CBR-Bitrate in kbit/s
-- WAV: 16- oder 24-Bit PCM, oder 32-Bit IEEE-Float
-- FLAC/Ogg-FLAC: Integer-Bittiefe von 4 bis 32 Bit
+- MP3: CBR bit rate in kbit/s
+- WAV: 16- or 24-bit PCM, or 32-bit IEEE float
+- FLAC/Ogg-FLAC: integer bit depth from 4 to 32 bits
 
-Ohne `--quality` gelten die `AudioWriter::writeFile()`-Standardwerte:
-192 kbit/s für MP3 und 16 Bit für WAV/FLAC. Bestehende Ausgabedateien werden
-nicht überschrieben, außer `--overwrite` ist angegeben. Gemeinsame Metadaten
-werden gelesen und an den Writer übergeben; formatabhängige Metadaten, die das
-Zielformat nicht unterstützt, können einen Schreibfehler verursachen.
+Without `--quality`, the `AudioWriter::writeFile()` defaults apply: 192 kbit/s
+for MP3 and 16-bit for WAV/FLAC. Existing output files are not overwritten
+unless `--overwrite` is specified. Common metadata is read and passed to the
+writer; metadata unsupported by the destination format can cause a write
+error.
 
-## Projektstruktur
+## Project structure
 
 ```text
 include/audio_io/
@@ -511,61 +509,60 @@ examples/
 
 build.bat
 CMakeLists.txt
+CHANGELOG.md
 LICENSE
 README.md
 ```
 
-## Fehlerbehandlung
+## Error handling
 
-Operationen geben `Expected<T, AudioError>` oder `FlacCodec`-
-`Expected<T, FlacError>` zurück.
+Operations return `Expected<T, AudioError>` or
+`Expected<T, FlacError>` from `FlacCodec`.
 
 ```cpp
 auto result = reader.readFile("audio.mp3");
 if (!result) {
     std::cerr << result.error().message << '\n';
-    std::cerr << "Systemfehlercode: "
+    std::cerr << "System error code: "
               << result.error().systemErrorCode << '\n';
 }
 ```
 
-`systemErrorCode` enthält unter Windows einen Win32-/Dateisystemfehlercode.
-Auf anderen Plattformen oder für formatbezogene Fehler ist der Wert typischerweise
-`0`.
+On Windows, `systemErrorCode` contains a Win32 or filesystem error code. On
+other platforms, or for format-related errors, it is typically `0`.
 
 ## Tests
 
-Die CMake-Testkonfiguration enthält Audio-, MP3-, FLAC-, Streaming-, Resampler-
-und Integrationsprogramme.
+The CMake test configuration includes WAV, MP3, FLAC, streaming, resampling,
+and integration test programs.
 
 ```sh
 ctest --test-dir build --output-on-failure
 ```
 
-Unter einem Multi-Config-Generator wie Visual Studio muss die Konfiguration
-angegeben werden:
+With a multi-configuration generator such as Visual Studio, specify the
+configuration:
 
 ```bat
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Die Tests validieren Implementierungseigenschaften, sind aber keine Garantie für
-vollständige MPEG- oder FLAC-Interoperabilität mit allen vorhandenen
-Encoder-, Container- und Tag-Kombinationen.
+The tests validate implementation behavior but do not guarantee complete
+MPEG or FLAC interoperability with every encoder, container, and tag
+combination.
 
-Der optionale Corpus-Integrationstest verwendet alle unterstützten Audiodateien
-im Verzeichnisbaum aus `AUDIO_IO_CORPUS_DIR`. Ist die Variable nicht gesetzt,
-überspringt er diesen zusätzlichen Test. Ist sie gesetzt, muss sie auf ein
-Verzeichnis mit mindestens einer unterstützten Audiodatei zeigen; nicht
-dekodierbare Dateien lassen den Test fehlschlagen. Die übrigen Tests verwenden
-synthetische Daten und benötigen keinen externen Corpus. Der Pfad kann lokal
-oder in der CI-Umgebung gesetzt werden und gehört nicht in eine versionierte
-Projektkonfiguration. Bei Ausführung über CTest werden relative Pfade relativ
-zum Repository-Root aufgelöst.
+The optional corpus integration test decodes supported audio files found
+recursively under `AUDIO_IO_CORPUS_DIR`. If the variable is unset, CTest marks
+that test as skipped. If set, it must refer to a directory containing at least
+one supported audio file; files that cannot be decoded fail the test. The other
+tests use synthetic data and do not require an external corpus. Set the path
+locally or in the CI environment rather than in a tracked project
+configuration. Under CTest, relative values are resolved from the repository
+root.
 
-## Installation und Pakete
+## Installation and packages
 
-Eine lokale Installation enthält die öffentliche SDK-Struktur:
+A local installation contains the public SDK layout:
 
 ```text
 install/
@@ -577,23 +574,21 @@ install/
 └── include/audio_io/
 ```
 
-Auf Windows ist `audio-io.dll` die Laufzeitbibliothek und `audio-io.lib` die
-Importbibliothek für den Linker. Beide Dateien werden zusammen benötigt.
-Unter Linux oder macOS werden die entsprechenden Laufzeit- und
-Archivdateien in `lib/` installiert.
+On Windows, `audio-io.dll` is the runtime library and `audio-io.lib` is the
+linker import library; both are required. On Linux and macOS, the corresponding
+runtime library is installed under `lib/`.
 
-Das Windows-Buildskript erstellt zusätzlich unter `package/` ein ZIP-Paket.
-Es enthält Laufzeitbibliothek, CLI-Konverter, Importbibliothek, öffentliche
-Header, CMake-Pakete und Dokumentation. Der CLI-Konverter wird in `bin/`
-neben der DLL installiert. Diagnosewerkzeuge, Tests und Lernbeispiele werden
-nicht in das SDK-Paket aufgenommen.
+The Windows build script also creates a ZIP package under `package/`. It
+contains the runtime library, CLI converter, import library, public headers,
+CMake package files, and documentation. The CLI converter is installed in
+`bin/` beside the DLL. Tests, diagnostic tools, and examples are not included
+in the SDK package.
 
-## Lizenz
+## License
 
-Dieses Projekt wird unter der
-[PolyForm Noncommercial License 1.0.0](LICENSE) veröffentlicht.
+This project is distributed under the
+[PolyForm Noncommercial License 1.0.0](LICENSE).
 
-Erlaubt sind unter anderem private Nutzung, Hobby-Anwendungen, Bildung,
-Forschung und andere nicht kommerzielle Zwecke. Kommerzielle Nutzung ist unter
-dieser Lizenz nicht erlaubt. Für kommerzielle Nutzung ist eine separate Lizenz
-des Rechteinhabers erforderlich.
+Private use, hobby projects, education, research, and other noncommercial uses
+are permitted under the license. Commercial use is not permitted. A separate
+license from the rights holder is required for commercial use.
