@@ -5,6 +5,8 @@ cmake_minimum_required(VERSION 3.21)
 project(audio-io VERSION 1.0.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
+include(CheckCCompilerFlag)
+include(CheckCXXCompilerFlag)
 
 # ============================================================================
 # Language Standard
@@ -24,10 +26,10 @@ message(STATUS "Version:        ${PROJECT_VERSION}")
 message(STATUS "Build Type:     ${CMAKE_BUILD_TYPE}")
 message(STATUS "C++ Standard:   C++${CMAKE_CXX_STANDARD}")
 message(STATUS "Platform:       ${CMAKE_SYSTEM_NAME}")
-if(MSVC)
-    message(STATUS "Compiler:       MSVC ${MSVC_VERSION}")
-elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     message(STATUS "Compiler:       Clang ${CMAKE_CXX_COMPILER_VERSION}")
+elseif(MSVC)
+    message(STATUS "Compiler:       MSVC ${MSVC_VERSION}")
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
     message(STATUS "Compiler:       GCC ${CMAKE_CXX_COMPILER_VERSION}")
 else()
@@ -49,13 +51,17 @@ if(MSVC)
         /permissive-            # Standards conformance
         /Zc:__cplusplus         # Correct __cplusplus macro
         /utf-8                  # UTF-8 source files
-        /MP                     # Multi-processor compilation
         $<$<CONFIG:Release>:/O2>     # Optimize for speed
-        $<$<CONFIG:Release>:/GL>     # Whole program optimization
     )
-    add_link_options(
-        $<$<CONFIG:Release>:/LTCG>   # Link-time code generation
-    )
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_compile_options(
+            /MP                         # Multi-processor compilation
+            $<$<CONFIG:Release>:/GL>    # Whole program optimization
+        )
+        add_link_options(
+            $<$<CONFIG:Release>:/LTCG>  # Link-time code generation
+        )
+    endif()
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "GNU")
     # Linux/macOS with Clang or GCC
     add_compile_options(
@@ -64,7 +70,6 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "G
         -Wpedantic
         -Wno-unknown-pragmas
         $<$<CONFIG:Release>:-O3>
-        $<$<CONFIG:Release>:-march=native>
     )
 endif()
 
@@ -124,6 +129,63 @@ add_library(audio-io SHARED
     src/mp3/mpeg_layer3_unity.c
 )
 
+option(AUDIO_IO_ENABLE_AVX2 "Build isolated AVX2/FMA kernels when supported" ON)
+
+set(AUDIO_IO_AVX2_OPTIONS "")
+set(AUDIO_IO_AVX2_FMA_OPTIONS "")
+if(AUDIO_IO_ENABLE_AVX2 AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x64|X64|x86_64|i.86|x86)$")
+    if(MSVC)
+        check_c_compiler_flag("/arch:AVX2" AUDIO_IO_C_HAS_ARCH_AVX2)
+        check_cxx_compiler_flag("/arch:AVX2" AUDIO_IO_CXX_HAS_ARCH_AVX2)
+        if(AUDIO_IO_C_HAS_ARCH_AVX2 AND AUDIO_IO_CXX_HAS_ARCH_AVX2)
+            set(AUDIO_IO_AVX2_OPTIONS "/arch:AVX2")
+            set(AUDIO_IO_AVX2_FMA_OPTIONS "/arch:AVX2")
+        endif()
+    elseif(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        check_c_compiler_flag("-mavx2" AUDIO_IO_C_HAS_MAVX2)
+        check_cxx_compiler_flag("-mavx2" AUDIO_IO_CXX_HAS_MAVX2)
+        check_c_compiler_flag("-mfma" AUDIO_IO_C_HAS_MFMA)
+        if(AUDIO_IO_C_HAS_MAVX2 AND AUDIO_IO_CXX_HAS_MAVX2)
+            set(AUDIO_IO_AVX2_OPTIONS "-mavx2")
+        endif()
+        if(AUDIO_IO_C_HAS_MAVX2 AND AUDIO_IO_C_HAS_MFMA)
+            set(AUDIO_IO_AVX2_FMA_OPTIONS "-mavx2;-mfma")
+        endif()
+    endif()
+endif()
+
+if(AUDIO_IO_AVX2_OPTIONS)
+    target_sources(audio-io PRIVATE src/resampler/sinc_resampler_avx2.cpp)
+    set_source_files_properties(src/resampler/sinc_resampler_avx2.cpp
+        PROPERTIES COMPILE_OPTIONS "${AUDIO_IO_AVX2_OPTIONS}")
+    target_compile_definitions(audio-io PRIVATE AUDIO_IO_HAS_AVX2=1)
+    message(STATUS "Resampler AVX2 kernel: enabled in isolated translation unit")
+else()
+    if(AUDIO_IO_ENABLE_AVX2)
+        message(STATUS "Resampler AVX2 kernel: unavailable; runtime dispatch uses Scalar")
+    else()
+        message(STATUS "Resampler AVX2 kernel: disabled; runtime dispatch uses Scalar")
+    endif()
+endif()
+
+if(AUDIO_IO_AVX2_FMA_OPTIONS)
+    target_sources(audio-io PRIVATE src/mp3/simd/mpeg_layer3_simd_avx2_fma.c)
+    set_source_files_properties(src/mp3/simd/mpeg_layer3_simd_avx2_fma.c
+        PROPERTIES
+            COMPILE_OPTIONS "${AUDIO_IO_AVX2_FMA_OPTIONS}"
+            COMPILE_DEFINITIONS AUDIO_IO_HAS_AVX2_FMA=1
+    )
+    target_compile_definitions(audio-io PRIVATE AUDIO_IO_HAS_AVX2_FMA=1)
+    message(STATUS "MP3 AVX2+FMA kernel: enabled in isolated translation unit")
+else()
+    if(AUDIO_IO_ENABLE_AVX2)
+        message(STATUS "MP3 AVX2+FMA kernel: unavailable; runtime dispatch uses SSE2")
+    else()
+        message(STATUS "MP3 AVX2+FMA kernel: disabled; runtime dispatch uses SSE2")
+    endif()
+endif()
+
 # ============================================================================
 # Platform-Specific Sources and Dependencies
 # ============================================================================
@@ -144,6 +206,7 @@ target_include_directories(audio-io
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/src/mp3/include
 )
+target_compile_features(audio-io PUBLIC cxx_std_20)
 
 # Platform-specific libraries
 if(WIN32)
@@ -154,6 +217,7 @@ else()
     if(Threads_FOUND)
         target_link_libraries(audio-io PRIVATE Threads::Threads)
     endif()
+    target_link_libraries(audio-io PRIVATE m)
 endif()
 
 # ============================================================================
@@ -170,9 +234,10 @@ target_compile_definitions(audio-io
 function(audio_io_copy_runtime_dll target)
     if(WIN32)
         add_custom_command(TARGET ${target} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:audio-io>
-                $<TARGET_FILE_DIR:${target}>
+            COMMAND ${CMAKE_COMMAND}
+                "-DAUDIO_IO_SOURCE=$<TARGET_FILE:audio-io>"
+                "-DAUDIO_IO_DESTINATION=$<TARGET_FILE_DIR:${target}>/$<TARGET_FILE_NAME:audio-io>"
+                -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/cmake/copy_runtime_dll.cmake"
         )
     endif()
 endfunction()

@@ -74,11 +74,17 @@ public:
     Expected<AudioFormat, AudioError> readFormat(const std::string& utf8Path) {
         return readFormat(std::filesystem::path{utf8Path});
     }
+    Expected<AudioFormat, AudioError> readFormat(const char* utf8Path) {
+        return readFormat(std::filesystem::path{utf8Path});
+    }
 
     // Read common metadata tags (ID3v2 for MP3, RIFF INFO for WAV, Vorbis
     // comments and PICTURE data for FLAC).
     Expected<AudioMetadata, AudioError> readMetadata(const std::filesystem::path& filePath);
     Expected<AudioMetadata, AudioError> readMetadata(const std::string& utf8Path) {
+        return readMetadata(std::filesystem::path{utf8Path});
+    }
+    Expected<AudioMetadata, AudioError> readMetadata(const char* utf8Path) {
         return readMetadata(std::filesystem::path{utf8Path});
     }
 

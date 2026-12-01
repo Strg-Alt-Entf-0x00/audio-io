@@ -8,6 +8,12 @@
 
 namespace audio_io::mp3 {
 
+enum class Mp3RateControlMode {
+    ConstantBitrate,
+    AverageBitrate,
+    VariableBitrate
+};
+
 class Mp3Decoder {
 public:
     Mp3Decoder();
@@ -26,6 +32,9 @@ public:
 
     int channelCount() const;
     int sampleRateHz() const;
+    bool gaplessInfoReady() const;
+    size_t leadingTrimFrames() const;
+    size_t trailingTrimFrames() const;
 
 private:
     struct Impl;
@@ -39,7 +48,12 @@ public:
         int64_t sampleFrameCount,
         int sampleRateHz,
         int channelCount,
-        int bitrateKbps) const;
+        int bitrateKbps,
+        bool enableCrc = false,
+        Mp3RateControlMode rateMode = Mp3RateControlMode::ConstantBitrate,
+        int vbrQuality = 4,
+        bool writeXingHeader = true,
+        bool writeGaplessInfo = true) const;
 
     Expected<AudioData, AudioError> decode(
         const std::filesystem::path& filePath) const;

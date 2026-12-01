@@ -37,7 +37,8 @@ static inline void mpeg_layer3_antialias_apply(
 
     float cs[8], ca[8];
     mpeg_layer3_antialias_coeffs(cs, ca);
-    int n_butterflies = g->mixed_block ? 1 : 31;
+    int n_butterflies =
+        g->window_switching && g->block_type == 2 && g->mixed_block ? 1 : 31;
 
     for (int sb = 0; sb < n_butterflies; ++sb) {
         int boundary = (sb + 1) * 18;

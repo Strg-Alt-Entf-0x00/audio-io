@@ -1,10 +1,8 @@
 // audio_stream.h - Streaming audio decoder for large files
 // Part of audio-io-1.0.0
-// Cross-platform, C++20
+// C++20 chunk-based streaming interface
 //
-// Supports streaming decode of large audio files (> 1GB)
-// Minimal RAM usage through chunk-based decoding
-// Optimized for real-time playback and seeking
+// Decodes audio into chunks; memory and seek costs depend on the input container
 
 #pragma once
 
@@ -20,9 +18,9 @@ namespace audio_io {
 
 // Streaming audio decoder configuration
 struct AudioStreamConfig {
-    size_t chunkSizeFrames;  // Number of sample frames per chunk (default: 4096)
-    size_t bufferChunks;     // Number of chunks to buffer ahead (default: 3)
-    int targetSampleRateHz;  // Target sample rate for on-the-fly resampling (0 = original rate)
+    size_t chunkSizeFrames;  // Positive sample frames per chunk (default: 4096)
+    size_t bufferChunks;     // FLAC decoded-chunk queue capacity (default: 3)
+    int targetSampleRateHz;  // Output sample rate (0 = source rate)
     
     AudioStreamConfig() 
         : chunkSizeFrames(4096)
@@ -32,8 +30,7 @@ struct AudioStreamConfig {
 };
 
 // Streaming audio decoder class
-// Decodes audio on-demand in small chunks
-// Ideal for playback, transcoding, or processing large files
+// Returns decoded data in chunks; memory and seek costs vary by format.
 class AUDIO_IO_API AudioStream {
 public:
     AudioStream();
@@ -45,8 +42,8 @@ public:
     AudioStream(AudioStream&&) noexcept;
     AudioStream& operator=(AudioStream&&) noexcept;
     
-    // Open audio file for streaming
-    // Does NOT decode entire file - only reads header/format
+    // Open audio file for streaming. FLAC starts a background decoder; Ogg-FLAC
+    // may buffer compressed input during demuxing.
     Expected<bool, AudioError> open(const std::filesystem::path& filePath, 
                                     const AudioStreamConfig& config = AudioStreamConfig{});
     Expected<bool, AudioError> open(const std::string& utf8Path,
@@ -71,14 +68,15 @@ public:
     // Returns empty vector at end of stream
     Expected<std::vector<float>, AudioError> readChunk();
     
-    // Seek to specific sample frame position
-    // Note: Seeking in MP3 is approximate due to frame boundaries
+    // Seek to a sample frame position in the output stream. When resampling,
+    // position and format frame counts use targetSampleRateHz.
+    // MP3 seeking is approximate due to frame boundaries.
     Expected<bool, AudioError> seek(int64_t sampleFrame);
     
     // Get current position in sample frames
     int64_t getCurrentPosition() const;
     
-    // Get audio format (channels, sample rate, etc.)
+    // Get the output audio format (channels, sample rate, etc.).
     const AudioFormat& getFormat() const { return format_; }
     
     // Check if stream is open

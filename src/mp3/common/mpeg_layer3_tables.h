@@ -13,6 +13,8 @@
 #define MPEG_LAYER3_TABLES_H
 
 #include "mpeg_layer3_tables_generated.h"
+#include "mpeg_layer3_analysis_matrix_generated.h"
+#include "mpeg_layer3_synthesis_matrix_generated.h"
 
 /* ------------------------------------------------------------------ */
 /* Huffman table access                                               */
@@ -75,6 +77,17 @@ static inline const float *mpeg_layer3_tables_get_analysis_filter(void) {
  */
 static inline const float *mpeg_layer3_tables_get_dct_twiddles(void) {
     return mpeg_layer3_dct_twiddle_factors;
+}
+
+/*
+ * Returns the 32x64 cosine matrix used by the MP3 analysis filterbank.
+ */
+static inline const float (*mpeg_layer3_tables_get_analysis_cosine_matrix(void))[64] {
+    return mpeg_layer3_analysis_cosine_matrix;
+}
+
+static inline const float (*mpeg_layer3_tables_get_synthesis_cosine_matrix(void))[32] {
+    return mpeg_layer3_synthesis_cosine_matrix;
 }
 
 #endif /* MPEG_LAYER3_TABLES_H */

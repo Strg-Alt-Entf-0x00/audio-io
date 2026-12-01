@@ -11,13 +11,8 @@
 #ifndef MPEG_LAYER3_POLYPHASE_SYNTHESIS_FILTER_H
 #define MPEG_LAYER3_POLYPHASE_SYNTHESIS_FILTER_H
 
-#include <math.h>
 #include "../common/mpeg_layer3_tables.h"
 #include "../common/mpeg_layer3_simd_dispatch.h"
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
 
 #define MPEG_LAYER3_SYNTHESIS_RING_SIZE 2048
 #define MPEG_LAYER3_SYNTHESIS_FIFO_TOP 1024
@@ -55,15 +50,11 @@ static inline void mpeg_layer3_synthesis_filter_run(
         ring_pos -= 64;
         *synth_pos = ring_pos;
 
-        float head[64] = {0};
-        for (int i = 0; i < 64; ++i) {
-            double sum = 0.0;
-            for (int band = 0; band < 32; ++band) {
-                double angle = M_PI * (16.0 + i) * (2.0 * band + 1.0) / 64.0;
-                sum += (double)time_samples[band][time] * cos(angle);
-            }
-            head[i] = (float)sum;
-        }
+        float subband[32];
+        float head[64];
+        for (int band = 0; band < 32; ++band)
+            subband[band] = time_samples[band][time];
+        simd->synthesis_head(subband, head);
         memcpy(synth_buf + ring_pos, head, sizeof(head));
 
         for (int sample = 0; sample < 32; ++sample) {
@@ -74,11 +65,10 @@ static inline void mpeg_layer3_synthesis_filter_run(
                 output += (double)synth_buf[at + sample] *
                     (double)filter[i * 32 + sample];
             }
-            pcm_out[(time * 32 + sample) * channel_stride] = (float)output;
+            pcm_out[(time * 32 + sample) * channel_stride] = (float)-output;
         }
     }
 
-    (void)simd;
 }
 
 #endif /* MPEG_LAYER3_POLYPHASE_SYNTHESIS_FILTER_H */

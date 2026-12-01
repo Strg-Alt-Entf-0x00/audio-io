@@ -1,10 +1,8 @@
 // ============================================================
 // Datei:    mpeg_layer3_stereo_mode_selector.h
-// Zweck:    Entscheidet granularfein welcher Stereo-Modus verwendet
-//           wird: LR, Mid/Side, Intensity-Stereo oder kombiniert.
-//           MS: sparend wenn L≈R (Mitte dominant).
-//           Intensity: für hochfrequente sfb, wo Phaseninformation
-//           perzeptiv irrelevant wird.
+// Zweck:    Wendet den konfigurierten Stereo-Modus auf die Subband-Samples an.
+//           Joint Stereo verwendet derzeit Mid/Side ueber das gesamte Signal;
+//           Intensity-Stereo ist noch nicht implementiert.
 // Davor:    mpeg_layer3_psychoacoustic_model.h
 // Danach:   mpeg_layer3_mdct_forward.h
 // ============================================================
@@ -14,35 +12,6 @@
 
 #include <math.h>
 #include "../include/mpeg_layer3.h"
-
-/* ------------------------------------------------------------------ */
-/* MS stereo decision                                                 */
-/* ------------------------------------------------------------------ */
-
-/*
- * Returns 1 if Mid/Side coding saves bits for this granule.
- *
- * Decision criterion: if the Mid-channel energy is significantly
- * less than the Left+Right energy, MS saves bits.
- *
- *   mid[sb]  = (left[sb] + right[sb]) / 2
- *   side[sb] = (left[sb] - right[sb]) / 2
- *   if sum(side²) < sum(left²) + sum(right²) → MS preferred
- */
-static inline int mpeg_layer3_stereo_should_use_ms(
-    const float *subband_l,   /* 32 subband samples */
-    const float *subband_r)
-{
-    float lr_energy = 0.0f, ms_energy = 0.0f;
-    for (int sb = 0; sb < 32; ++sb) {
-        float l = subband_l[sb], r = subband_r[sb];
-        lr_energy += l*l + r*r;
-        float m = (l + r) * 0.5f, s = (l - r) * 0.5f;
-        ms_energy += m*m + s*s;
-    }
-    /* MS saves bits when the mid/side representation has less energy */
-    return ms_energy < lr_energy * 0.95f;
-}
 
 /*
  * Apply the MS transform to subband samples in place.
@@ -64,8 +33,8 @@ static inline void mpeg_layer3_stereo_apply_ms(
  * Main stereo mode selection entry point.
  * May modify subband samples in place (MS transform).
  *
- * cfg->channel_mode_hint is the user's preference; the encoder may
- * override it per granule for joint stereo.
+ * Joint Stereo applies the MS transform to every subband slice. The frame
+ * header therefore describes the transform used by all encoded granules.
  */
 static inline void mpeg_layer3_stereo_mode_select(
     float                              *subband_l,
@@ -75,10 +44,10 @@ static inline void mpeg_layer3_stereo_mode_select(
     if (cfg->channels < 2) return;
 
     if (cfg->channel_mode_hint == MPEG_LAYER3_CHANNEL_JOINT_STEREO) {
-        if (mpeg_layer3_stereo_should_use_ms(subband_l, subband_r)) {
-            mpeg_layer3_stereo_apply_ms(subband_l, subband_r);
-        }
-        /* TODO: intensity stereo for high-frequency sfb. */
+        mpeg_layer3_stereo_apply_ms(subband_l, subband_r);
+        /* Intensity stereo encoding is not implemented. Frames retain
+         * Mid/Side encoding and the joint-stereo header does not enable
+         * the intensity-stereo mode extension. */
     }
 }
 

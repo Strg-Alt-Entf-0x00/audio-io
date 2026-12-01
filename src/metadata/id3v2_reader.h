@@ -50,6 +50,7 @@ private:
     
     // Parse frame data
     static std::string parseTextFrame(const uint8_t* frameData, uint32_t frameSize);
+    static std::string parseCommentFrame(const uint8_t* frameData, uint32_t frameSize);
     static bool parseCoverArtFrame(const uint8_t* frameData, uint32_t frameSize, 
                                    std::vector<uint8_t>& imageData, std::string& mimeType);
     

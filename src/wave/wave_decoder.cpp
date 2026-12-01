@@ -5,10 +5,36 @@
 #include "wave_decoder.h"
 #include "../io/file_reader.h"
 #include <cstring>
+#include <limits>
+#include <new>
+#include <stdexcept>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#endif
 
 namespace audio_io {
 namespace wave {
+
+namespace {
+
+uint16_t readUint16LE(const uint8_t* data) {
+    return static_cast<uint16_t>(data[0])
+        | static_cast<uint16_t>(static_cast<uint16_t>(data[1]) << 8);
+}
+
+uint32_t readUint32LE(const uint8_t* data) {
+    return static_cast<uint32_t>(data[0])
+        | (static_cast<uint32_t>(data[1]) << 8)
+        | (static_cast<uint32_t>(data[2]) << 16)
+        | (static_cast<uint32_t>(data[3]) << 24);
+}
+
+uint64_t readUint64LE(const uint8_t* data) {
+    return static_cast<uint64_t>(readUint32LE(data))
+        | (static_cast<uint64_t>(readUint32LE(data + 4)) << 32);
+}
+
+} // namespace
 
 // Read entire file into memory using portable I/O
 Expected<std::vector<uint8_t>, AudioError> WaveDecoder::readEntireFile(const std::filesystem::path& filePath) {
@@ -18,26 +44,34 @@ Expected<std::vector<uint8_t>, AudioError> WaveDecoder::readEntireFile(const std
 // Find chunk in WAVE file
 bool WaveDecoder::findChunk(const uint8_t* fileData, size_t fileSize,
                            const char* chunkId, size_t* offsetOut, size_t* sizeOut) {
+    if (!fileData || !chunkId || !offsetOut || !sizeOut || fileSize < 12) {
+        return false;
+    }
+
     // Skip RIFF header (12 bytes)
     size_t offset = 12;
     
-    while (offset + 8 <= fileSize) {
+    while (offset <= fileSize && fileSize - offset >= sizeof(ChunkHeader)) {
         // Read chunk header
         ChunkHeader header;
         std::memcpy(&header, fileData + offset, sizeof(ChunkHeader));
+        header.chunkSize = readUint32LE(fileData + offset + 4);
+        const size_t dataOffset = offset + sizeof(ChunkHeader);
         
         // Check if this is the chunk we're looking for
         if (std::memcmp(header.chunkId, chunkId, 4) == 0) {
-            *offsetOut = offset + 8;  // Skip header
+            *offsetOut = dataOffset;
             *sizeOut = header.chunkSize;
             return true;
         }
         
-        // Move to next chunk (aligned to 2 bytes)
-        offset += 8 + header.chunkSize;
-        if (header.chunkSize % 2 != 0) {
-            offset += 1;  // WAVE chunks are word-aligned
-        }
+        // A preceding chunk must be complete before its next header can be read.
+        const size_t chunkSize = header.chunkSize;
+        if (chunkSize > fileSize - dataOffset) return false;
+        const size_t remaining = fileSize - dataOffset - chunkSize;
+        const size_t padding = chunkSize & 1u;
+        if (padding > remaining) return false;
+        offset = dataOffset + chunkSize + padding;
     }
     
     return false;
@@ -57,27 +91,40 @@ Expected<AudioFormat, AudioError> WaveDecoder::parseFmtChunk(
     AudioFormat format = {};
     format.fileFormat = FileFormat::Wave;
     
-    // Read basic fmt fields
-    WaveFmtChunkPcm fmtChunk;
-    std::memcpy(&fmtChunk, fmtData, sizeof(WaveFmtChunkPcm));
-    
-    format.sampleRateHz = static_cast<int>(fmtChunk.sampleRateHz);
-    format.channelCount = static_cast<int>(fmtChunk.channelCount);
-    format.bitDepth = static_cast<int>(fmtChunk.bitsPerSample);
-    
-    // Determine sample format
-    uint16_t audioFormat = fmtChunk.audioFormat;
-    
-    if (audioFormat == kWaveFormatExtensible && fmtSize >= sizeof(WaveFmtChunkExtended)) {
-        // Extended format - check subformat GUID
-        WaveFmtChunkExtended fmtExt;
-        std::memcpy(&fmtExt, fmtData, sizeof(WaveFmtChunkExtended));
-        
-        // PCM GUID: 00000001-0000-0010-8000-00aa00389b71
-        // Float GUID: 00000003-0000-0010-8000-00aa00389b71
-        uint16_t subFormatCode = *reinterpret_cast<const uint16_t*>(fmtExt.subFormat);
-        audioFormat = subFormatCode;
+    const uint16_t formatTag = readUint16LE(fmtData);
+    const uint16_t channelCount = readUint16LE(fmtData + 2);
+    const uint32_t sampleRate = readUint32LE(fmtData + 4);
+    const uint16_t bitsPerSample = readUint16LE(fmtData + 14);
+    uint16_t audioFormat = formatTag;
+
+    if (formatTag == kWaveFormatExtensible) {
+        static constexpr uint8_t pcmGuid[16] = {
+            1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71
+        };
+        static constexpr uint8_t floatGuid[16] = {
+            3, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71
+        };
+        if (fmtSize < sizeof(WaveFmtChunkExtended)) {
+            return makeUnexpected(AudioError{"Truncated WAVE_FORMAT_EXTENSIBLE fmt chunk", 0});
+        }
+        const uint16_t extensionSize = readUint16LE(fmtData + 16);
+        if (extensionSize < 22 || extensionSize > fmtSize - 18) {
+            return makeUnexpected(AudioError{"Invalid WAVE_FORMAT_EXTENSIBLE extension size", 0});
+        }
+        const uint8_t* subFormat = fmtData + 24;
+        if (std::memcmp(subFormat, pcmGuid, sizeof(pcmGuid)) == 0) {
+            audioFormat = kWaveFormatPcm;
+        } else if (std::memcmp(subFormat, floatGuid, sizeof(floatGuid)) == 0) {
+            audioFormat = kWaveFormatIeeeFloat;
+        }
     }
+
+    if (sampleRate > static_cast<uint32_t>((std::numeric_limits<int>::max)())) {
+        return makeUnexpected(AudioError{"Invalid WAV sample rate", 0});
+    }
+    format.sampleRateHz = static_cast<int>(sampleRate);
+    format.channelCount = static_cast<int>(channelCount);
+    format.bitDepth = static_cast<int>(bitsPerSample);
     
     // Map audio format to SampleFormat
     if (audioFormat == kWaveFormatPcm) {
@@ -158,6 +205,9 @@ Expected<AudioFormat, AudioError> WaveDecoder::readFormat(const std::filesystem:
     if (!findChunk(fileData.data(), fileData.size(), "fmt ", &fmtOffset, &fmtSize)) {
         return makeUnexpected(AudioError{"WAV file missing fmt chunk", 0});
     }
+    if (fmtOffset > fileData.size() || fmtSize > fileData.size() - fmtOffset) {
+        return makeUnexpected(AudioError{"Truncated WAV fmt chunk", 0});
+    }
     
     // Parse fmt chunk
     auto formatResult = parseFmtChunk(fileData.data() + fmtOffset, fmtSize);
@@ -172,11 +222,18 @@ Expected<AudioFormat, AudioError> WaveDecoder::readFormat(const std::filesystem:
     if (!findChunk(fileData.data(), fileData.size(), "data", &dataOffset, &dataSize)) {
         return makeUnexpected(AudioError{"WAV file missing data chunk", 0});
     }
+    if (dataOffset > fileData.size() || dataSize > fileData.size() - dataOffset) {
+        return makeUnexpected(AudioError{"Truncated WAV data chunk", 0});
+    }
     
     // Calculate total sample frames
     int bytesPerFrame = format.bytesPerSampleFrame();
     if (bytesPerFrame == 0) {
         return makeUnexpected(AudioError{"Invalid WAV format", 0});
+    }
+    if (dataSize % static_cast<size_t>(bytesPerFrame) != 0) {
+        return makeUnexpected(AudioError{
+            "WAV data chunk ends with an incomplete sample frame", 0});
     }
     
     format.totalSampleFrames = static_cast<int64_t>(dataSize) / bytesPerFrame;
@@ -220,6 +277,43 @@ std::vector<float> WaveDecoder::convertSamplesToFloat(
     return outputSamples;
 }
 
+Expected<std::vector<float>, AudioError> WaveDecoder::decodeSampleData(
+    const uint8_t* sampleData,
+    size_t sampleDataSize,
+    const AudioFormat& format) try {
+    const int bytesPerFrame = format.bytesPerSampleFrame();
+    const int bytesPerSample = format.bitDepth / 8;
+    int expectedBitDepth = 0;
+    switch (format.sampleFormat) {
+        case SampleFormat::Int8: expectedBitDepth = 8; break;
+        case SampleFormat::Int16: expectedBitDepth = 16; break;
+        case SampleFormat::Int24: expectedBitDepth = 24; break;
+        case SampleFormat::Int32:
+        case SampleFormat::Float32: expectedBitDepth = 32; break;
+        case SampleFormat::Float64: expectedBitDepth = 64; break;
+        default:
+            return makeUnexpected(
+                AudioError{"Unsupported WAV sample format", 0});
+    }
+
+    if (format.channelCount <= 0 || bytesPerFrame <= 0 ||
+        bytesPerSample <= 0 || format.bitDepth != expectedBitDepth ||
+        sampleDataSize % static_cast<size_t>(bytesPerSample) != 0 ||
+        sampleDataSize % static_cast<size_t>(bytesPerFrame) != 0 ||
+        (sampleDataSize > 0 && sampleData == nullptr)) {
+        return makeUnexpected(
+            AudioError{"Invalid WAV sample data or format", 0});
+    }
+
+    return convertSamplesToFloat(sampleData, sampleDataSize, format);
+} catch (const std::bad_alloc&) {
+    return makeUnexpected(AudioError{
+        "Insufficient memory while converting WAV sample data", 0});
+} catch (const std::length_error&) {
+    return makeUnexpected(AudioError{
+        "WAV sample data exceeds supported limits", 0});
+}
+
 // 8-bit PCM: unsigned 0-255, center at 128
 void WaveDecoder::convertInt8ToFloat(const uint8_t* input, float* output, size_t sampleCount) {
     for (size_t i = 0; i < sampleCount; ++i) {
@@ -230,14 +324,14 @@ void WaveDecoder::convertInt8ToFloat(const uint8_t* input, float* output, size_t
 
 // 16-bit PCM: signed -32768 to 32767
 void WaveDecoder::convertInt16ToFloat(const uint8_t* input, float* output, size_t sampleCount) {
-    const int16_t* samples = reinterpret_cast<const int16_t*>(input);
 #if defined(__x86_64__) || defined(_M_X64)
     size_t i = 0;
     __m128 scale = _mm_set1_ps(1.0f / 32768.0f);
     
     // Process 8 samples at a time
     for (; i + 7 < sampleCount; i += 8) {
-        __m128i in16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&samples[i]));
+        __m128i in16 = _mm_loadu_si128(
+            reinterpret_cast<const __m128i*>(input + i * sizeof(int16_t)));
         
         // Unpack and sign-extend 16-bit to 32-bit
         __m128i lo = _mm_unpacklo_epi16(in16, in16);
@@ -255,11 +349,19 @@ void WaveDecoder::convertInt16ToFloat(const uint8_t* input, float* output, size_
     
     // Scalar fallback for remaining
     for (; i < sampleCount; ++i) {
-        output[i] = static_cast<float>(samples[i]) * (1.0f / 32768.0f);
+        const uint16_t raw = readUint16LE(input + i * sizeof(uint16_t));
+        const int32_t sample = raw < 0x8000u
+            ? static_cast<int32_t>(raw)
+            : static_cast<int32_t>(raw) - 0x10000;
+        output[i] = static_cast<float>(sample) * (1.0f / 32768.0f);
     }
 #else
     for (size_t i = 0; i < sampleCount; ++i) {
-        output[i] = static_cast<float>(samples[i]) * (1.0f / 32768.0f);
+        const uint16_t raw = readUint16LE(input + i * sizeof(uint16_t));
+        const int32_t sample = raw < 0x8000u
+            ? static_cast<int32_t>(raw)
+            : static_cast<int32_t>(raw) - 0x10000;
+        output[i] = static_cast<float>(sample) * (1.0f / 32768.0f);
     }
 #endif
 }
@@ -268,11 +370,12 @@ void WaveDecoder::convertInt16ToFloat(const uint8_t* input, float* output, size_
 void WaveDecoder::convertInt24ToFloat(const uint8_t* input, float* output, size_t sampleCount) {
     for (size_t i = 0; i < sampleCount; ++i) {
         // Read 3 bytes and sign-extend to 32-bit
-        int32_t sample = static_cast<int32_t>(
-            (input[i*3 + 0] << 8) |
-            (input[i*3 + 1] << 16) |
-            (input[i*3 + 2] << 24)
-        ) >> 8;  // Arithmetic shift preserves sign
+        const uint32_t raw = static_cast<uint32_t>(input[i * 3])
+            | (static_cast<uint32_t>(input[i * 3 + 1]) << 8)
+            | (static_cast<uint32_t>(input[i * 3 + 2]) << 16);
+        const int32_t sample = (raw & 0x800000u) != 0
+            ? static_cast<int32_t>(raw) - 0x1000000
+            : static_cast<int32_t>(raw);
         
         output[i] = static_cast<float>(sample) / 8388608.0f;  // 2^23
     }
@@ -280,23 +383,30 @@ void WaveDecoder::convertInt24ToFloat(const uint8_t* input, float* output, size_
 
 // 32-bit PCM: signed -2147483648 to 2147483647
 void WaveDecoder::convertInt32ToFloat(const uint8_t* input, float* output, size_t sampleCount) {
-    const int32_t* samples = reinterpret_cast<const int32_t*>(input);
     for (size_t i = 0; i < sampleCount; ++i) {
-        output[i] = static_cast<float>(samples[i]) / 2147483648.0f;
+        const uint32_t raw = readUint32LE(input + i * sizeof(uint32_t));
+        const int64_t sample = raw < 0x80000000u
+            ? static_cast<int64_t>(raw)
+            : static_cast<int64_t>(raw) - 0x100000000ll;
+        output[i] = static_cast<float>(sample) / 2147483648.0f;
     }
 }
 
 // 32-bit IEEE float: already float, just copy
 void WaveDecoder::convertFloat32ToFloat(const uint8_t* input, float* output, size_t sampleCount) {
-    const float* samples = reinterpret_cast<const float*>(input);
-    std::memcpy(output, samples, sampleCount * sizeof(float));
+    for (size_t i = 0; i < sampleCount; ++i) {
+        const uint32_t raw = readUint32LE(input + i * sizeof(uint32_t));
+        std::memcpy(&output[i], &raw, sizeof(raw));
+    }
 }
 
 // 64-bit IEEE double: convert to float
 void WaveDecoder::convertFloat64ToFloat(const uint8_t* input, float* output, size_t sampleCount) {
-    const double* samples = reinterpret_cast<const double*>(input);
     for (size_t i = 0; i < sampleCount; ++i) {
-        output[i] = static_cast<float>(samples[i]);
+        const uint64_t raw = readUint64LE(input + i * sizeof(uint64_t));
+        double sample;
+        std::memcpy(&sample, &raw, sizeof(raw));
+        output[i] = static_cast<float>(sample);
     }
 }
 
@@ -327,6 +437,9 @@ Expected<AudioData, AudioError> WaveDecoder::decode(const std::filesystem::path&
     if (!findChunk(fileData.data(), fileData.size(), "fmt ", &fmtOffset, &fmtSize)) {
         return makeUnexpected(AudioError{"WAV file missing fmt chunk", 0});
     }
+    if (fmtOffset > fileData.size() || fmtSize > fileData.size() - fmtOffset) {
+        return makeUnexpected(AudioError{"Truncated WAV fmt chunk", 0});
+    }
     
     auto formatResult = parseFmtChunk(fileData.data() + fmtOffset, fmtSize);
     if (!formatResult) {
@@ -339,6 +452,15 @@ Expected<AudioData, AudioError> WaveDecoder::decode(const std::filesystem::path&
     size_t dataOffset, dataSize;
     if (!findChunk(fileData.data(), fileData.size(), "data", &dataOffset, &dataSize)) {
         return makeUnexpected(AudioError{"WAV file missing data chunk", 0});
+    }
+    if (dataOffset > fileData.size() || dataSize > fileData.size() - dataOffset) {
+        return makeUnexpected(AudioError{"Truncated WAV data chunk", 0});
+    }
+    const int bytesPerFrame = format.bytesPerSampleFrame();
+    if (bytesPerFrame <= 0 ||
+        dataSize % static_cast<size_t>(bytesPerFrame) != 0) {
+        return makeUnexpected(AudioError{
+            "WAV data chunk ends with an incomplete sample frame", 0});
     }
     
     // Convert samples to float

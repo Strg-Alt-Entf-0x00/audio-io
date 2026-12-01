@@ -151,29 +151,48 @@ static inline void mpeg_layer3_huffman_decode(
     int pos = 0;
     int region_end[3];
     int sfb_index = hdr ? mpeg_layer3_sfb_index(hdr->sample_rate) : -1;
-    if (!g->window_switching && sfb_index >= 0) {
+    const int big_values_end = g->big_values * 2;
+    if (sfb_index >= 0 && g->block_type != 2) {
         const uint16_t *sfb = mpeg_layer3_sfb_long[sfb_index];
+        int long_band_count = 22;
         int region0_band = g->region0_count + 1;
         int region1_band = g->region0_count + g->region1_count + 2;
         if (region0_band < 1) region0_band = 1;
         if (region1_band <= region0_band) region1_band = region0_band + 1;
-        if (region0_band >= SFB_LONG_COUNT) region0_band = SFB_LONG_COUNT - 1;
-        if (region1_band >= SFB_LONG_COUNT) region1_band = SFB_LONG_COUNT - 1;
+        if (region0_band > long_band_count) region0_band = long_band_count;
+        if (region1_band > long_band_count) region1_band = long_band_count;
         region_end[0] = sfb[region0_band];
         region_end[1] = sfb[region1_band];
-        region_end[2] = g->big_values * 2;
+        region_end[2] = big_values_end;
+    } else if (sfb_index >= 0 &&
+               g->window_switching && g->block_type == 2 &&
+               !g->mixed_block) {
+        /* Short-block region 0 is fixed at 18 pairs, or 36 at 8 kHz. */
+        region_end[0] = hdr->sample_rate == 8000 ? 72 : 36;
+        region_end[1] = big_values_end;
+        region_end[2] = big_values_end;
+    } else if (sfb_index >= 0 && g->mixed_block) {
+        int region0_band = g->region0_count + 1;
+        int long_band_count = si->n_granules == 2 ? 8 : 6;
+        if (region0_band < 1) region0_band = 1;
+        if (region0_band > long_band_count)
+            region0_band = long_band_count;
+        /* Region 0 ends at the mixed block's long/short boundary. */
+        region_end[0] =
+            mpeg_layer3_sfb_long[sfb_index][region0_band];
+        region_end[1] = big_values_end;
+        region_end[2] = big_values_end;
     } else {
-        /* Short-block region boundaries are implicit and need the
-         * reordered short-band map; retain a bounded fallback until that
-         * path is decoded with its complete window geometry. */
-        region_end[0] = (g->big_values * 2) / 3;
-        region_end[1] = (g->big_values * 4) / 3;
-        region_end[2] = g->big_values * 2;
+        /* MPEG-2/2.5 mixed-block geometry still needs its version-specific
+         * scalefactor-band mapping. */
+        region_end[0] = big_values_end / 3;
+        region_end[1] = (big_values_end * 2) / 3;
+        region_end[2] = big_values_end;
     }
 
     for (int region = 0; region < 3; ++region) {
-        if (region_end[region] > g->big_values * 2)
-            region_end[region] = g->big_values * 2;
+        if (region_end[region] > big_values_end)
+            region_end[region] = big_values_end;
         if (region > 0 && region_end[region] < region_end[region - 1])
             region_end[region] = region_end[region - 1];
     }

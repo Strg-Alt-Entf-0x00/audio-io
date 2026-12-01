@@ -11,8 +11,10 @@
 #include "metadata/flac_metadata_adapter.h"
 #include "audio_io/flac.h"
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <cmath>
+#include <fstream>
 #include <limits>
 #include <utility>
 
@@ -236,6 +238,24 @@ Expected<AudioFormat, AudioError> AudioReader::readFlacFormat(
 
 Expected<AudioMetadata, AudioError> AudioReader::readMetadata(const std::filesystem::path& filePath) {
     FileFormat format = detectFileFormat(filePath);
+
+    std::error_code fileStatusError;
+    if (!std::filesystem::is_regular_file(filePath, fileStatusError)) {
+        return makeUnexpected(AudioError{
+            fileStatusError
+                ? "Unable to inspect audio file for metadata"
+                : "Metadata input is not a regular file",
+            fileStatusError.value()});
+    }
+
+    {
+        errno = 0;
+        std::ifstream input(filePath, std::ios::binary);
+        if (!input) {
+            return makeUnexpected(AudioError{
+                "Unable to open audio file for metadata reading", errno});
+        }
+    }
 
     AudioMetadata metadata{};
 

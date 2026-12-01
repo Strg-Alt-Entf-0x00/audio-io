@@ -1,13 +1,18 @@
 #include "mp3/mpeg_layer3_codec.h"
 
 #include "mpeg_layer3.h"
+#include "common/mpeg_layer3_crc.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -19,6 +24,10 @@ constexpr size_t kMaxEncodedChunkBytes = 8192;
 constexpr int kMpeg1Bitrates[] = {
     32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320
 };
+constexpr int kMpeg2Bitrates[] = {
+    8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160
+};
+constexpr int64_t kGaplessDecoderDelaySamples = 529;
 
 struct MpegFrameHeader {
     size_t frameBytes;
@@ -156,8 +165,115 @@ struct StreamInfo {
     int channelCount = 0;
     int bitrateKbps = 0;
     int64_t totalSampleFrames = 0;
+    int64_t xingFrameSamples = 0;
+    int64_t encoderDelaySamples = 0;
+    int64_t encoderPaddingSamples = 0;
+    bool hasGaplessInfo = false;
     bool isVbr = false;
 };
+
+uint32_t readBigEndian32(const uint8_t* bytes)
+{
+    return (static_cast<uint32_t>(bytes[0]) << 24) |
+           (static_cast<uint32_t>(bytes[1]) << 16) |
+           (static_cast<uint32_t>(bytes[2]) << 8) |
+           static_cast<uint32_t>(bytes[3]);
+}
+
+void writeBigEndian32(uint8_t* bytes, uint32_t value)
+{
+    bytes[0] = static_cast<uint8_t>(value >> 24);
+    bytes[1] = static_cast<uint8_t>(value >> 16);
+    bytes[2] = static_cast<uint8_t>(value >> 8);
+    bytes[3] = static_cast<uint8_t>(value);
+}
+
+uint16_t crc16A001(const uint8_t* bytes, size_t byteCount)
+{
+    uint16_t crc = 0;
+    for (size_t i = 0; i < byteCount; ++i) {
+        crc ^= bytes[i];
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 1u) != 0
+                ? static_cast<uint16_t>((crc >> 1) ^ 0xA001u)
+                : static_cast<uint16_t>(crc >> 1);
+        }
+    }
+    return crc;
+}
+
+Expected<bool, AudioError> inspectXingHeader(
+    const std::vector<uint8_t>& bytes,
+    size_t frameOffset,
+    const MpegFrameHeader& frame,
+    StreamInfo& info)
+{
+    const uint8_t* const header = bytes.data() + frameOffset;
+    const int version = static_cast<int>((header[1] >> 3) & 0x3u);
+    const int channelMode = static_cast<int>((header[3] >> 6) & 0x3u);
+    const size_t crcBytes = (header[1] & 1u) == 0 ? 2 : 0;
+    const size_t sideInfoBytes = version == 3
+        ? (channelMode == 3 ? 17 : 32)
+        : (channelMode == 3 ? 9 : 17);
+    const size_t frameEnd = frameOffset + frame.frameBytes;
+    size_t cursor = frameOffset + 4 + crcBytes + sideInfoBytes;
+    if (cursor > frameEnd || frameEnd - cursor < 8) {
+        return false;
+    }
+
+    const bool isXing =
+        std::memcmp(bytes.data() + cursor, "Xing", 4) == 0;
+    const bool isInfo =
+        std::memcmp(bytes.data() + cursor, "Info", 4) == 0;
+    if (!isXing && !isInfo) {
+        return false;
+    }
+
+    cursor += 4;
+    const uint32_t flags = readBigEndian32(bytes.data() + cursor);
+    cursor += 4;
+
+    constexpr uint32_t kFramesFlag = 0x1;
+    constexpr uint32_t kBytesFlag = 0x2;
+    constexpr uint32_t kTocFlag = 0x4;
+    constexpr uint32_t kQualityFlag = 0x8;
+    const uint32_t optionalFieldSizes[] = {
+        (flags & kFramesFlag) != 0 ? 4u : 0u,
+        (flags & kBytesFlag) != 0 ? 4u : 0u,
+        (flags & kTocFlag) != 0 ? 100u : 0u,
+        (flags & kQualityFlag) != 0 ? 4u : 0u
+    };
+    for (uint32_t fieldSize : optionalFieldSizes) {
+        if (fieldSize > frameEnd - cursor) {
+            return makeUnexpected(AudioError{"Truncated Xing/Info header", 0});
+        }
+        cursor += fieldSize;
+    }
+
+    if (frameEnd - cursor < 4) {
+        return true;
+    }
+    const bool hasLameTag =
+        std::memcmp(bytes.data() + cursor, "LAME", 4) == 0;
+    const bool hasLavcTag =
+        std::memcmp(bytes.data() + cursor, "Lavc", 4) == 0;
+    if (!hasLameTag && !hasLavcTag) {
+        return true;
+    }
+    if (frameEnd - cursor < 24) {
+        return makeUnexpected(AudioError{"Truncated Xing encoder tag", 0});
+    }
+
+    const uint8_t* const delayPadding = bytes.data() + cursor + 21;
+    info.encoderDelaySamples =
+        (static_cast<int64_t>(delayPadding[0]) << 4) |
+        (static_cast<int64_t>(delayPadding[1]) >> 4);
+    info.encoderPaddingSamples =
+        (static_cast<int64_t>(delayPadding[1] & 0x0Fu) << 8) |
+        static_cast<int64_t>(delayPadding[2]);
+    info.hasGaplessInfo = true;
+    return true;
+}
 
 Expected<StreamInfo, AudioError> inspectFrames(const std::vector<uint8_t>& bytes)
 {
@@ -185,6 +301,13 @@ Expected<StreamInfo, AudioError> inspectFrames(const std::vector<uint8_t>& bytes
             info.sampleRateHz = header.sampleRateHz;
             info.channelCount = header.channelCount;
             firstBitrate = header.bitrateKbps;
+            auto xingResult = inspectXingHeader(bytes, offset, header, info);
+            if (!xingResult) {
+                return makeUnexpected(xingResult.error());
+            }
+            if (*xingResult) {
+                info.xingFrameSamples = header.samplesPerChannel;
+            }
         } else if (header.sampleRateHz != info.sampleRateHz ||
                    header.channelCount != info.channelCount) {
             return makeUnexpected(AudioError{
@@ -207,9 +330,217 @@ Expected<StreamInfo, AudioError> inspectFrames(const std::vector<uint8_t>& bytes
     if (frameCount == 0) {
         return makeUnexpected(AudioError{"No valid MPEG Layer III frames found", 0});
     }
+    int64_t totalTrim = info.xingFrameSamples;
+    if (info.hasGaplessInfo) {
+        totalTrim += info.encoderDelaySamples +
+                     kGaplessDecoderDelaySamples;
+        if (info.encoderPaddingSamples > kGaplessDecoderDelaySamples) {
+            totalTrim += info.encoderPaddingSamples -
+                         kGaplessDecoderDelaySamples;
+        }
+    }
+    if (totalTrim > info.totalSampleFrames) {
+        return makeUnexpected(AudioError{"Invalid Xing/Info sample counts", 0});
+    }
+    info.totalSampleFrames -= totalTrim;
     info.bitrateKbps = static_cast<int>(
         (bitrateSum + frameCount / 2) / frameCount);
     return info;
+}
+
+Expected<std::vector<uint8_t>, AudioError> addXingInfoHeader(
+    const std::vector<uint8_t>& audioFrames,
+    int64_t sourceSampleFrames,
+    Mp3RateControlMode rateMode,
+    bool writeGaplessInfo)
+{
+    MpegFrameHeader firstFrame{};
+    if (!parseFrameHeader(audioFrames.data(), audioFrames.size(), firstFrame) ||
+        firstFrame.frameBytes > audioFrames.size()) {
+        return makeUnexpected(AudioError{
+            "MP3 encoder output does not start with a complete frame", 0});
+    }
+
+    auto streamInfoResult = inspectFrames(audioFrames);
+    if (!streamInfoResult) {
+        return makeUnexpected(streamInfoResult.error());
+    }
+    const StreamInfo& streamInfo = *streamInfoResult;
+    if (streamInfo.totalSampleFrames <= 0 ||
+        streamInfo.totalSampleFrames % firstFrame.samplesPerChannel != 0) {
+        return makeUnexpected(AudioError{
+            "MP3 encoder output has an inconsistent frame count", 0});
+    }
+
+    const uint64_t audioFrameCount = static_cast<uint64_t>(
+        streamInfo.totalSampleFrames / firstFrame.samplesPerChannel);
+    if (audioFrameCount == 0 ||
+        audioFrameCount > std::numeric_limits<uint32_t>::max()) {
+        return makeUnexpected(AudioError{
+            "MP3 frame count cannot be represented in Xing metadata", 0});
+    }
+    const uint8_t* const firstHeader = audioFrames.data();
+    const int version = static_cast<int>((firstHeader[1] >> 3) & 0x3u);
+    const int channelMode = static_cast<int>((firstHeader[3] >> 6) & 0x3u);
+    const size_t sideInfoBytes = version == 3
+        ? (channelMode == 3 ? 17 : 32)
+        : (channelMode == 3 ? 9 : 17);
+    const size_t xingOffset = 4 + sideInfoBytes;
+    constexpr size_t kXingFieldsBytes = 8;
+    constexpr size_t kFrameCountBytes = 4;
+    constexpr size_t kLameTagBytes = 36;
+    const size_t tagBytes = writeGaplessInfo ? kLameTagBytes : 0;
+    const size_t minimumFrameBytes =
+        xingOffset + kXingFieldsBytes + kFrameCountBytes + tagBytes;
+    const size_t bitrateCount =
+        version == 3 ? std::size(kMpeg1Bitrates) : std::size(kMpeg2Bitrates);
+    const int firstBitrateIndex = static_cast<int>((firstHeader[2] >> 4) & 0x0Fu);
+    MpegFrameHeader xingHeader{};
+    uint8_t xingHeaderBytes[4];
+    bool foundXingFrameSize = false;
+    for (int bitrateIndex = firstBitrateIndex;
+         bitrateIndex <= static_cast<int>(bitrateCount);
+         ++bitrateIndex) {
+        std::copy_n(firstHeader, 4, xingHeaderBytes);
+        // Keep metadata unprotected so decoders find it after side information.
+        xingHeaderBytes[1] |= 1u;
+        xingHeaderBytes[2] = static_cast<uint8_t>(
+            (xingHeaderBytes[2] & 0x0Fu) |
+            (static_cast<uint8_t>(bitrateIndex) << 4));
+        if (parseFrameHeader(xingHeaderBytes, sizeof(xingHeaderBytes),
+                             xingHeader) &&
+            xingHeader.frameBytes >= minimumFrameBytes) {
+            foundXingFrameSize = true;
+            break;
+        }
+    }
+    if (!foundXingFrameSize) {
+        return makeUnexpected(AudioError{
+            "MP3 stream cannot fit the requested Xing/gapless metadata", 0});
+    }
+    if (xingHeader.frameBytes >
+        audioFrames.max_size() - audioFrames.size()) {
+        return makeUnexpected(AudioError{"MP3 output size overflow", 0});
+    }
+    const size_t streamBytes = audioFrames.size() + xingHeader.frameBytes;
+    const bool streamSizeFits = streamBytes <=
+        static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+
+    size_t fieldsOffset = xingOffset + kXingFieldsBytes +
+                          kFrameCountBytes;
+    const bool includeByteCount = streamSizeFits &&
+        xingHeader.frameBytes - fieldsOffset >= 4 + tagBytes;
+    if (includeByteCount) {
+        fieldsOffset += 4;
+    }
+    const bool includeToc = includeByteCount &&
+        xingHeader.frameBytes - fieldsOffset >= 100 + tagBytes;
+    if (includeToc) {
+        fieldsOffset += 100;
+    }
+    const size_t tagOffset = fieldsOffset;
+    if (writeGaplessInfo &&
+        xingHeader.frameBytes - tagOffset < kLameTagBytes) {
+        return makeUnexpected(AudioError{
+            "First MP3 frame cannot hold the gapless encoder tag", 0});
+    }
+
+    uint64_t encoderPadding = 0;
+    constexpr uint64_t encoderDelay =
+        MPEG_LAYER3_ENCODER_OUTPUT_DELAY_SAMPLES -
+        kGaplessDecoderDelaySamples;
+    if (writeGaplessInfo) {
+        if (sourceSampleFrames <= 0 ||
+            static_cast<uint64_t>(sourceSampleFrames) >
+                static_cast<uint64_t>(streamInfo.totalSampleFrames) ||
+            encoderDelay > static_cast<uint64_t>(streamInfo.totalSampleFrames) -
+                               static_cast<uint64_t>(sourceSampleFrames)) {
+            return makeUnexpected(AudioError{
+                "MP3 encoder delay/padding exceeds the encoded sample count", 0});
+        }
+        encoderPadding =
+            static_cast<uint64_t>(streamInfo.totalSampleFrames) -
+            static_cast<uint64_t>(sourceSampleFrames) - encoderDelay;
+        if (encoderPadding > 0x0FFFu) {
+            return makeUnexpected(AudioError{
+                "MP3 encoder padding cannot be represented in Xing metadata", 0});
+        }
+    }
+
+    std::vector<uint8_t> xingFrame(xingHeader.frameBytes, 0);
+    std::copy_n(xingHeaderBytes, 4, xingFrame.begin());
+    const char* const marker =
+        rateMode == Mp3RateControlMode::ConstantBitrate ? "Info" : "Xing";
+    std::copy_n(marker, 4, xingFrame.begin() + xingOffset);
+
+    uint32_t flags = 0x1u;
+    if (includeByteCount) {
+        flags |= 0x2u;
+    }
+    if (includeToc) {
+        flags |= 0x4u;
+    }
+    writeBigEndian32(xingFrame.data() + xingOffset + 4, flags);
+    writeBigEndian32(xingFrame.data() + xingOffset + 8,
+                     static_cast<uint32_t>(audioFrameCount));
+    size_t cursor = xingOffset + 12;
+    if (includeByteCount) {
+        writeBigEndian32(xingFrame.data() + cursor,
+                         static_cast<uint32_t>(streamBytes));
+        cursor += 4;
+    }
+    if (includeToc) {
+        size_t audioOffset = 0;
+        uint64_t audioFrameIndex = 0;
+        for (size_t i = 0; i < 100; ++i) {
+            const uint64_t targetFrame = i * audioFrameCount / 100;
+            while (audioFrameIndex < targetFrame) {
+                MpegFrameHeader frame{};
+                if (!parseFrameHeader(
+                        audioFrames.data() + audioOffset,
+                        audioFrames.size() - audioOffset,
+                        frame) ||
+                    frame.frameBytes > audioFrames.size() - audioOffset) {
+                    return makeUnexpected(AudioError{
+                        "Could not build Xing seek table from MP3 frames", 0});
+                }
+                audioOffset += frame.frameBytes;
+                ++audioFrameIndex;
+            }
+            const uint64_t tocValue =
+                static_cast<uint64_t>(audioOffset) * 256u / streamBytes;
+            xingFrame[cursor + i] = static_cast<uint8_t>(
+                std::min<uint64_t>(tocValue, 255u));
+        }
+        cursor += 100;
+    }
+
+    if (writeGaplessInfo) {
+        std::copy_n("LAMEaio01", 9, xingFrame.begin() + cursor);
+        const uint32_t musicLength = streamSizeFits
+            ? static_cast<uint32_t>(streamBytes) : 0;
+        writeBigEndian32(xingFrame.data() + cursor + 28, musicLength);
+        const uint8_t delayPadding[3] = {
+            static_cast<uint8_t>(encoderDelay >> 4),
+            static_cast<uint8_t>(((encoderDelay & 0x0Fu) << 4) |
+                                 (encoderPadding >> 8)),
+            static_cast<uint8_t>(encoderPadding)
+        };
+        std::copy_n(delayPadding, 3, xingFrame.begin() + cursor + 21);
+        const size_t tagCrcOffset = cursor + 34;
+        const uint16_t tagCrc = crc16A001(xingFrame.data(), tagCrcOffset);
+        xingFrame[tagCrcOffset] = static_cast<uint8_t>(tagCrc >> 8);
+        xingFrame[tagCrcOffset + 1] = static_cast<uint8_t>(tagCrc);
+    }
+
+    std::vector<uint8_t> result;
+    if (xingFrame.size() > result.max_size() - audioFrames.size()) {
+        return makeUnexpected(AudioError{"MP3 output size overflow", 0});
+    }
+    result.reserve(audioFrames.size() + xingFrame.size());
+    result.insert(result.end(), xingFrame.begin(), xingFrame.end());
+    result.insert(result.end(), audioFrames.begin(), audioFrames.end());
+    return result;
 }
 
 AudioFormat makeAudioFormat(const StreamInfo& info)
@@ -234,6 +565,9 @@ struct Mp3Decoder::Impl {
     int channels = 0;
     int sampleRate = 0;
     bool prefixHandled = false;
+    bool gaplessInfoReady = false;
+    size_t leadingTrimFrames = 0;
+    size_t trailingTrimFrames = 0;
 
     ~Impl()
     {
@@ -322,6 +656,31 @@ Expected<std::vector<float>, AudioError> Mp3Decoder::decode(
         }
         if (frameHeader.frameBytes > impl_->pending.size() - offset) {
             break;
+        }
+
+        if (!impl_->gaplessInfoReady) {
+            StreamInfo info{};
+            auto xingResult = inspectXingHeader(
+                impl_->pending, offset, frameHeader, info);
+            if (!xingResult) return makeUnexpected(xingResult.error());
+            if (*xingResult) {
+                info.xingFrameSamples = frameHeader.samplesPerChannel;
+                impl_->leadingTrimFrames =
+                    static_cast<size_t>(info.xingFrameSamples);
+                if (info.hasGaplessInfo) {
+                    impl_->leadingTrimFrames +=
+                        static_cast<size_t>(info.encoderDelaySamples) +
+                        static_cast<size_t>(kGaplessDecoderDelaySamples);
+                    if (info.encoderPaddingSamples >
+                        kGaplessDecoderDelaySamples) {
+                        impl_->trailingTrimFrames =
+                            static_cast<size_t>(
+                                info.encoderPaddingSamples -
+                                kGaplessDecoderDelaySamples);
+                    }
+                }
+            }
+            impl_->gaplessInfoReady = true;
         }
 
         size_t consumed = 0;
@@ -414,6 +773,9 @@ void Mp3Decoder::reset()
     impl_->channels = 0;
     impl_->sampleRate = 0;
     impl_->prefixHandled = false;
+    impl_->gaplessInfoReady = false;
+    impl_->leadingTrimFrames = 0;
+    impl_->trailingTrimFrames = 0;
 }
 
 int Mp3Decoder::channelCount() const
@@ -426,26 +788,76 @@ int Mp3Decoder::sampleRateHz() const
     return impl_ ? impl_->sampleRate : 0;
 }
 
+bool Mp3Decoder::gaplessInfoReady() const
+{
+    return impl_ && impl_->gaplessInfoReady;
+}
+
+size_t Mp3Decoder::leadingTrimFrames() const
+{
+    return impl_ ? impl_->leadingTrimFrames : 0;
+}
+
+size_t Mp3Decoder::trailingTrimFrames() const
+{
+    return impl_ ? impl_->trailingTrimFrames : 0;
+}
+
 Expected<std::vector<uint8_t>, AudioError> Mp3Codec::encode(
     const float* pcmSamples,
     int64_t sampleFrameCount,
     int sampleRateHz,
     int channelCount,
-    int bitrateKbps) const
+    int bitrateKbps,
+    bool enableCrc,
+    Mp3RateControlMode rateMode,
+    int vbrQuality,
+    bool writeXingHeader,
+    bool writeGaplessInfo) const
 {
     if (!pcmSamples || sampleFrameCount <= 0) {
         return makeUnexpected(AudioError{"MP3 encoder requires non-empty PCM input", 0});
     }
-    if (sampleRateHz != 32000 && sampleRateHz != 44100 && sampleRateHz != 48000) {
+    if (writeGaplessInfo && !writeXingHeader) {
         return makeUnexpected(AudioError{
-            "MP3 encoding supports 32000, 44100, or 48000 Hz", 0});
+            "MP3 gapless metadata requires a Xing/Info header", 0});
+    }
+    constexpr int mpeg1SampleRates[] = {32000, 44100, 48000};
+    constexpr int mpeg2SampleRates[] = {
+        8000, 11025, 12000, 16000, 22050, 24000
+    };
+    const bool mpeg1 = sampleRateHz >= 32000;
+    const bool sampleRateSupported = mpeg1
+        ? std::find(std::begin(mpeg1SampleRates), std::end(mpeg1SampleRates),
+                    sampleRateHz) != std::end(mpeg1SampleRates)
+        : std::find(std::begin(mpeg2SampleRates), std::end(mpeg2SampleRates),
+                    sampleRateHz) != std::end(mpeg2SampleRates);
+    if (!sampleRateSupported) {
+        return makeUnexpected(AudioError{
+            "MP3 encoding supports standard MPEG-1/2/2.5 sample rates", 0});
     }
     if (channelCount != 1 && channelCount != 2) {
         return makeUnexpected(AudioError{"MP3 encoding supports mono or stereo", 0});
     }
-    if (std::find(std::begin(kMpeg1Bitrates), std::end(kMpeg1Bitrates),
-                  bitrateKbps) == std::end(kMpeg1Bitrates)) {
-        return makeUnexpected(AudioError{"Unsupported MPEG-1 CBR bitrate", 0});
+    if (rateMode == Mp3RateControlMode::VariableBitrate &&
+        (vbrQuality < 0 || vbrQuality > 9)) {
+        return makeUnexpected(AudioError{
+            "MP3 VBR quality must be between 0 and 9", 0});
+    }
+    const int* bitrateBegin = mpeg1
+        ? std::begin(kMpeg1Bitrates) : std::begin(kMpeg2Bitrates);
+    const int* bitrateEnd = mpeg1
+        ? std::end(kMpeg1Bitrates) : std::end(kMpeg2Bitrates);
+    const int minimumBitrate = mpeg1 ? 32 : 8;
+    const int maximumBitrate = mpeg1 ? 320 : 160;
+    const bool validBitrate = rateMode == Mp3RateControlMode::AverageBitrate
+        ? bitrateKbps >= minimumBitrate && bitrateKbps <= maximumBitrate
+        : std::find(bitrateBegin, bitrateEnd, bitrateKbps) != bitrateEnd;
+    if (!validBitrate) {
+        return makeUnexpected(AudioError{
+            rateMode == Mp3RateControlMode::AverageBitrate
+                ? "MP3 ABR target is outside the selected MPEG version's range"
+                : "Unsupported MP3 bitrate for the selected MPEG version", 0});
     }
 
     const uint64_t frames = static_cast<uint64_t>(sampleFrameCount);
@@ -457,13 +869,25 @@ Expected<std::vector<uint8_t>, AudioError> Mp3Codec::encode(
     mpeg_layer3_encoder_config config{};
     config.sample_rate = sampleRateHz;
     config.channels = channelCount;
-    config.rate_mode = MPEG_LAYER3_RATE_MODE_CBR;
+    switch (rateMode) {
+        case Mp3RateControlMode::ConstantBitrate:
+            config.rate_mode = MPEG_LAYER3_RATE_MODE_CBR;
+            break;
+        case Mp3RateControlMode::AverageBitrate:
+            config.rate_mode = MPEG_LAYER3_RATE_MODE_ABR;
+            break;
+        case Mp3RateControlMode::VariableBitrate:
+            config.rate_mode = MPEG_LAYER3_RATE_MODE_VBR;
+            break;
+        default:
+            return makeUnexpected(AudioError{"Unsupported MP3 rate mode", 0});
+    }
     config.bitrate_kbps = bitrateKbps;
-    config.vbr_quality = 0;
+    config.vbr_quality = vbrQuality;
     config.channel_mode_hint = channelCount == 1
         ? MPEG_LAYER3_CHANNEL_MONO : MPEG_LAYER3_CHANNEL_JOINT_STEREO;
     config.pcm_format = MPEG_LAYER3_PCM_FORMAT_FLOAT32;
-    config.enable_crc = 0;
+    config.enable_crc = enableCrc ? 1 : 0;
     config.enable_xing_header = 0;
     config.enable_gapless_info = 0;
     config.simd_override = -1;
@@ -475,7 +899,18 @@ Expected<std::vector<uint8_t>, AudioError> Mp3Codec::encode(
     }
 
     std::vector<uint8_t> output;
-    std::array<float, kPcmPerFrame> pcmChunk{};
+    std::vector<float> pcmChunk;
+    try {
+        pcmChunk.resize(kPcmPerFrame);
+    } catch (const std::bad_alloc&) {
+        mpeg_layer3_encoder_destroy(encoder);
+        return makeUnexpected(AudioError{
+            "Insufficient memory for MP3 encoder input buffer", 0});
+    } catch (const std::length_error&) {
+        mpeg_layer3_encoder_destroy(encoder);
+        return makeUnexpected(AudioError{
+            "MP3 encoder input buffer exceeds container limits", 0});
+    }
     std::array<uint8_t, kMaxEncodedChunkBytes> encodedChunk{};
     size_t position = 0;
     const size_t totalFrames = static_cast<size_t>(frames);
@@ -516,6 +951,10 @@ Expected<std::vector<uint8_t>, AudioError> Mp3Codec::encode(
     if (output.empty()) {
         return makeUnexpected(AudioError{"MP3 encoder produced no output", 0});
     }
+    if (writeXingHeader) {
+        return addXingInfoHeader(
+            output, sampleFrameCount, rateMode, writeGaplessInfo);
+    }
     return output;
 }
 
@@ -548,9 +987,31 @@ Expected<AudioData, AudioError> Mp3Codec::decode(
         return makeUnexpected(AudioError{"MP3 stream contains no decodable audio", 0});
     }
 
+    StreamInfo info = *infoResult;
+    const size_t channels = static_cast<size_t>(decoder.channelCount());
+    const size_t decodedFrames = pcmResult->size() / channels;
+    size_t frontTrim = static_cast<size_t>(info.xingFrameSamples);
+    size_t endTrim = 0;
+    if (info.hasGaplessInfo) {
+        frontTrim += static_cast<size_t>(info.encoderDelaySamples) +
+                     static_cast<size_t>(kGaplessDecoderDelaySamples);
+        endTrim = info.encoderPaddingSamples >
+                          kGaplessDecoderDelaySamples
+            ? static_cast<size_t>(info.encoderPaddingSamples -
+                                  kGaplessDecoderDelaySamples)
+            : 0;
+    }
+    if (frontTrim > decodedFrames || endTrim > decodedFrames - frontTrim) {
+        return makeUnexpected(AudioError{"Invalid Xing/Info trim values", 0});
+    }
+    const size_t retainedBegin = frontTrim * channels;
+    const size_t retainedEnd = (decodedFrames - endTrim) * channels;
+    pcmResult->erase(pcmResult->begin(),
+                     pcmResult->begin() + static_cast<std::ptrdiff_t>(retainedBegin));
+    pcmResult->resize(retainedEnd - retainedBegin);
+
     AudioData result;
     result.samples = std::move(*pcmResult);
-    StreamInfo info = *infoResult;
     info.sampleRateHz = decoder.sampleRateHz();
     info.channelCount = decoder.channelCount();
     info.totalSampleFrames = static_cast<int64_t>(

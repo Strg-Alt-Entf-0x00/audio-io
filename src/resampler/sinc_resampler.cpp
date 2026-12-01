@@ -15,9 +15,11 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <mutex>
 #include <map>
+#include <stdexcept>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -83,7 +85,6 @@ static std::vector<double> build_kaiser_sinc(int half_length, double cutoff_norm
 // SIMD includes (x86/x64 only)
 #if defined(_MSC_VER) || defined(__GNUC__)
   #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
-    #include <immintrin.h>
     #ifdef _MSC_VER
       #include <intrin.h>
     #else
@@ -93,13 +94,28 @@ static std::vector<double> build_kaiser_sinc(int half_length, double cutoff_norm
   #endif
 #endif
 
+#if defined(AUDIO_IO_HAS_AVX2) && defined(HAS_X86_SIMD)
+static uint64_t read_xcr0() {
+  #ifdef _MSC_VER
+    return _xgetbv(0);
+  #else
+    uint32_t eax, edx;
+    __asm__ volatile ("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    return (static_cast<uint64_t>(edx) << 32) | eax;
+  #endif
+}
+#endif
+
 // Check AVX2 support at runtime (x86/x64 only)
 static bool has_avx2() {
-#ifdef HAS_X86_SIMD
+#if defined(AUDIO_IO_HAS_AVX2) && defined(HAS_X86_SIMD)
   #ifdef _MSC_VER
     int cpuInfo[4];
+    __cpuid(cpuInfo, 0);
+    if (cpuInfo[0] < 7) return false;
     __cpuid(cpuInfo, 1);
-    if ((cpuInfo[2] & (1 << 27)) && (cpuInfo[2] & (1 << 28))) { // OSXSAVE & AVX
+    if ((cpuInfo[2] & (1 << 27)) && (cpuInfo[2] & (1 << 28)) &&
+        (read_xcr0() & 0x6) == 0x6) {
         __cpuidex(cpuInfo, 7, 0);
         return (cpuInfo[1] & (1 << 5)) != 0; // AVX2
     }
@@ -107,7 +123,8 @@ static bool has_avx2() {
     // GCC/Clang
     unsigned int eax, ebx, ecx, edx;
     if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
-        if ((ecx & bit_AVX) && (ecx & bit_OSXSAVE)) {
+        if ((ecx & bit_AVX) && (ecx & bit_OSXSAVE) &&
+            (read_xcr0() & 0x6) == 0x6) {
             if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
                 return (ebx & bit_AVX2) != 0;
             }
@@ -132,6 +149,11 @@ static std::map<FilterCacheKey, std::vector<std::vector<float>>> g_filterCache;
 
 constexpr int NUM_TAPS = 64;
 constexpr int HALF_TAPS = 32;
+constexpr int MAX_POLYPHASE_PHASES = 4096;
+
+#if defined(AUDIO_IO_HAS_AVX2)
+float resampler_dot_product_avx2(const float* input, const float* filter);
+#endif
 
 // Build 2D Polyphase Table
 static std::vector<std::vector<float>> build_polyphase_table(int L, double cutoff_norm, double beta) {
@@ -151,16 +173,41 @@ static std::vector<std::vector<float>> build_polyphase_table(int L, double cutof
     return table;
 }
 
-std::vector<float> resample_mono(
+static std::vector<std::vector<float>> get_polyphase_table(int L, int M) {
+    const double cutoff_norm = 0.5 / std::max(L, M);
+    std::lock_guard<std::mutex> lock(g_filterCacheMutex);
+    FilterCacheKey key{L, M};
+    auto it = g_filterCache.find(key);
+    if (it != g_filterCache.end()) return it->second;
+
+    auto table = build_polyphase_table(L, cutoff_norm, 8.0);
+    g_filterCache.emplace(key, table);
+    return table;
+}
+
+static std::vector<float> resample_mono_impl(
     const float* input,
     size_t       input_frames,
     int          src_rate_hz,
-    int          dst_rate_hz)
+    int          dst_rate_hz,
+    bool         use_avx2)
 {
+#if !defined(AUDIO_IO_HAS_AVX2)
+    (void)use_avx2;
+#endif
     if (src_rate_hz <= 0 || dst_rate_hz <= 0) {
         return {};
     }
-    if (input_frames == 0) return {};
+    if (input_frames == 0 || input == nullptr) return {};
+
+    const std::vector<float> sizeLimit;
+    const size_t maxInputFrames =
+        std::min(sizeLimit.max_size() - NUM_TAPS,
+                 static_cast<size_t>(
+                     std::numeric_limits<std::ptrdiff_t>::max()) /
+                     sizeof(float));
+    if (input_frames > maxInputFrames) return {};
+
     if (src_rate_hz == dst_rate_hz) {
         return std::vector<float>(input, input + input_frames);
     }
@@ -169,27 +216,26 @@ std::vector<float> resample_mono(
     const int L = dst_rate_hz / g;
     const int M = src_rate_hz  / g;
 
-    if (L > 128) {
+    if (L > MAX_POLYPHASE_PHASES) {
         return {};
     }
 
-    const double cutoff_norm = 0.5 / std::max(L, M);
-    const double beta = 8.0;
+    const auto poly_table = get_polyphase_table(L, M);
 
-    std::vector<std::vector<float>> poly_table;
-    {
-        std::lock_guard<std::mutex> lock(g_filterCacheMutex);
-        FilterCacheKey key{L, M};
-        auto it = g_filterCache.find(key);
-        if (it != g_filterCache.end()) {
-            poly_table = it->second;
-        } else {
-            poly_table = build_polyphase_table(L, cutoff_norm, beta);
-            g_filterCache[key] = poly_table;
-        }
+    if (input_frames > static_cast<size_t>(
+            std::numeric_limits<int64_t>::max() / L)) {
+        return {};
     }
 
-    const size_t out_frames = static_cast<size_t>((static_cast<int64_t>(input_frames) * L + M - 1) / M);
+    const int64_t scaledInputFrames =
+        static_cast<int64_t>(input_frames) * L;
+    const int64_t outputFrames =
+        scaledInputFrames / M + (scaledInputFrames % M != 0 ? 1 : 0);
+    if (static_cast<uint64_t>(outputFrames) > sizeLimit.max_size()) {
+        return {};
+    }
+
+    const size_t out_frames = static_cast<size_t>(outputFrames);
     std::vector<float> output(out_frames);
 
     // Zero-pad input to avoid bounds checking in the inner loop
@@ -197,8 +243,6 @@ std::vector<float> resample_mono(
     // So we need 31 padding zeros at the start and 32 at the end.
     std::vector<float> padded_input(input_frames + NUM_TAPS, 0.0f);
     std::memcpy(padded_input.data() + 31, input, input_frames * sizeof(float));
-
-    static const bool use_avx2 = has_avx2();
 
     for (size_t n_out = 0; n_out < out_frames; ++n_out) {
         const int64_t numerator = static_cast<int64_t>(n_out) * M;
@@ -210,22 +254,9 @@ std::vector<float> resample_mono(
 
         float acc = 0.0f;
 
-#ifdef HAS_X86_SIMD
+#if defined(AUDIO_IO_HAS_AVX2)
         if (use_avx2) {
-            __m256 sum256 = _mm256_setzero_ps();
-            // NUM_TAPS is exactly 64, so 8 iterations of 8 floats
-            for (int k = 0; k < NUM_TAPS; k += 8) {
-                __m256 v_in = _mm256_loadu_ps(in_ptr + k);
-                __m256 v_f  = _mm256_loadu_ps(f_ptr + k);
-                sum256 = _mm256_add_ps(sum256, _mm256_mul_ps(v_in, v_f));
-            }
-            // Horizontal add
-            __m128 lo = _mm256_castps256_ps128(sum256);
-            __m128 hi = _mm256_extractf128_ps(sum256, 1);
-            lo = _mm_add_ps(lo, hi);
-            lo = _mm_hadd_ps(lo, lo);
-            lo = _mm_hadd_ps(lo, lo);
-            acc = _mm_cvtss_f32(lo);
+            acc = resampler_dot_product_avx2(in_ptr, f_ptr);
         } else
 #endif
         {
@@ -241,11 +272,248 @@ std::vector<float> resample_mono(
     return output;
 }
 
+namespace detail {
+
+bool resampler_avx2_available() {
+    return has_avx2();
+}
+
+std::vector<float> resample_mono_with_kernel(
+    const float* input,
+    size_t input_frames,
+    int src_rate_hz,
+    int dst_rate_hz,
+    ResamplerKernel kernel)
+{
+    const bool use_avx2 = kernel == ResamplerKernel::AVX2;
+    if (use_avx2 && !has_avx2()) {
+        return {};
+    }
+    return resample_mono_impl(
+        input, input_frames, src_rate_hz, dst_rate_hz, use_avx2);
+}
+
+} // namespace detail
+
+std::vector<float> resample_mono(
+    const float* input,
+    size_t input_frames,
+    int src_rate_hz,
+    int dst_rate_hz)
+{
+    static const bool use_avx2 = has_avx2();
+    return resample_mono_impl(
+        input, input_frames, src_rate_hz, dst_rate_hz, use_avx2);
+}
+
+StreamingSincResampler::StreamingSincResampler(
+    int src_rate_hz, int dst_rate_hz, size_t channel_count)
+    : channel_count_(channel_count) {
+    if (src_rate_hz <= 0 || dst_rate_hz <= 0 || channel_count == 0) return;
+    const int divisor = std::gcd(src_rate_hz, dst_rate_hz);
+    upsample_factor_ = dst_rate_hz / divisor;
+    downsample_factor_ = src_rate_hz / divisor;
+    if (upsample_factor_ > MAX_POLYPHASE_PHASES) {
+        upsample_factor_ = 0;
+        downsample_factor_ = 0;
+        return;
+    }
+    polyphase_table_ = get_polyphase_table(
+        upsample_factor_, downsample_factor_);
+}
+
+bool StreamingSincResampler::isValid() const {
+    return upsample_factor_ > 0 && downsample_factor_ > 0 &&
+        channel_count_ > 0 && !polyphase_table_.empty();
+}
+
+size_t StreamingSincResampler::recommendedInputFrames(
+    size_t output_frames) const {
+    if (!isValid() || output_frames == 0) return 0;
+    const uint64_t output = static_cast<uint64_t>(output_frames);
+    const uint64_t maximum = std::numeric_limits<uint64_t>::max();
+    if (output > (maximum - (upsample_factor_ - 1)) /
+                     static_cast<uint64_t>(downsample_factor_)) {
+        return std::max<size_t>(output_frames, 33);
+    }
+    uint64_t source_frames =
+        (output * static_cast<uint64_t>(downsample_factor_) +
+         static_cast<uint64_t>(upsample_factor_ - 1)) /
+        static_cast<uint64_t>(upsample_factor_);
+    const uint64_t minimum = std::max<uint64_t>(output, 33);
+    source_frames = std::max<uint64_t>(33, source_frames);
+    source_frames = std::min<uint64_t>(minimum, source_frames);
+    return static_cast<size_t>(source_frames);
+}
+
+std::vector<float> StreamingSincResampler::process(
+    const float* interleaved_input,
+    size_t input_frames,
+    bool end_of_input) {
+    if (!isValid() || finished_ ||
+        (input_frames > 0 && interleaved_input == nullptr)) {
+        return {};
+    }
+    if (input_frames >
+        (std::numeric_limits<size_t>::max)() / channel_count_) {
+        throw std::length_error("Streaming resampler input size overflow");
+    }
+    const size_t input_samples = input_frames * channel_count_;
+    if (input_samples > input_buffer_.max_size() - input_buffer_.size()) {
+        throw std::length_error("Streaming resampler input exceeds limits");
+    }
+    if (input_frames > static_cast<uint64_t>(
+            std::numeric_limits<int64_t>::max()) - total_input_frames_) {
+        throw std::length_error("Streaming resampler frame count overflow");
+    }
+    if (input_samples > 0) {
+        input_buffer_.insert(
+            input_buffer_.end(), interleaved_input,
+            interleaved_input + input_samples);
+    }
+    total_input_frames_ += input_frames;
+    if (end_of_input) finished_ = true;
+
+    uint64_t output_limit = std::numeric_limits<uint64_t>::max();
+    if (end_of_input) {
+        const uint64_t input = total_input_frames_;
+        const uint64_t divisor =
+            static_cast<uint64_t>(downsample_factor_);
+        const uint64_t multiplier =
+            static_cast<uint64_t>(upsample_factor_);
+        const uint64_t quotient = input / divisor;
+        const uint64_t remainder = input % divisor;
+        if (quotient >
+            std::numeric_limits<uint64_t>::max() / multiplier) {
+            throw std::length_error("Streaming resampler output size overflow");
+        }
+        output_limit = quotient * multiplier;
+        const uint64_t remainderProduct = remainder * multiplier;
+        const uint64_t extra = remainderProduct / divisor +
+            (remainderProduct % divisor != 0 ? 1 : 0);
+        if (extra > std::numeric_limits<uint64_t>::max() - output_limit) {
+            throw std::length_error("Streaming resampler output size overflow");
+        }
+        output_limit += extra;
+        if (output_limit > static_cast<uint64_t>(
+                std::numeric_limits<int64_t>::max())) {
+            throw std::length_error("Streaming resampler output size overflow");
+        }
+    }
+
+    std::vector<float> output;
+    for (;;) {
+        if (end_of_input && next_output_frame_ >= output_limit) break;
+        if (next_output_frame_ >
+            std::numeric_limits<uint64_t>::max() /
+                static_cast<uint64_t>(downsample_factor_)) {
+            throw std::length_error("Streaming resampler phase overflow");
+        }
+        const uint64_t numerator =
+            next_output_frame_ *
+            static_cast<uint64_t>(downsample_factor_);
+        const uint64_t center =
+            numerator / static_cast<uint64_t>(upsample_factor_);
+        const int phase = static_cast<int>(
+            numerator % static_cast<uint64_t>(upsample_factor_));
+        if (!end_of_input &&
+            (center > total_input_frames_ ||
+             total_input_frames_ - center <= 32)) {
+            break;
+        }
+        if (next_output_frame_ >= static_cast<uint64_t>(
+                std::numeric_limits<int64_t>::max())) {
+            throw std::length_error("Streaming resampler position overflow");
+        }
+        if (channel_count_ > output.max_size() - output.size()) {
+            throw std::length_error("Streaming resampler output exceeds limits");
+        }
+        const float* filter = polyphase_table_[phase].data();
+        for (size_t channel = 0; channel < channel_count_; ++channel) {
+            float accumulator = 0.0f;
+            for (int tap = 0; tap < NUM_TAPS; ++tap) {
+                const int offset = tap - 31;
+                uint64_t input_frame = 0;
+                bool hasInput = true;
+                if (offset < 0) {
+                    const uint64_t distance =
+                        static_cast<uint64_t>(-offset);
+                    if (center < distance) {
+                        hasInput = false;
+                    } else {
+                        input_frame = center - distance;
+                    }
+                } else {
+                    input_frame = center + static_cast<uint64_t>(offset);
+                }
+                if (!hasInput || input_frame >= total_input_frames_) continue;
+                if (input_frame < buffer_start_frame_) {
+                    throw std::logic_error(
+                        "Streaming resampler discarded required history");
+                }
+                const uint64_t buffer_frame =
+                    input_frame - buffer_start_frame_;
+                if (buffer_frame >
+                    std::numeric_limits<size_t>::max() / channel_count_) {
+                    throw std::length_error(
+                        "Streaming resampler buffer index overflow");
+                }
+                const size_t sample_index =
+                    static_cast<size_t>(buffer_frame) * channel_count_ +
+                    channel;
+                if (sample_index >= input_buffer_.size()) {
+                    throw std::logic_error(
+                        "Streaming resampler input buffer is inconsistent");
+                }
+                accumulator += input_buffer_[sample_index] * filter[tap];
+            }
+            output.push_back(accumulator);
+        }
+        ++next_output_frame_;
+    }
+
+    if (next_output_frame_ >
+        std::numeric_limits<uint64_t>::max() /
+            static_cast<uint64_t>(downsample_factor_)) {
+        throw std::length_error("Streaming resampler phase overflow");
+    }
+    const uint64_t nextNumerator =
+        next_output_frame_ *
+        static_cast<uint64_t>(downsample_factor_);
+    const uint64_t nextCenter =
+        nextNumerator / static_cast<uint64_t>(upsample_factor_);
+    const uint64_t keepFrom = nextCenter > 31 ? nextCenter - 31 : 0;
+    if (keepFrom > buffer_start_frame_) {
+        const uint64_t framesToRemove = std::min<uint64_t>(
+            keepFrom - buffer_start_frame_,
+            input_buffer_.size() / channel_count_);
+        const size_t samplesToRemove =
+            static_cast<size_t>(framesToRemove) * channel_count_;
+        input_buffer_.erase(
+            input_buffer_.begin(),
+            input_buffer_.begin() + static_cast<std::ptrdiff_t>(samplesToRemove));
+        buffer_start_frame_ += framesToRemove;
+    }
+    return output;
+}
+
+void StreamingSincResampler::reset() {
+    total_input_frames_ = 0;
+    next_output_frame_ = 0;
+    buffer_start_frame_ = 0;
+    finished_ = false;
+    input_buffer_.clear();
+}
+
 // ============================================================================
 // Channel conversion helpers
 // ============================================================================
 
 std::vector<float> stereo_to_mono(const float* input, size_t input_frames) {
+    if (input_frames == 0 || input == nullptr) return {};
+    const std::vector<float> sizeLimit;
+    if (input_frames > sizeLimit.max_size()) return {};
+
     std::vector<float> mono(input_frames);
     for (size_t i = 0; i < input_frames; ++i) {
         mono[i] = (input[i * 2] + input[i * 2 + 1]) * 0.5f;
@@ -254,6 +522,10 @@ std::vector<float> stereo_to_mono(const float* input, size_t input_frames) {
 }
 
 std::vector<float> mono_to_stereo(const float* input, size_t input_frames) {
+    if (input_frames == 0 || input == nullptr) return {};
+    const std::vector<float> sizeLimit;
+    if (input_frames > sizeLimit.max_size() / 2) return {};
+
     std::vector<float> stereo(input_frames * 2);
     for (size_t i = 0; i < input_frames; ++i) {
         stereo[i * 2]     = input[i];

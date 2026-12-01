@@ -23,8 +23,8 @@ struct AUDIO_IO_API BwfMetadata {
     std::string originatorReference;
     std::string originationDate; // YYYY-MM-DD
     std::string originationTime; // HH:MM:SS
-    uint64_t timeReference;
-    uint16_t version;
+    uint64_t timeReference = 0;
+    uint16_t version = 0;
     std::string umid; // 64 bytes
     
     bool hasData = false;
@@ -64,9 +64,12 @@ struct AUDIO_IO_API AudioMetadata {
                artist.empty() && 
                album.empty() && 
                genre.empty() &&
+               comment.empty() &&
                year == 0 &&
                trackNumber == 0 &&
                coverArtData.empty() &&
+               coverArtMimeType.empty() &&
+               durationMs == 0 &&
                !bwf.hasData;
     }
 };

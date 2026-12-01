@@ -29,7 +29,10 @@ bool RiffMetadataReader::ChunkHeader::isValid() const {
 
 // Read 32-bit little-endian integer
 static uint32_t readUInt32LE(const uint8_t* data) {
-    return data[0] | (data[1] << 8) | (data[2] << 16) | (data[3] << 24);
+    return static_cast<uint32_t>(data[0])
+        | (static_cast<uint32_t>(data[1]) << 8)
+        | (static_cast<uint32_t>(data[2]) << 16)
+        | (static_cast<uint32_t>(data[3]) << 24);
 }
 
 // Compare chunk ID
@@ -42,7 +45,7 @@ static bool chunkIdEquals(const char* id1, const char* id2) {
 // ===================================================================
 
 bool RiffMetadataReader::parseRiffHeader(const uint8_t* data, size_t dataSize, size_t& offset) {
-    if (dataSize < 12) {
+    if (!data || dataSize < 12) {
         return false;  // Too small for RIFF header
     }
     
@@ -65,9 +68,10 @@ bool RiffMetadataReader::parseRiffHeader(const uint8_t* data, size_t dataSize, s
 
 bool RiffMetadataReader::findChunk(const uint8_t* data, size_t dataSize, 
                                    const char* chunkId, size_t& chunkOffset, uint32_t& chunkSize) {
+    if (!data || !chunkId || dataSize < 12) return false;
     size_t offset = 12;  // Start after RIFF header
     
-    while (offset + 8 <= dataSize) {
+    while (offset <= dataSize && dataSize - offset >= 8) {
         ChunkHeader header;
         std::memcpy(header.id, data + offset, 4);
         header.size = readUInt32LE(data + offset + 4);
@@ -78,11 +82,12 @@ bool RiffMetadataReader::findChunk(const uint8_t* data, size_t dataSize,
             return true;
         }
         
-        // Move to next chunk (chunks are word-aligned)
-        offset += 8 + header.size;
-        if (header.size & 1) {
-            offset++;  // Skip padding byte
-        }
+        const size_t chunkDataOffset = offset + 8;
+        if (header.size > dataSize - chunkDataOffset) return false;
+        const size_t chunkEnd = chunkDataOffset + header.size;
+        const size_t padding = header.size & 1u;
+        if (padding > dataSize - chunkEnd) return false;
+        offset = chunkEnd + padding;
     }
     
     return false;
@@ -108,7 +113,7 @@ std::string RiffMetadataReader::parseInfoString(const uint8_t* data, uint32_t si
 
 void RiffMetadataReader::parseInfoListChunk(const uint8_t* data, size_t dataSize,
                                             size_t offset, uint32_t size, AudioMetadata& metadata) {
-    if (offset + size > dataSize) {
+    if (!data || offset > dataSize || size > dataSize - offset) {
         return;
     }
     
@@ -122,14 +127,14 @@ void RiffMetadataReader::parseInfoListChunk(const uint8_t* data, size_t dataSize
     
     const uint8_t* ptr = listData + 4;
     
-    while (ptr + 8 <= listEnd) {
+    while (ptr <= listEnd && static_cast<size_t>(listEnd - ptr) >= 8) {
         ChunkHeader header;
         std::memcpy(header.id, ptr, 4);
         header.size = readUInt32LE(ptr + 4);
         
         const uint8_t* chunkData = ptr + 8;
         
-        if (chunkData + header.size > listEnd) {
+        if (header.size > static_cast<size_t>(listEnd - chunkData)) {
             break;  // Invalid chunk
         }
         
@@ -169,6 +174,7 @@ void RiffMetadataReader::parseInfoListChunk(const uint8_t* data, size_t dataSize
         // Move to next chunk (word-aligned)
         ptr = chunkData + header.size;
         if (header.size & 1) {
+            if (ptr == listEnd) break;
             ptr++;  // Skip padding byte
         }
     }
@@ -179,6 +185,7 @@ void RiffMetadataReader::parseInfoListChunk(const uint8_t* data, size_t dataSize
 // ===================================================================
 
 std::optional<AudioMetadata> RiffMetadataReader::readFromMemory(const uint8_t* data, size_t dataSize) {
+    if (!data) return std::nullopt;
     size_t offset = 0;
     
     // Parse RIFF header
@@ -194,22 +201,25 @@ std::optional<AudioMetadata> RiffMetadataReader::readFromMemory(const uint8_t* d
     
     // Search for chunks
     offset = 12;
-    while (offset + 8 <= dataSize) {
+    while (offset <= dataSize && dataSize - offset >= 8) {
         ChunkHeader header;
         std::memcpy(header.id, data + offset, 4);
         header.size = readUInt32LE(data + offset + 4);
+        const size_t chunkDataOffset = offset + 8;
+        if (header.size > dataSize - chunkDataOffset) break;
+        const size_t chunkEnd = chunkDataOffset + header.size;
         
         if (chunkIdEquals(header.id, "LIST")) {
             // Check if this is an INFO list
-            const uint8_t* listData = data + offset + 8;
+            const uint8_t* listData = data + chunkDataOffset;
             if (header.size >= 4 && chunkIdEquals(reinterpret_cast<const char*>(listData), "INFO")) {
-                listOffset = offset + 8;
+                listOffset = chunkDataOffset;
                 listSize = header.size;
             }
         } else if (chunkIdEquals(header.id, "bext")) {
             // Parse Broadcast Wave Format chunk
-            if (header.size >= 256 + 32 + 32 + 10 + 8 + 8 + 2 + 64) {
-                const uint8_t* bextData = data + offset + 8;
+            if (header.size >= 602) {
+                const uint8_t* bextData = data + chunkDataOffset;
                 
                 auto readStr = [](const uint8_t* src, size_t maxLen) {
                     size_t len = 0;
@@ -228,17 +238,20 @@ std::optional<AudioMetadata> RiffMetadataReader::readFromMemory(const uint8_t* d
                 metadata.bwf.timeReference = (static_cast<uint64_t>(timeRefHigh) << 32) | timeRefLow;
                 
                 metadata.bwf.version = bextData[346] | (bextData[347] << 8);
-                metadata.bwf.umid = readStr(bextData + 348, 64);
+                metadata.bwf.umid.assign(
+                    reinterpret_cast<const char*>(bextData + 348), 64);
+                while (!metadata.bwf.umid.empty() &&
+                       metadata.bwf.umid.back() == '\0') {
+                    metadata.bwf.umid.pop_back();
+                }
                 
                 metadata.bwf.hasData = true;
             }
         }
         
-        // Move to next chunk
-        offset += 8 + header.size;
-        if (header.size & 1) {
-            offset++;
-        }
+        const size_t padding = header.size & 1u;
+        if (padding > dataSize - chunkEnd) break;
+        offset = chunkEnd + padding;
     }
     
     if (listOffset > 0) {
@@ -266,15 +279,11 @@ std::optional<AudioMetadata> RiffMetadataReader::readFromFile(const std::filesys
     
     const auto& fileData = *fileDataResult;
     
-    // Read only first 64KB (should contain all metadata chunks)
-    constexpr size_t READ_SIZE = 65536;
-    size_t dataSize = (fileData.size() < READ_SIZE) ? fileData.size() : READ_SIZE;
-    
-    if (dataSize < 12) {
+    if (fileData.size() < 12) {
         return std::nullopt;
     }
     
-    return readFromMemory(fileData.data(), dataSize);
+    return readFromMemory(fileData.data(), fileData.size());
 }
 
 } // namespace metadata

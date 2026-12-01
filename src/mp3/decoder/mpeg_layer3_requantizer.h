@@ -96,7 +96,7 @@ static inline void mpeg_layer3_requantize(
 
     if (!g->window_switching || g->block_type != 2) {
         /* Long block */
-        int n_bands = hdr->sample_rate >= 32000 ? 22 : 21;
+        int n_bands = 22;
         for (int sfb = 0; sfb < n_bands; ++sfb) {
             int s0 = mpeg_layer3_sfb_long[sfb_idx][sfb];
             int s1 = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
@@ -109,27 +109,35 @@ static inline void mpeg_layer3_requantize(
         }
     } else {
         /* Short or Mixed block */
-        int mixed_long_sfbs = g->mixed_block ? 8 : 0;
+        int mixed_long_sfbs = g->mixed_block
+            ? (si->n_granules == 2 ? 8 : 6) : 0;
+        int short_sfb_start = g->mixed_block ? 3 : 0;
+        int short_sfb_count = 13;
 
         /* Mixed long part */
         for (int sfb = 0; sfb < mixed_long_sfbs; ++sfb) {
             int s0 = mpeg_layer3_sfb_long[sfb_idx][sfb];
             int s1 = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
+            int pretab = g->preflag
+                ? mpeg_layer3_pretab[sfb]
+                : 0;
             mpeg_layer3_requantize_long_band(ix, xr, s0, s1,
-                global_factor, scalefac[sfb], 0, sfac_step);
+                global_factor, scalefac[sfb], pretab, sfac_step);
         }
 
         /* Short part */
-        for (int sfb = mixed_long_sfbs; sfb < 12; ++sfb) {
+        for (int sfb = short_sfb_start; sfb < short_sfb_count; ++sfb) {
             int band_start = mpeg_layer3_sfb_short[sfb_idx][sfb];
             int band_end = mpeg_layer3_sfb_short[sfb_idx][sfb + 1];
             int band_width = band_end - band_start;
             for (int w = 0; w < 3; ++w) {
                 int s0 = 3 * band_start + w * band_width;
                 int s1 = s0 + band_width;
-                int sf_idx = 21 + sfb * 3 + w;
+                int scale_factor = sfb < 12
+                    ? scalefac[21 + sfb * 3 + w]
+                    : 0;
                 mpeg_layer3_requantize_short_band(ix, xr, s0, s1,
-                    global_factor, scalefac[sf_idx],
+                    global_factor, scale_factor,
                     g->subblock_gain[w], sfac_step);
             }
         }

@@ -1,24 +1,19 @@
 // ============================================================
 // Datei:    mpeg_layer3_quantizer.h
-// Zweck:    Quantisierungs-Doppelschleife (Herzstück des Encoders):
+// Zweck:    MP3-Quantisierung und Rate-Control.
 //
-//   Innere Schleife (Noise-Shaping):
-//     Quantisiere mit aktuellem global_gain + Scalefactoren.
-//     Berechne Rauschen je sfb. Erhöhe gezielte Scalefactoren
-//     wo Rauschen > xmin[sfb], bis alle Bänder unter Schwelle.
-//
-//   Äußere Schleife (Rate-Loop):
-//     Zähle Huffman-Bits. Wenn zu viele → global_gain erhöhen
-//     (Bisektion statt linearer Suche — Größenordnung schneller).
-//
-//   Hinweis: Beide Schleifen bewusst in einer Datei, da die
-//   äußere die innere pro Iteration aufruft (eng verschachtelt).
+//   Der Hauptpfad quantisiert Long-Bloecke mit bandweiser xmin-Toleranz;
+//   Short-Bloecke waehlen Scalefaktoren nach quadratischem Fehler ohne xmin.
+//   Die separate Noise-Shaping-Hilfsfunktion unten hat derzeit keinen
+//   Aufrufer und deckt Short-/Mixed-Bloecke nicht ab.
 // Davor:    mpeg_layer3_mdct_forward.h
 // Danach:   mpeg_layer3_huffman_encoder.h
 // ============================================================
 
 #ifndef MPEG_LAYER3_QUANTIZER_H
 #define MPEG_LAYER3_QUANTIZER_H
+
+#define MPEG_LAYER3_MAX_QUANTIZED_VALUE 8206
 
 #include <math.h>
 #include <float.h>
@@ -28,6 +23,7 @@
 #include "mpeg_layer3_polyphase_analysis_filter.h"
 #include "mpeg_layer3_huffman_encoder.h"
 #include "../include/mpeg_layer3.h"
+#include "../common/mpeg_layer3_frame_header_format.h"
 
 /* ------------------------------------------------------------------ */
 /* Quantization result for one frame                                 */
@@ -409,100 +405,41 @@ static inline int mpeg_layer3_huffman_count_bits(
  *         * scalefac) / 4))                                         */
 /* ------------------------------------------------------------------ */
 
+static inline int mpeg_layer3_quantize_one_with_steps(
+    float xr,
+    float step,
+    float sf_step)
+{
+    float ax = xr < 0.0f ? -xr : xr;
+    float norm = ax / (step * sf_step);
+    if (norm <= 0.0f) return 0;
+    int ix = (int)(powf(norm, 0.75f) + 0.36f);
+    if (ix > MPEG_LAYER3_MAX_QUANTIZED_VALUE)
+        ix = MPEG_LAYER3_MAX_QUANTIZED_VALUE;
+    return (xr < 0.0f) ? -ix : ix;
+}
+
+static inline int mpeg_layer3_quantize_with_pow_3_4(
+    float xr,
+    float xr_pow_3_4,
+    float quantizer_scale)
+{
+    int ix = (int)(xr_pow_3_4 * quantizer_scale + 0.36f);
+    if (ix > MPEG_LAYER3_MAX_QUANTIZED_VALUE)
+        ix = MPEG_LAYER3_MAX_QUANTIZED_VALUE;
+    return xr < 0.0f ? -ix : ix;
+}
+
 static inline int mpeg_layer3_quantize_one(
     float xr,
     int   gain_factor,
     int   scale_factor,
     int   scalefac_scale)
 {
-    float ax = xr < 0.0f ? -xr : xr;
     float step = powf(2.0f, 0.25f * (float)(gain_factor));
     float sf_step = powf(2.0f,
         -0.5f * (float)(scale_factor * (scalefac_scale ? 2 : 1)));
-    float norm = ax / (step * sf_step);
-    if (norm <= 0.0f) return 0;
-    int ix = (int)(powf(norm, 0.75f) + 0.36f);
-    if (ix > 8206) ix = 8206;
-    return (xr < 0.0f) ? -ix : ix;
-}
-
-/* ------------------------------------------------------------------ */
-/* Inner noise-shaping loop for one granule / one channel            */
-/* ------------------------------------------------------------------ */
-
-static inline void mpeg_layer3_quantize_inner_loop(
-    const float *xr,          /* 576 MDCT coefficients               */
-    const float *xmin,        /* 39 masking thresholds               */
-    int          sample_rate,
-    int          global_gain,
-    mpeg_layer3_block_type block_type,
-    int         *out_ix,      /* 576 quantized values (out)           */
-    int         *out_scalefac)/* 39 scalefactors (out)                */
-{
-    int sfb_idx = mpeg_layer3_sfb_index(sample_rate);
-
-    /* Start with zero scalefactors */
-    memset(out_scalefac, 0, 57 * sizeof(int));
-
-    /* Maximum iterations to avoid infinite loops */
-    int max_iter = 64;
-    int converged = 0;
-    int n_bands = 21;
-
-    while (!converged && max_iter-- > 0) {
-        converged = 1;
-
-        for (int sfb = 0; sfb < n_bands; ++sfb) {
-            int s0 = mpeg_layer3_sfb_long[sfb_idx][sfb];
-            int s1 = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
-            float max_mag = 0.0f;
-            for (int i = s0; i < s1; ++i) {
-                float mag = fabsf(xr[i]);
-                if (mag > max_mag) max_mag = mag;
-            }
-
-            if (max_mag > 1.0e-6f) {
-                float target = powf(2.0f, 0.25f * (float)(global_gain - 210));
-                float sf_est = log2f(max_mag / fmaxf(target, 1.0e-6f)) * 2.0f;
-                int sf = (int)lrintf(sf_est);
-                if (sf < 0) sf = 0;
-                if (sf > 15) sf = 15;
-                out_scalefac[sfb] = sf;
-            }
-
-            int gain_shift = out_scalefac[sfb];
-            for (int i = s0; i < s1; ++i)
-                out_ix[i] = mpeg_layer3_quantize_one(
-                    xr[i], global_gain - 210, gain_shift, 0);
-        }
-
-        for (int sfb = 0; sfb < n_bands; ++sfb) {
-            int s0 = mpeg_layer3_sfb_long[sfb_idx][sfb];
-            int s1 = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
-
-            float noise = 0.0f;
-                float threshold = (xmin[sfb] > 0.0f) ? xmin[sfb] : 1.0e-8f;
-            for (int i = s0; i < s1; ++i) {
-                int q = out_ix[i];
-                float magnitude = (float)(q < 0 ? -q : q);
-                float dequant = magnitude == 0.0f ? 0.0f :
-                    (float)(q < 0 ? -1 : 1) *
-                    powf(magnitude, 4.0f / 3.0f) *
-                    powf(2.0f, (float)(global_gain - 210) / 4.0f) *
-                    powf(2.0f, -0.5f * (float)out_scalefac[sfb]);
-                float diff = xr[i] - dequant;
-                noise += diff * diff;
-            }
-
-            if (noise > threshold && out_scalefac[sfb] < 15) {
-                ++out_scalefac[sfb];
-                converged = 0;
-            }
-        }
-    }
-
-    /* TODO: short-block and mixed-block scalefactors (sfb 21-38) */
-    (void)block_type;
+    return mpeg_layer3_quantize_one_with_steps(xr, step, sf_step);
 }
 
 static inline void mpeg_layer3_quantize_long_bands_for_gain(
@@ -517,7 +454,7 @@ static inline void mpeg_layer3_quantize_long_bands_for_gain(
     memset(out_ix, 0, 576 * sizeof(int));
     memset(out_scalefac, 0, 57 * sizeof(int));
 
-    int n_bands = sample_rate >= 32000 ? 22 : 21;
+    int n_bands = 22;
     for (int sfb = 0; sfb < n_bands; ++sfb) {
         int s0 = mpeg_layer3_sfb_long[sfb_idx][sfb];
         int s1 = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
@@ -566,6 +503,8 @@ static inline void mpeg_layer3_quantize_long_bands_for_gain(
 static inline void mpeg_layer3_quantize_outer_loop(
     const float              *xr,
     const float              *xmin,
+    const float              *pow43_table,
+    mpeg_layer3_quantization_error_fn quantization_error,
     int                       sample_rate,
     int                       bit_budget,
     mpeg_layer3_block_type    block_type,
@@ -580,7 +519,8 @@ static inline void mpeg_layer3_quantize_outer_loop(
     int                      *out_count1_table,
     int                      *out_scalefac_scale)
 {
-    if (!xr || !xmin || !out_ix || !out_scalefac || !out_global_gain ||
+    if (!xr || !xmin || !pow43_table || !quantization_error ||
+        !out_ix || !out_scalefac || !out_global_gain ||
         !out_bits_used || !out_big_values || !out_table_select ||
         !out_region0 || !out_region1 || !out_count1_table ||
         !out_scalefac_scale)
@@ -630,19 +570,19 @@ static inline void mpeg_layer3_quantize_outer_loop(
     if (search_end > 255) search_end = 255;
     float best_error = FLT_MAX;
     int best_gain = gain;
+    float spectrum_pow_3_4[576];
+    for (int i = 0; i < 576; ++i)
+        spectrum_pow_3_4[i] = powf(fabsf(xr[i]), 0.75f);
+
     for (int candidate = search_start; candidate <= search_end; ++candidate) {
-        float factor = powf(2.0f, (float)(candidate - 210) / 4.0f);
-        float error = 0.0f;
-        for (int i = 0; i < 576; ++i) {
-            float value = xr[i];
-            int q = mpeg_layer3_quantize_one(value, candidate - 210, 0, 0);
-            int magnitude = q < 0 ? -q : q;
-            float reconstructed = magnitude == 0 ? 0.0f :
-                (float)(q < 0 ? -1 : 1) *
-                powf((float)magnitude, 4.0f / 3.0f) * factor;
-            float difference = value - reconstructed;
-            error += difference * difference;
-        }
+        float quantizer_step = powf(
+            2.0f, 0.25f * (float)(candidate - 210));
+        float quantizer_scale =
+            powf(1.0f / quantizer_step, 0.75f);
+        float error = quantization_error(
+            xr, spectrum_pow_3_4, pow43_table, 576,
+            MPEG_LAYER3_MAX_QUANTIZED_VALUE, quantizer_scale,
+            quantizer_step);
         if (error < best_error) {
             best_error = error;
             best_gain = candidate;
@@ -650,6 +590,7 @@ static inline void mpeg_layer3_quantize_outer_loop(
     }
     gain = best_gain;
     int gain_adjustments = 0;
+    const int rate_control_gain_step = 64;
     int minimum_over_budget_gain = -1;
     int maximum_fit_gain = 256;
     int minimum_unclipped_gain = 0;
@@ -662,11 +603,21 @@ retry_quantization:
 
     int sfb_idx = mpeg_layer3_sfb_index(sample_rate);
 
-    (void)xmin;
-
+    float gain_step = powf(2.0f, 0.25f * (float)(gain - 210));
+    float sf_steps[16];
+    float sf_factors[16];
+    float sf_quantizer_scales[16];
+    for (int sf = 0; sf < 16; ++sf) {
+        sf_steps[sf] = powf(2.0f, -0.5f * (float)sf);
+        sf_factors[sf] = powf(
+            2.0f, 0.25f * (float)(gain - 210) - 0.5f * (float)sf);
+        sf_quantizer_scales[sf] =
+            powf(1.0f / (gain_step * sf_steps[sf]), 0.75f);
+    }
     float ordered[576] = {0};
+    float ordered_pow_3_4[576] = {0};
     if (block_type == MPEG_LAYER3_BLOCK_SHORT) {
-        for (int sfb = 0; sfb < 12; ++sfb) {
+        for (int sfb = 0; sfb < 13; ++sfb) {
             int band_start = mpeg_layer3_sfb_short[sfb_idx][sfb];
             int band_end = mpeg_layer3_sfb_short[sfb_idx][sfb + 1];
             int band_width = band_end - band_start;
@@ -676,12 +627,14 @@ retry_quantization:
                     int line = band_start + k;
                     int subband = line / 6;
                     int in_subband = line % 6;
-                    ordered[destination + k] =
-                        xr[subband * 18 + w * 6 + in_subband];
+                    int source = subband * 18 + w * 6 + in_subband;
+                    ordered[destination + k] = xr[source];
+                    ordered_pow_3_4[destination + k] =
+                        spectrum_pow_3_4[source];
                 }
             }
         }
-        for (int sfb = 0; sfb < 12; ++sfb) {
+        for (int sfb = 0; sfb < 13; ++sfb) {
             int band_start = mpeg_layer3_sfb_short[sfb_idx][sfb];
             int band_end = mpeg_layer3_sfb_short[sfb_idx][sfb + 1];
             int band_width = band_end - band_start;
@@ -690,44 +643,37 @@ retry_quantization:
                 int end = start + band_width;
                 int best_sf = 0;
                 float short_best_error = FLT_MAX;
-                for (int sf = 0; sf <= 15; ++sf) {
-                    float factor = powf(2.0f, 0.25f * (float)(gain - 210)
-                        - 0.5f * (float)sf);
-                    float error = 0.0f;
-                    for (int i = start; i < end; ++i) {
-                        float value = ordered[i];
-                        int q = mpeg_layer3_quantize_one(
-                            value, gain - 210, sf, 0);
-                        int magnitude = q < 0 ? -q : q;
-                        float reconstructed = magnitude == 0 ? 0.0f :
-                            (float)(q < 0 ? -1 : 1) *
-                            powf((float)magnitude, 4.0f / 3.0f) * factor;
-                        float difference = value - reconstructed;
-                        error += difference * difference;
-                    }
+                for (int sf = 0; sf <= (sfb < 12 ? 15 : 0); ++sf) {
+                    float error = quantization_error(
+                        ordered + start, ordered_pow_3_4 + start,
+                        pow43_table, (size_t)(end - start),
+                        MPEG_LAYER3_MAX_QUANTIZED_VALUE,
+                        sf_quantizer_scales[sf], sf_factors[sf]);
                     if (error < short_best_error) {
                         short_best_error = error;
                         best_sf = sf;
                     }
                 }
-                out_scalefac[21 + sfb * 3 + w] = best_sf;
+                if (sfb < 12)
+                    out_scalefac[21 + sfb * 3 + w] = best_sf;
                 for (int i = start; i < end; ++i) {
                     float value = ordered[i];
                     out_ix[i] = fabsf(value) < 1.0e-6f ? 0 :
-                        mpeg_layer3_quantize_one(
-                            value, gain - 210, best_sf, 0);
+                        mpeg_layer3_quantize_with_pow_3_4(
+                            value, ordered_pow_3_4[i],
+                            sf_quantizer_scales[best_sf]);
                 }
             }
         }
     } else {
-        int n_bands = sample_rate >= 32000 ? 22 : 21;
+        int n_bands = 22;
         for (int sfb = 0; sfb < n_bands; ++sfb) {
             int s0 = mpeg_layer3_sfb_long[sfb_idx][sfb];
             int s1 = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
             int best_sf = 0;
             float band_best_error = FLT_MAX;
             float band_threshold = (xmin[sfb] > 0.0f) ? xmin[sfb] : 1.0e-4f;
-            float band_floor = band_threshold;
+            float band_floor = band_threshold * (float)(s1 - s0);
             float band_peak = 0.0f;
             for (int i = s0; i < s1; ++i) {
                 float value = fabsf(xr[i]);
@@ -737,29 +683,16 @@ retry_quantization:
             int min_sf = 0;
             int sf_limit = sfb == 21 ? 0 : 15;
             for (int sf = 0; sf <= sf_limit; ++sf) {
-                float factor = powf(2.0f, 0.25f * (float)(gain - 210)
-                    - 0.5f * (float)sf);
-                float error = 0.0f;
-                for (int i = s0; i < s1; ++i) {
-                    float value = xr[i];
-                    int q = mpeg_layer3_quantize_one(
-                        value, gain - 210, sf, 0);
-                    int magnitude = q < 0 ? -q : q;
-                    float reconstructed = magnitude == 0 ? 0.0f :
-                        (float)(q < 0 ? -1 : 1) *
-                        powf((float)magnitude, 4.0f / 3.0f) * factor;
-                    float difference = value - reconstructed;
-                    error += difference * difference;
+                float error = quantization_error(
+                    xr + s0, spectrum_pow_3_4 + s0, pow43_table,
+                    (size_t)(s1 - s0), MPEG_LAYER3_MAX_QUANTIZED_VALUE,
+                    sf_quantizer_scales[sf], sf_factors[sf]);
+                if (error < band_best_error) {
+                    band_best_error = error;
+                    best_sf = sf;
                 }
-                /* Penalize candidates that violate the band masking floor,
-                 * which keeps the quantizer from collapsing to zero amplitude in
-                 * active bands just because the global gain is coarsely set. */
-                if (error <= band_floor || (band_floor > 0.0f && error < band_best_error)) {
-                    if (error < band_best_error) {
-                        band_best_error = error;
-                        best_sf = sf;
-                    }
-                } else if (sf >= min_sf && error < band_best_error + band_floor) {
+                if (error > band_floor &&
+                    error < band_best_error + band_floor) {
                     band_best_error = error;
                     best_sf = sf;
                 }
@@ -772,8 +705,9 @@ retry_quantization:
                     out_ix[i] = 0;
                     continue;
                 }
-                out_ix[i] = mpeg_layer3_quantize_one(
-                    v, gain - 210, best_sf, 0);
+                out_ix[i] = mpeg_layer3_quantize_with_pow_3_4(
+                    v, spectrum_pow_3_4[i],
+                    sf_quantizer_scales[best_sf]);
             }
         }
     }
@@ -786,11 +720,13 @@ retry_quantization:
                 out_scalefac, compress)) {
             for (int sfb = 0; sfb < 21; ++sfb) {
                 out_scalefac[sfb] /= 2;
+                float sf_step = powf(2.0f,
+                    -0.5f * (float)(out_scalefac[sfb] * 2));
                 int s0 = mpeg_layer3_sfb_long[sfb_idx][sfb];
                 int s1 = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
                 for (int i = s0; i < s1; ++i)
-                    out_ix[i] = mpeg_layer3_quantize_one(
-                        xr[i], gain - 210, out_scalefac[sfb], 1);
+                    out_ix[i] = mpeg_layer3_quantize_one_with_steps(
+                        xr[i], gain_step, sf_step);
             }
             *out_scalefac_scale = 1;
         }
@@ -806,17 +742,20 @@ retry_quantization:
                 int band_width = band_end - band_start;
                 for (int w = 0; w < 3; ++w) {
                     int start = 3 * band_start + w * band_width;
+                    int sf_index = 21 + sfb * 3 + w;
+                    int sf = out_scalefac[sf_index] / 2;
+                    float sf_step =
+                        powf(2.0f, -0.5f * (float)(sf * 2));
                     for (int k = 0; k < band_width; ++k) {
                         int line = band_start + k;
                         int subband = line / 6;
                         int in_subband = line % 6;
                         float value = xr[subband * 18 + w * 6 + in_subband];
-                        out_ix[start + k] = mpeg_layer3_quantize_one(
-                            value, gain - 210,
-                            out_scalefac[21 + sfb * 3 + w] / 2, 1);
+                        out_ix[start + k] =
+                            mpeg_layer3_quantize_one_with_steps(
+                                value, gain_step, sf_step);
                     }
-                    out_scalefac[21 + sfb * 3 + w] =
-                        out_scalefac[21 + sfb * 3 + w] / 2;
+                    out_scalefac[sf_index] = sf;
                 }
             }
             *out_scalefac_scale = 1;
@@ -827,6 +766,8 @@ retry_quantization:
             out_scalefac, 0);
         if (!mpeg_layer3_mpeg1_short_scalefac_compress_fits(
                 out_scalefac, compress, 0)) {
+            float effective_gain_step = powf(
+                2.0f, 0.25f * (float)(effective_gain - 210));
             for (int short_sfb = 0; short_sfb < 12; ++short_sfb) {
                 int short_band_start =
                     mpeg_layer3_sfb_short[sfb_idx][short_sfb];
@@ -838,10 +779,14 @@ retry_quantization:
                     int sf = (out_scalefac[sf_index] + 1) / 2;
                     if (sf > 7) sf = 7;
                     out_scalefac[sf_index] = sf;
+                    float sf_step =
+                        powf(2.0f, -0.5f * (float)(sf * 2));
                     int start = 3 * short_band_start + win * short_band_width;
                     for (int k = 0; k < short_band_width; ++k)
-                        out_ix[start + k] = mpeg_layer3_quantize_one(
-                            ordered[start + k], effective_gain - 210, sf, 1);
+                        out_ix[start + k] =
+                            mpeg_layer3_quantize_one_with_steps(
+                                ordered[start + k],
+                                effective_gain_step, sf_step);
                 }
             }
             *out_scalefac_scale = 1;
@@ -865,20 +810,25 @@ retry_quantization:
                     mpeg_layer3_mpeg1_gain_without_uniform_scalefac(
                         effective_gain, common_scalefac);
                 memset(out_scalefac, 0, 57 * sizeof(out_scalefac[0]));
+                float effective_gain_step = powf(
+                    2.0f, 0.25f * (float)(effective_gain - 210));
                 for (int i = 0; i < 576; ++i)
-                    out_ix[i] = mpeg_layer3_quantize_one(
-                        xr[i], effective_gain - 210, 0, 0);
+                    out_ix[i] = mpeg_layer3_quantize_one_with_steps(
+                        xr[i], effective_gain_step, 1.0f);
                 *out_scalefac_scale = 0;
             } else {
+                float effective_gain_step = powf(
+                    2.0f, 0.25f * (float)(effective_gain - 210));
                 for (int sfb = 0; sfb < 21; ++sfb) {
                     int sf = (out_scalefac[sfb] + 1) / 2;
                     if (sf > 7) sf = 7;
                     out_scalefac[sfb] = sf;
+                    float sf_step = powf(2.0f, -0.5f * (float)(sf * 2));
                     int start = mpeg_layer3_sfb_long[sfb_idx][sfb];
                     int end = mpeg_layer3_sfb_long[sfb_idx][sfb + 1];
                     for (int i = start; i < end; ++i)
-                        out_ix[i] = mpeg_layer3_quantize_one(
-                            xr[i], effective_gain - 210, sf, 1);
+                        out_ix[i] = mpeg_layer3_quantize_one_with_steps(
+                            xr[i], effective_gain_step, sf_step);
                 }
                 *out_scalefac_scale = 1;
             }
@@ -952,7 +902,7 @@ retry_quantization:
                         gain = (maximum_fit_gain +
                                 minimum_over_budget_gain) / 2;
                     } else {
-                        gain += 8;
+                        gain += rate_control_gain_step;
                         if (gain > 255) gain = 255;
                     }
                 } else {
@@ -972,7 +922,8 @@ retry_quantization:
                     goto rate_control_complete;
                 gain = (maximum_fit_gain + lower_gain_bound) / 2;
             } else {
-                int lower_gain = gain > 8 ? gain - 8 : 0;
+                int lower_gain = gain > rate_control_gain_step
+                    ? gain - rate_control_gain_step : 0;
                 if (lower_gain < minimum_unclipped_gain)
                     goto rate_control_complete;
                 gain = lower_gain;
@@ -1027,23 +978,101 @@ static inline void mpeg_layer3_quantize_frame(
     const float (*xmin)[2][39],
     const mpeg_layer3_block_type (*block_types)[2],
     int   n_gr, int n_ch, int sample_rate,
-    int   bitrate_kbps, int reservoir_bits,
+    int   bitrate_kbps, int reservoir_bits, int abr_main_data_budget_bits,
+    int enable_crc,
     mpeg_layer3_rate_mode rate_mode, int vbr_quality,
+    const float *pow43_table,
+    mpeg_layer3_quantization_error_fn quantization_error,
     int  (*out_ix)[2][576],
     int  (*out_scalefac)[2][57],
     mpeg_layer3_frame_quant_result *out)
 {
-    (void)vbr_quality;
-
     memset(out_ix, 0, sizeof(int) * 2 * 2 * 576);
     memset(out_scalefac, 0, sizeof(int) * 2 * 2 * 57);
     memset(out, 0, sizeof(*out));
+
+    /* Coarse spectral flatness gives broadband frames more VBR budget. */
+    double band_energy[32] = {0.0};
+    for (int gr = 0; gr < n_gr; ++gr) {
+        for (int ch = 0; ch < n_ch; ++ch) {
+            for (int i = 0; i < 576; ++i) {
+                const int band = i / 18;
+                const double value = mdct_out[gr][ch][i];
+                band_energy[band] += value * value;
+            }
+        }
+    }
+    double arithmetic_energy = 0.0;
+    double logarithmic_energy = 0.0;
+    for (int band = 0; band < 32; ++band) {
+        arithmetic_energy += band_energy[band];
+        logarithmic_energy += log(band_energy[band] + 1e-20);
+    }
+    arithmetic_energy /= 32.0;
+    const double geometric_energy = exp(logarithmic_energy / 32.0);
+    double spectral_flatness = geometric_energy /
+        (arithmetic_energy + 1e-20);
+    if (spectral_flatness < 0.0) spectral_flatness = 0.0;
+    if (spectral_flatness > 1.0) spectral_flatness = 1.0;
+
+    int active_blocks[2][2] = {{0}};
+    int active_block_count = 0;
+    for (int gr = 0; gr < n_gr; ++gr) {
+        for (int ch = 0; ch < n_ch; ++ch) {
+            float max_magnitude = 0.0f;
+            for (int i = 0; i < 576; ++i) {
+                const float magnitude = fabsf(mdct_out[gr][ch][i]);
+                if (magnitude > max_magnitude)
+                    max_magnitude = magnitude;
+            }
+            if (max_magnitude >= 1e-6f) {
+                active_blocks[gr][ch] = 1;
+                ++active_block_count;
+            }
+        }
+    }
 
     for (int gr = 0; gr < n_gr; ++gr) {
         for (int ch = 0; ch < n_ch; ++ch) {
             int bit_budget;
             if (rate_mode == MPEG_LAYER3_RATE_MODE_VBR) {
-                bit_budget = 4095 * 8;  /* near-unconstrained for VBR */
+                int coefficient = sample_rate < 32000 ? 72 : 144;
+                int bitrate_row = sample_rate >= 32000 ? 0 : 1;
+                int minimum_bitrate = mpeg_layer3_bitrate_table[bitrate_row][1];
+                int side_bytes = sample_rate < 32000
+                    ? (n_ch == 1 ? 9 : 17)
+                    : (n_ch == 1 ? 17 : 32);
+                int overhead_bits =
+                    (4 + (enable_crc ? 2 : 0) + side_bytes) * 8 + 1;
+                int minimum_frame_bits =
+                    coefficient * minimum_bitrate * 1000 / sample_rate * 8;
+                int maximum_frame_bits =
+                    coefficient * bitrate_kbps * 1000 / sample_rate * 8;
+                int minimum_main_bits = minimum_frame_bits - overhead_bits;
+                int maximum_main_bits = maximum_frame_bits - overhead_bits;
+                if (minimum_main_bits < 0) minimum_main_bits = 0;
+                if (maximum_main_bits < minimum_main_bits)
+                    maximum_main_bits = minimum_main_bits;
+                double quality_fraction =
+                    (9.0 - (double)vbr_quality) / 9.0;
+                if (vbr_quality == 9) {
+                    /* Avoid collapsing q9 to the minimum frame bitrate. */
+                    quality_fraction = 0.1;
+                }
+                double complexity_fraction =
+                    0.55 + 0.45 * spectral_flatness;
+                int main_bits = minimum_main_bits +
+                    (int)((maximum_main_bits - minimum_main_bits) *
+                          quality_fraction * complexity_fraction);
+                bit_budget = active_blocks[gr][ch] &&
+                        active_block_count > 0
+                    ? main_bits / active_block_count
+                    : 0;
+            } else if (rate_mode == MPEG_LAYER3_RATE_MODE_ABR) {
+                bit_budget = active_blocks[gr][ch] &&
+                        active_block_count > 0
+                    ? abr_main_data_budget_bits / active_block_count
+                    : 0;
             } else {
                 int coefficient = sample_rate < 32000 ? 72 : 144;
                 int frame_bits = coefficient * bitrate_kbps * 1000 / sample_rate * 8;
@@ -1054,15 +1083,19 @@ static inline void mpeg_layer3_quantize_frame(
                     side_bytes = n_ch == 1 ? 17 : 32;
                 /* frame_bits includes the 4-byte MPEG header; only the
                  * remaining bytes are available to side info and main data. */
-                int main_bits = frame_bits - (4 + side_bytes) * 8 - 1;
+                int main_bits = frame_bits -
+                    (4 + (enable_crc ? 2 : 0) + side_bytes) * 8 - 1;
                 if (main_bits < 0) main_bits = 0;
-                bit_budget = main_bits / (n_gr * n_ch);
-                bit_budget += reservoir_bits / (n_gr * n_ch);
+                bit_budget = active_blocks[gr][ch] &&
+                        active_block_count > 0
+                    ? (main_bits + reservoir_bits) / active_block_count
+                    : 0;
             }
             int gain, bits, big_values, table_select[3], region0, region1, count1;
             int scalefac_scale;
             mpeg_layer3_quantize_outer_loop(
-                mdct_out[gr][ch], xmin[gr][ch],
+                mdct_out[gr][ch], xmin[gr][ch], pow43_table,
+                quantization_error,
                 sample_rate,
                 bit_budget,
                 block_types[gr][ch],

@@ -1398,7 +1398,8 @@ Expected<uint32_t, FlacError> readOggFlacFrameBlockSize(
 }
 
 Expected<std::vector<uint8_t>, FlacError> demuxOggFlac(
-    std::span<const uint8_t> oggBytes) try {
+    std::span<const uint8_t> oggBytes,
+    uint64_t* totalSampleCount = nullptr) try {
     std::vector<uint8_t> nativeBytes;
     std::vector<std::vector<uint8_t>> metadataPackets;
     std::vector<uint8_t> partialPacket;
@@ -1629,6 +1630,7 @@ Expected<std::vector<uint8_t>, FlacError> demuxOggFlac(
         && parsedNative.value().streamInfo.totalSamples != totalAudioSamples) {
         return makeUnexpected(error("Ogg-FLAC sample count disagrees with STREAMINFO"));
     }
+    if (totalSampleCount) *totalSampleCount = totalAudioSamples;
     return nativeBytes;
 } catch (const std::bad_alloc&) {
     return makeUnexpected(error("Insufficient memory while demuxing Ogg-FLAC"));
@@ -2270,21 +2272,40 @@ BitWriter makeConstantSubframe(int64_t sample, unsigned bitDepth) {
     return writer;
 }
 
+bool calculateVerbatimSubframeBits(
+    size_t sampleCount, unsigned bitDepth, uint64_t& bitCount) {
+    if (bitDepth == 0) return false;
+    const uint64_t count = static_cast<uint64_t>(sampleCount);
+    const uint64_t maximum = std::numeric_limits<uint64_t>::max();
+    if (count > (maximum - 8) / bitDepth) return false;
+    bitCount = 8 + count * bitDepth;
+    return true;
+}
+
 std::optional<BitWriter> makeFixedSubframe(const std::vector<int64_t>& samples,
                                            unsigned bitDepth, unsigned order) {
+    if (order > samples.size()) return std::nullopt;
+    uint64_t verbatimBits = 0;
+    if (!calculateVerbatimSubframeBits(
+            samples.size(), bitDepth, verbatimBits)) {
+        return std::nullopt;
+    }
+
     std::vector<int64_t> residuals;
     residuals.reserve(samples.size() - order);
     for (size_t i = order; i < samples.size(); ++i) {
         residuals.push_back(samples[i] - fixedPrediction(samples, i, order));
     }
     auto rice = chooseRiceEncoding(residuals, samples.size(), order);
-    if (!rice || rice->bitCost + 8 + order * bitDepth
-            > 8 + samples.size() * bitDepth) {
+    const uint64_t fixedBits =
+        8 + static_cast<uint64_t>(order) * bitDepth;
+    if (!rice || rice->bitCost > verbatimBits ||
+        fixedBits > verbatimBits - rice->bitCost) {
         return std::nullopt;
     }
 
     BitWriter writer;
-    writer.write((8 + order) << 1, 8);
+    writer.write((uint64_t{8} + order) << 1, 8);
     for (unsigned i = 0; i < order; ++i) writer.write(
         static_cast<uint64_t>(samples[i]), bitDepth);
     writeRiceEncoding(writer, residuals, *rice);
@@ -2380,6 +2401,11 @@ std::optional<BitWriter> makeLpcSubframe(
     }
     if (!representable) return std::nullopt;
 
+    uint64_t verbatimBits = 0;
+    if (!calculateVerbatimSubframeBits(
+            samples.size(), bitDepth, verbatimBits)) {
+        return std::nullopt;
+    }
     residuals.clear();
     for (size_t i = order; i < samples.size(); ++i) {
         int64_t prediction = 0;
@@ -2391,12 +2417,13 @@ std::optional<BitWriter> makeLpcSubframe(
     auto rice = chooseRiceEncoding(residuals, samples.size(), order);
     const uint64_t fixedBits = 8 + static_cast<uint64_t>(order) * bitDepth
         + 4 + 5 + static_cast<uint64_t>(order) * precision;
-    if (!rice || rice->bitCost + fixedBits > 8 + samples.size() * bitDepth) {
+    if (!rice || rice->bitCost > verbatimBits ||
+        fixedBits > verbatimBits - rice->bitCost) {
         return std::nullopt;
     }
 
     BitWriter writer;
-    writer.write((31 + order) << 1, 8);
+    writer.write((uint64_t{31} + order) << 1, 8);
     for (unsigned i = 0; i < order; ++i) {
         writer.write(static_cast<uint64_t>(samples[i]), bitDepth);
     }
@@ -2411,7 +2438,10 @@ std::optional<BitWriter> makeLpcSubframe(
 
 uint64_t estimateSubframeBits(const std::vector<int64_t>& samples,
                               unsigned bitDepth) {
-    uint64_t best = 8 + static_cast<uint64_t>(samples.size()) * bitDepth;
+    uint64_t best = 0;
+    if (!calculateVerbatimSubframeBits(samples.size(), bitDepth, best)) {
+        return std::numeric_limits<uint64_t>::max();
+    }
     if (std::all_of(samples.begin(), samples.end(), [&](int64_t sample) {
             return sample == samples.front();
         })) {
@@ -3414,9 +3444,15 @@ Expected<FlacMetadata, FlacError> FlacCodec::readMetadata(
 Expected<FlacFormat, FlacError> FlacCodec::readFormat(
     std::span<const uint8_t> flacBytes) const try {
     if (hasOggCapturePattern(flacBytes)) {
-        auto nativeBytes = demuxOggFlac(flacBytes);
+        uint64_t totalSamples = 0;
+        auto nativeBytes = demuxOggFlac(flacBytes, &totalSamples);
         if (!nativeBytes) return makeUnexpected(nativeBytes.error());
-        return readFormat(std::span<const uint8_t>(nativeBytes.value()));
+        auto format = readFormat(std::span<const uint8_t>(nativeBytes.value()));
+        if (!format) return makeUnexpected(format.error());
+        if (format->totalSampleFrames == 0) {
+            format->totalSampleFrames = totalSamples;
+        }
+        return format;
     }
     auto parsed = parseMetadata(flacBytes, false);
     if (!parsed) return makeUnexpected(parsed.error());

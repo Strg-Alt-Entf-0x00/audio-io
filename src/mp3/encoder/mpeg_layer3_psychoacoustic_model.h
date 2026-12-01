@@ -1,17 +1,16 @@
 // ============================================================
 // Datei:    mpeg_layer3_psychoacoustic_model.h
-// Zweck:    Psychoakustisches Modell Klasse-II (eigenständig
-//           hergeleitet). Berechnet xmin[sfb] — die maximal
-//           erlaubte Quantisierungsverzerrung pro Scalefactor-Band.
+// Zweck:    Provisorische, spektral bandabhaengige xmin-Heuristik.
 //
-//   Pipeline:
-//   1. 1024-Punkt-FFT (Hann-gefenstert) auf originalem PCM
-//   2. Tonalitäts-/Rauschklassifizierung je Frequenzlinie
-//      (Unpredictability-Maß über Phasen- und Amplitudenvorhersage)
-//   3. Spreading-Funktion (bark-skaliert)
-//   4. Absolute Hörschwelle (ATH)
-//   5. Vor-/Nachverdeckung (temporal masking)
-//   → xmin[sfb] = min(masking_threshold[sfb])
+//   Implementiert:
+//   1. 1024-Punkt-Hann-FFT mit Nullauffuellung auf 1024 PCM-Werte
+//   2. Energie je langem Scalefactor-Band
+//   3. Vereinfachter ATH-Term und signalabhaengiger Energie-Floor
+//
+//   Dies implementiert weder Tonalitaetsklassifizierung noch Bark-Spreading
+//   oder zeitliche Maskierung. Die ATH-/PCM-Skalierung ist nicht kalibriert;
+//   xmin ist daher keine validierte Masking-Garantie. prev_phase/prev_amp
+//   bleiben derzeit ungenutzt.
 //
 // Davor:    mpeg_layer3_transient_detector.h
 // Danach:   mpeg_layer3_stereo_mode_selector.h
@@ -116,9 +115,8 @@ static inline void mpeg_layer3_psycho_fft(
  * pcm_buf          — circular PCM buffer
  * pcm_read_pos     — start of current granule in pcm_buf
  * sample_rate      — Hz
- * prev_phase[1024] — FFT phases from previous two blocks (updated)
- * prev_amp[1024]   — FFT amplitudes from previous two blocks (updated)
- * out_xmin[39]     — output: masking thresholds per sfb
+ * prev_phase/prev_amp — legacy state parameters, currently unused
+ * out_xmin[39]        — heuristic thresholds per sfb
  */
 static inline void mpeg_layer3_psychoacoustic_compute(
     const float *pcm_buf,
@@ -128,13 +126,11 @@ static inline void mpeg_layer3_psychoacoustic_compute(
     float       *prev_amp,      /* 1024 floats, in/out */
     float       *out_xmin)      /* 39 floats out       */
 {
-    /* The previous implementation collapsed to a near-zero threshold floor,
-     * which let the quantizer treat quiet and active bands alike. A practical
-     * release-quality floor must be tied to the actual SFB energy and the
-     * absolute hearing threshold (ATH), not a global RMS placeholder.
-     *
-     * This approximation keeps the thresholds above zero while preserving a
-     * band-dependent masking floor that responds to spectral energy.
+    /* This provisional heuristic combines per-band spectral energy with an
+     * ATH-derived term. The ATH and normalized PCM energy are not calibrated
+     * to a common physical scale, so these values are not validated masking
+     * thresholds and must not be treated as a release-quality psychoacoustic
+     * model.
      */
     int sfb_idx = mpeg_layer3_sfb_index(sample_rate);
     if (sfb_idx < 0) sfb_idx = 0;
@@ -160,11 +156,9 @@ static inline void mpeg_layer3_psychoacoustic_compute(
             energy += re * re + im * im;
         }
 
-        /* Estimate an ATH-like floor for this SFB and blend it with the filtered
-         * band energy. The multiplier is intentionally conservative so the
-         * quantizer is not free to collapse active bands. */
-        /* The FFT is unnormalised. Convert its magnitude back to PCM scale
-         * before deriving a band-energy masking threshold. */
+        /* Blend an ATH-like term with this band's spectral energy. */
+        /* The FFT is unnormalised. Scale its magnitude before deriving the
+         * heuristic band threshold. */
         double band_rms = (bin1 > bin0)
             ? sqrt(energy / (double)(bin1 - bin0)) / 1024.0
             : 0.0;

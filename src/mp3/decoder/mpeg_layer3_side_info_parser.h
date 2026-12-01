@@ -99,9 +99,11 @@ static inline void mpeg_layer3_side_info_parse(
                 for (int w = 0; w < 3; ++w)
                     g->subblock_gain[w] = mpeg_layer3_bit_reader_read(r, 3);
 
-                /* Region counts are implicit for window_switching */
-                g->region0_count = (g->block_type == 2) ? 8 : 7;
-                g->region1_count = 20 - g->region0_count;
+                /* Switched blocks have two Huffman regions; region 1
+                 * extends through the remaining scalefactor bands. */
+                g->region0_count = (g->block_type == 2 && !g->mixed_block)
+                    ? 8 : 7;
+                g->region1_count = 36;
             } else {
                 g->block_type  = 0;  /* long block */
                 g->mixed_block = 0;
@@ -115,7 +117,8 @@ static inline void mpeg_layer3_side_info_parse(
 
             g->preflag = (hdr->mpeg_version == MPEG_VERSION_1)
                 ? mpeg_layer3_bit_reader_read1(r)
-                : (g->scalefac_compress >= 500);
+                : ((hdr->intensity_stereo && ch == 1)
+                    ? 0 : (g->scalefac_compress >= 500));
             g->scalefac_scale   = mpeg_layer3_bit_reader_read1(r);
             g->count1table_select = mpeg_layer3_bit_reader_read1(r);
         }

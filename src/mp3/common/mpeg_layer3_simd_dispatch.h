@@ -37,6 +37,10 @@ typedef void (*mpeg_layer3_filterbank_fn)(
     const float *restrict in,
     float       *restrict out);
 
+typedef void (*mpeg_layer3_synthesis_head_fn)(
+    const float *restrict in,
+    float       *restrict out);
+
 /*
  * 36-point IMDCT kernel (long block):
  *   in[18] → out[36]
@@ -63,6 +67,15 @@ typedef void (*mpeg_layer3_pow34_fn)(
     float       *restrict out,
     size_t                n);
 
+typedef float (*mpeg_layer3_quantization_error_fn)(
+    const float *restrict values,
+    const float *restrict values_pow_3_4,
+    const float *restrict pow_4_3_table,
+    size_t                count,
+    int                   max_quantized_value,
+    float                 quantizer_scale,
+    float                 reconstruction_factor);
+
 /* ------------------------------------------------------------------ */
 /* Dispatch table                                                     */
 /* ------------------------------------------------------------------ */
@@ -71,16 +84,19 @@ typedef struct {
     mpeg_layer3_simd_level level;
     mpeg_layer3_filterbank_fn analysis_filterbank;
     mpeg_layer3_filterbank_fn synthesis_filterbank;
+    mpeg_layer3_synthesis_head_fn synthesis_head;
     mpeg_layer3_imdct36_fn    imdct36;
     mpeg_layer3_imdct12_fn    imdct12;
     mpeg_layer3_pow34_fn      pow34;
+    mpeg_layer3_quantization_error_fn quantization_error;
 } mpeg_layer3_simd_table;
 
 /* ------------------------------------------------------------------ */
 /* CPUID helpers (x86 only)                                           */
 /* ------------------------------------------------------------------ */
 
-#if defined(_MSC_VER)
+#if !defined(MPEG_LAYER3_TEST_FORCE_PORTABLE_DISPATCH) && \
+    defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
 #  include <intrin.h>
 static inline void mpeg_layer3_cpuid(int leaf, int regs[4]) {
     __cpuid(regs, leaf);
@@ -88,7 +104,9 @@ static inline void mpeg_layer3_cpuid(int leaf, int regs[4]) {
 static inline void mpeg_layer3_cpuidex(int leaf, int sub, int regs[4]) {
     __cpuidex(regs, leaf, sub);
 }
-#elif defined(__GNUC__) || defined(__clang__)
+#elif !defined(MPEG_LAYER3_TEST_FORCE_PORTABLE_DISPATCH) && \
+      (defined(__GNUC__) || defined(__clang__)) && \
+      (defined(__i386__) || defined(__x86_64__))
 #  include <cpuid.h>
 static inline void mpeg_layer3_cpuid(int leaf, int regs[4]) {
     __cpuid(leaf, regs[0], regs[1], regs[2], regs[3]);
@@ -106,23 +124,49 @@ static inline void mpeg_layer3_cpuidex(int leaf, int sub, int regs[4]) {
 }
 #endif
 
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+static inline uint64_t mpeg_layer3_read_xcr0(void) {
+    return _xgetbv(0);
+}
+#elif (defined(__GNUC__) || defined(__clang__)) && \
+      (defined(__i386__) || defined(__x86_64__))
+static inline uint64_t mpeg_layer3_read_xcr0(void) {
+    uint32_t eax, edx;
+    __asm__ volatile ("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    return ((uint64_t)edx << 32) | eax;
+}
+#else
+static inline uint64_t mpeg_layer3_read_xcr0(void) {
+    return 0;
+}
+#endif
+
 /* Returns the highest supported SIMD level on the current CPU. */
 static inline mpeg_layer3_simd_level mpeg_layer3_detect_simd(void) {
     int regs[4] = {0};
 
-    /* Check SSE2 (ECX bit 26 of CPUID leaf 1) — guaranteed on all x86-64 */
+    mpeg_layer3_cpuid(0, regs);
+    int max_basic_leaf = regs[0];
+    if (max_basic_leaf < 1) return MPEG_LAYER3_SIMD_SCALAR;
+
+    /* Check SSE2 (EDX bit 26 of CPUID leaf 1) — guaranteed on all x86-64 */
     mpeg_layer3_cpuid(1, regs);
     int has_sse2 = (regs[3] >> 26) & 1;
     if (!has_sse2) return MPEG_LAYER3_SIMD_SCALAR;
 
-    /* Check AVX2 (EBX bit 5 of CPUID leaf 7 sub-leaf 0) */
+    int has_osxsave = (regs[2] >> 27) & 1;
+    int has_avx = (regs[2] >> 28) & 1;
+    int has_fma = (regs[2] >> 12) & 1;
+    if (!has_osxsave || !has_avx || max_basic_leaf < 7)
+        return MPEG_LAYER3_SIMD_SSE2;
+
+    /* AVX state must be enabled by the OS before YMM instructions are safe. */
+    if ((mpeg_layer3_read_xcr0() & 0x6) != 0x6)
+        return MPEG_LAYER3_SIMD_SSE2;
+
+    /* Check AVX2 (EBX bit 5 of CPUID leaf 7 sub-leaf 0). */
     mpeg_layer3_cpuidex(7, 0, regs);
     int has_avx2 = (regs[1] >> 5) & 1;
-
-    /* Check FMA (ECX bit 12 of CPUID leaf 1) */
-    mpeg_layer3_cpuid(1, regs);
-    int has_fma  = (regs[2] >> 12) & 1;
-
     if (has_avx2 && has_fma) return MPEG_LAYER3_SIMD_AVX2_FMA;
     return MPEG_LAYER3_SIMD_SSE2;
 }
@@ -149,29 +193,41 @@ static inline void mpeg_layer3_simd_table_init(
     else
         level = (mpeg_layer3_simd_level)simd_override;
 
+    if (level == MPEG_LAYER3_SIMD_AVX2_FMA &&
+        !MPEG_LAYER3_HAS_AVX2_FMA)
+        level = MPEG_LAYER3_SIMD_SSE2;
+    if (level == MPEG_LAYER3_SIMD_SSE2 && !MPEG_LAYER3_HAS_SSE2)
+        level = MPEG_LAYER3_SIMD_SCALAR;
+
     t->level = level;
 
     switch (level) {
         case MPEG_LAYER3_SIMD_AVX2_FMA:
             t->analysis_filterbank  = mpeg_layer3_avx2_analysis_filterbank;
-            t->synthesis_filterbank = mpeg_layer3_avx2_synthesis_filterbank;
-            t->imdct36              = mpeg_layer3_avx2_imdct36;
-            t->imdct12              = mpeg_layer3_avx2_imdct12;
-            t->pow34                = mpeg_layer3_avx2_pow34;
+            t->synthesis_filterbank = mpeg_layer3_scalar_synthesis_filterbank;
+            t->synthesis_head       = mpeg_layer3_avx2_synthesis_head;
+            t->imdct36              = mpeg_layer3_scalar_imdct36;
+            t->imdct12              = mpeg_layer3_scalar_imdct12;
+            t->pow34                = mpeg_layer3_scalar_pow34;
+            t->quantization_error  = mpeg_layer3_avx2_quantization_error;
             break;
         case MPEG_LAYER3_SIMD_SSE2:
             t->analysis_filterbank  = mpeg_layer3_sse2_analysis_filterbank;
-            t->synthesis_filterbank = mpeg_layer3_sse2_synthesis_filterbank;
-            t->imdct36              = mpeg_layer3_sse2_imdct36;
-            t->imdct12              = mpeg_layer3_sse2_imdct12;
+            t->synthesis_filterbank = mpeg_layer3_scalar_synthesis_filterbank;
+            t->synthesis_head       = mpeg_layer3_sse2_synthesis_head;
+            t->imdct36              = mpeg_layer3_scalar_imdct36;
+            t->imdct12              = mpeg_layer3_scalar_imdct12;
             t->pow34                = mpeg_layer3_sse2_pow34;
+            t->quantization_error  = mpeg_layer3_scalar_quantization_error;
             break;
         default:
             t->analysis_filterbank  = mpeg_layer3_scalar_analysis_filterbank;
             t->synthesis_filterbank = mpeg_layer3_scalar_synthesis_filterbank;
+            t->synthesis_head       = mpeg_layer3_scalar_synthesis_head;
             t->imdct36              = mpeg_layer3_scalar_imdct36;
             t->imdct12              = mpeg_layer3_scalar_imdct12;
             t->pow34                = mpeg_layer3_scalar_pow34;
+            t->quantization_error  = mpeg_layer3_scalar_quantization_error;
             break;
     }
 }

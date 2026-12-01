@@ -8,8 +8,10 @@
 #include "audio_io/audio_format.h"
 #include "audio_io/audio_reader.h"
 #include "audio_io/expected.h"
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <vector>
 
 namespace audio_io {
 namespace wave {
@@ -68,7 +70,7 @@ public:
     WaveDecoder() = default;
     ~WaveDecoder() = default;
     
-    // Chunk parsing (made public and static for streaming)
+    // Locate a RIFF chunk in an in-memory WAVE file.
     static bool findChunk(const uint8_t* fileData, size_t fileSize, 
                    const char* chunkId, size_t* offsetOut, size_t* sizeOut);
     
@@ -77,6 +79,12 @@ public:
     
     // Read only format information (fast)
     Expected<AudioFormat, AudioError> readFormat(const std::filesystem::path& filePath);
+
+    // Convert a WAV data chunk into interleaved normalized float samples.
+    Expected<std::vector<float>, AudioError> decodeSampleData(
+        const uint8_t* sampleData,
+        size_t sampleDataSize,
+        const AudioFormat& format);
     
 private:
     // File reading

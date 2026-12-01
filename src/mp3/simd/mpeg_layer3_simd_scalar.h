@@ -32,6 +32,10 @@
 /*   der 16 Zeilen zu einem 32-Vektor, akkumulieren.                 */
 /* ------------------------------------------------------------------ */
 
+static inline void mpeg_layer3_scalar_analysis_from_polyphase(
+    const float *restrict polyphase,
+    float       *restrict out);
+
 static inline void mpeg_layer3_scalar_analysis_filterbank(
     const float *restrict in,   /* 544 floats: 512 history + 32 new */
     float       *restrict out)  /* 32 subband values                */
@@ -47,6 +51,13 @@ static inline void mpeg_layer3_scalar_analysis_filterbank(
         polyphase[phase] = sum;
     }
 
+    mpeg_layer3_scalar_analysis_from_polyphase(polyphase, out);
+}
+
+static inline void mpeg_layer3_scalar_analysis_from_polyphase(
+    const float *restrict polyphase,
+    float       *restrict out)
+{
     /* Matrix the 64 phases into 32 subbands. */
     for (int band = 0; band < 32; ++band) {
         double sum = 0.0;
@@ -84,6 +95,21 @@ static inline void mpeg_layer3_scalar_synthesis_filterbank(
     }
 }
 
+static inline void mpeg_layer3_scalar_synthesis_head(
+    const float *restrict in,
+    float       *restrict out)
+{
+    for (int sample = 0; sample < 64; ++sample) {
+        double sum = 0.0;
+        for (int band = 0; band < 32; ++band) {
+            double angle = M_PI * (16.0 + sample) *
+                (2.0 * band + 1.0) / 64.0;
+            sum += (double)in[band] * cos(angle);
+        }
+        out[sample] = (float)sum;
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* 36-point IMDCT (scalar reference)                                 */
 /*                                                                    */
@@ -98,11 +124,7 @@ static inline void mpeg_layer3_scalar_imdct36(
     const float *restrict in,   /* 18 frequency-domain samples  */
     float       *restrict out)  /* 36 time-domain samples        */
 {
-    /* TODO: implement fast 36-point IMDCT via Loeffler/Lee butterflies.
-     *       Reference: Loeffler, Ligtenberg, Moschytz (1989).
-     */
-        /* Reference implementation.  Replace with a butterfly kernel only
-         * after this path has become the numerical golden reference. */
+    /* Scalar reference implementation for differential decoder testing. */
         for (int n = 0; n < 36; ++n) {
             double sum = 0.0;
             for (int k = 0; k < 18; ++k)
@@ -124,8 +146,7 @@ static inline void mpeg_layer3_scalar_imdct12(
     const float *restrict in,   /* 6 frequency-domain samples   */
     float       *restrict out)  /* 12 time-domain samples        */
 {
-    /* TODO: implement 12-point IMDCT for short blocks. */
-    (void)in;
+    /* Scalar reference implementation for differential decoder testing. */
         for (int n = 0; n < 12; ++n) {
             double sum = 0.0;
             for (int k = 0; k < 6; ++k)
@@ -155,6 +176,30 @@ static inline void mpeg_layer3_scalar_pow34(
         float ax  = x < 0.0f ? -x : x;
         out[i]    = (x < 0.0f ? -1.0f : 1.0f) * powf(ax, 0.75f);
     }
+}
+
+static inline float mpeg_layer3_scalar_quantization_error(
+    const float *restrict values,
+    const float *restrict values_pow_3_4,
+    const float *restrict pow_4_3_table,
+    size_t count,
+    int max_quantized_value,
+    float quantizer_scale,
+    float reconstruction_factor)
+{
+    float error = 0.0f;
+    for (size_t i = 0; i < count; ++i) {
+        int magnitude = (int)(
+            values_pow_3_4[i] * quantizer_scale + 0.36f);
+        if (magnitude > max_quantized_value)
+            magnitude = max_quantized_value;
+        const float sign = values[i] < 0.0f ? -1.0f : 1.0f;
+        const float reconstructed = magnitude == 0 ? 0.0f :
+            sign * pow_4_3_table[magnitude] * reconstruction_factor;
+        const float difference = values[i] - reconstructed;
+        error += difference * difference;
+    }
+    return error;
 }
 
 #endif /* MPEG_LAYER3_SIMD_SCALAR_H */

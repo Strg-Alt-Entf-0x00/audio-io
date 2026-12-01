@@ -19,16 +19,13 @@
  * Reorder short-block samples for one granule/channel.
  * Only called when block_type == 2 (short blocks).
  *
- * Input layout (subband-interleaved):
- *   [sfb_short[0]..sfb_short[1]-1] contains samples for window 0, band 0,
- *   then window 1, band 0, then window 2, band 0, then window 0, band 1, ...
+ * Input layout is scalefactor-band-major, with the three windows grouped
+ * inside each short band.
  *
- * Output layout (window-contiguous):
- *   [0..191]   window 0
- *   [192..383] window 1
- *   [384..575] window 2
+ * Output layout is subband-major. Each subband has 18 values: 6 samples for
+ * window 0, followed by 6 for window 1 and 6 for window 2.
  *
- * For mixed blocks, the first 2×18 long-block samples are left untouched.
+ * Mixed blocks keep the first 2×18 long-block samples untouched.
  */
 
 static inline void mpeg_layer3_short_block_reorder(
@@ -41,18 +38,13 @@ static inline void mpeg_layer3_short_block_reorder(
     const mpeg_layer3_granule_side_info *g = &si->gr[gr][ch];
     if (!g->window_switching || g->block_type != 2) return;  /* only short/mixed */
 
+    int sfb_idx = mpeg_layer3_sfb_index(hdr->sample_rate);
+    if (sfb_idx < 0) return;
     float tmp[576];
     memcpy(tmp, xr, 576 * sizeof(float));
-
-    /* The Huffman stream is grouped by scalefactor band and window. Move
-     * that sfb-major layout back to the subband-interleaved layout consumed
-     * by the 18-line IMDCT loop. Pure short blocks are handled here; mixed
-     * blocks retain their long prefix until their dedicated mapping exists.
-     */
-    if (g->mixed_block) return;
-
-    int sfb_idx = mpeg_layer3_sfb_index(hdr->sample_rate);
-    for (int sfb = 0; sfb < 12; ++sfb) {
+    int short_sfb_start = g->mixed_block ? 3 : 0;
+    int short_sfb_count = 13;
+    for (int sfb = short_sfb_start; sfb < short_sfb_count; ++sfb) {
         int band_start = mpeg_layer3_sfb_short[sfb_idx][sfb];
         int band_end = mpeg_layer3_sfb_short[sfb_idx][sfb + 1];
         int band_width = band_end - band_start;

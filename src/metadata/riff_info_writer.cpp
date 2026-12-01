@@ -2,11 +2,78 @@
 // Part of audio-io-1.0.0
 
 #include "riff_info_writer.h"
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <string>
 
 namespace audio_io {
 namespace metadata {
+
+namespace {
+
+uint32_t readUint32LE(const uint8_t* data) {
+    return static_cast<uint32_t>(data[0])
+        | (static_cast<uint32_t>(data[1]) << 8)
+        | (static_cast<uint32_t>(data[2]) << 16)
+        | (static_cast<uint32_t>(data[3]) << 24);
+}
+
+bool findDataChunk(
+    const std::vector<uint8_t>& wav,
+    size_t& dataHeaderOffset,
+    size_t& dataEnd,
+    uint32_t& dataSize,
+    uint32_t& riffSize)
+{
+    if (wav.size() < 12 ||
+        std::memcmp(wav.data(), "RIFF", 4) != 0 ||
+        std::memcmp(wav.data() + 8, "WAVE", 4) != 0) {
+        return false;
+    }
+
+    riffSize = readUint32LE(wav.data() + 4);
+    if (riffSize < 4 || riffSize > wav.size() - 8 ||
+        static_cast<size_t>(riffSize) + 8 != wav.size()) {
+        return false;
+    }
+
+    const size_t riffEnd = static_cast<size_t>(riffSize) + 8;
+    size_t offset = 12;
+    while (offset <= riffEnd && riffEnd - offset >= 8) {
+        const uint32_t chunkSize = readUint32LE(wav.data() + offset + 4);
+        const size_t chunkDataOffset = offset + 8;
+        if (static_cast<size_t>(chunkSize) > riffEnd - chunkDataOffset) {
+            return false;
+        }
+        const size_t chunkEnd = chunkDataOffset + chunkSize;
+
+        if (std::memcmp(wav.data() + offset, "data", 4) == 0) {
+            dataHeaderOffset = offset;
+            dataEnd = chunkEnd;
+            dataSize = chunkSize;
+            return true;
+        }
+
+        const size_t padding = chunkSize & 1u;
+        if (padding > riffEnd - chunkEnd) {
+            return false;
+        }
+        offset = chunkEnd + padding;
+    }
+    return false;
+}
+
+void copyFixedField(
+    uint8_t* destination,
+    size_t width,
+    const std::string& value)
+{
+    const size_t count = (std::min)(width, value.size());
+    if (count != 0) std::memcpy(destination, value.data(), count);
+}
+
+} // namespace
 
 // ============================================================================
 // Private helpers
@@ -17,6 +84,32 @@ void RiffInfoWriter::writeUint32LE(std::vector<uint8_t>& buf, uint32_t value) {
     buf.push_back(static_cast<uint8_t>((value >> 8)  & 0xFF));
     buf.push_back(static_cast<uint8_t>((value >> 16) & 0xFF));
     buf.push_back(static_cast<uint8_t>((value >> 24) & 0xFF));
+}
+
+void RiffInfoWriter::writeBextChunk(
+    std::vector<uint8_t>& buf,
+    const BwfMetadata& metadata)
+{
+    constexpr uint32_t bextSize = 602;
+    buf.insert(buf.end(), {'b', 'e', 'x', 't'});
+    writeUint32LE(buf, bextSize);
+    const size_t dataOffset = buf.size();
+    buf.resize(dataOffset + bextSize, 0);
+    uint8_t* data = buf.data() + dataOffset;
+
+    copyFixedField(data, 256, metadata.description);
+    copyFixedField(data + 256, 32, metadata.originator);
+    copyFixedField(data + 288, 32, metadata.originatorReference);
+    copyFixedField(data + 320, 10, metadata.originationDate);
+    copyFixedField(data + 330, 8, metadata.originationTime);
+    for (int i = 0; i < 8; ++i) {
+        data[338 + i] = static_cast<uint8_t>(
+            (metadata.timeReference >> (i * 8)) & 0xFF);
+    }
+    data[346] = static_cast<uint8_t>(metadata.version & 0xFF);
+    data[347] = static_cast<uint8_t>((metadata.version >> 8) & 0xFF);
+    if (metadata.version == 1)
+        copyFixedField(data + 348, 64, metadata.umid);
 }
 
 void RiffInfoWriter::patchUint32LE(std::vector<uint8_t>& buf, size_t offset, uint32_t value) {
@@ -48,14 +141,15 @@ void RiffInfoWriter::writeInfoSubchunk(std::vector<uint8_t>& buf, const char id[
 // Public API
 // ============================================================================
 
-std::vector<uint8_t> RiffInfoWriter::appendInfoChunk(
+std::optional<std::vector<uint8_t>> RiffInfoWriter::insertMetadataChunks(
     const std::vector<uint8_t>& wav,
     const AudioMetadata& metadata)
 {
     if (metadata.isEmpty()) return wav;
-    if (wav.size() < 44) return wav; // Too small to be a valid WAV
 
-    // Build the INFO subchunks
+    // Build the metadata chunks independently so they can be placed before
+    // audio data, where bounded metadata readers can find them.
+    std::vector<uint8_t> metadataChunks;
     std::vector<uint8_t> subchunks;
     subchunks.reserve(256);
 
@@ -72,34 +166,50 @@ std::vector<uint8_t> RiffInfoWriter::appendInfoChunk(
         writeInfoSubchunk(subchunks, "ITRK", std::to_string(metadata.trackNumber));
     }
 
-    if (subchunks.empty()) return wav;
+    if (metadata.bwf.hasData) writeBextChunk(metadataChunks, metadata.bwf);
 
-    // The INFO LIST chunk is:
-    //   "LIST" (4) + list_size (4) + "INFO" (4) + subchunks
-    // list_size = 4 (for "INFO") + subchunks.size()
-    uint32_t listPayloadSize = 4 + static_cast<uint32_t>(subchunks.size());
-    uint32_t listChunkTotalSize = 8 + listPayloadSize; // includes "LIST" + size field
+    if (!subchunks.empty()) {
+        if (subchunks.size() > (std::numeric_limits<uint32_t>::max)() - 4u)
+            return std::nullopt;
+        const uint32_t listPayloadSize =
+            4u + static_cast<uint32_t>(subchunks.size());
+        metadataChunks.insert(metadataChunks.end(), {'L', 'I', 'S', 'T'});
+        writeUint32LE(metadataChunks, listPayloadSize);
+        metadataChunks.insert(metadataChunks.end(), {'I', 'N', 'F', 'O'});
+        metadataChunks.insert(
+            metadataChunks.end(), subchunks.begin(), subchunks.end());
+    }
 
-    // Copy original WAV and append the LIST INFO chunk
-    std::vector<uint8_t> result = wav;
-    result.reserve(wav.size() + 8 + listPayloadSize);
+    if (metadataChunks.empty()) return wav;
 
-    result.push_back('L'); result.push_back('I'); result.push_back('S'); result.push_back('T');
-    writeUint32LE(result, listPayloadSize);
-    result.push_back('I'); result.push_back('N'); result.push_back('F'); result.push_back('O');
-    result.insert(result.end(), subchunks.begin(), subchunks.end());
+    size_t dataHeaderOffset = 0;
+    size_t dataEnd = 0;
+    uint32_t dataSize = 0;
+    uint32_t originalRiffSize = 0;
+    if (!findDataChunk(
+            wav, dataHeaderOffset, dataEnd, dataSize, originalRiffSize)) {
+        return std::nullopt;
+    }
 
-    // Patch the RIFF chunk size at bytes [4..7]:
-    // Original RIFF size = (total file size - 8). New size adds our LIST chunk.
-    // RIFF chunk size is stored at offset 4 in the WAV file (little-endian)
-    uint32_t originalRiffSize = 
-        static_cast<uint32_t>(wav[4]) |
-        (static_cast<uint32_t>(wav[5]) << 8) |
-        (static_cast<uint32_t>(wav[6]) << 16) |
-        (static_cast<uint32_t>(wav[7]) << 24);
+    const bool addDataPadding =
+        (dataSize & 1u) != 0 &&
+        dataEnd == static_cast<size_t>(originalRiffSize) + 8;
+    const uint64_t addedSize =
+        static_cast<uint64_t>(metadataChunks.size()) +
+        static_cast<uint64_t>(addDataPadding ? 1 : 0);
+    if (addedSize > (std::numeric_limits<uint32_t>::max)() - originalRiffSize ||
+        addedSize > (std::numeric_limits<size_t>::max)() - wav.size()) {
+        return std::nullopt;
+    }
 
-    uint32_t newRiffSize = originalRiffSize + listChunkTotalSize;
-    patchUint32LE(result, 4, newRiffSize);
+    std::vector<uint8_t> result;
+    result.reserve(wav.size() + static_cast<size_t>(addedSize));
+    result.insert(result.end(), wav.begin(), wav.begin() + dataHeaderOffset);
+    result.insert(result.end(), metadataChunks.begin(), metadataChunks.end());
+    result.insert(result.end(), wav.begin() + dataHeaderOffset, wav.end());
+    if (addDataPadding) result.push_back(0);
+    patchUint32LE(
+        result, 4, originalRiffSize + static_cast<uint32_t>(addedSize));
 
     return result;
 }

@@ -145,14 +145,14 @@ int main() {
     
     // Find best alignment (cross-correlation for delay estimation)
     // We only search up to 4000 samples delay
-    int bestDelay = 0;
+    size_t bestDelay = 0;
     double minDiff = 1e15;
     
-    for (int delay = 0; delay < 4000; delay += 2) {
+    for (size_t delay = 0; delay < 4000; delay += 2) {
         double diff = 0;
         // Just test the first 10000 samples to find delay
-        int testLen = 10000;
-        for (int i = 0; i < testLen; i++) {
+        const size_t testLen = 10000;
+        for (size_t i = 0; i < testLen; i++) {
             if (i + delay < decoded.size() && i < pcm.size()) {
                 double e = pcm[i] - decoded[i + delay];
                 diff += e * e;

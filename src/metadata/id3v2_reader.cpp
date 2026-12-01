@@ -6,10 +6,6 @@
 #include "../io/file_reader.h"
 #include <cstring>
 
-#ifdef _WIN32
-#include <windows.h>  // For WideCharToMultiByte in UTF-16 conversion
-#endif
-
 namespace audio_io {
 namespace metadata {
 
@@ -83,10 +79,7 @@ std::string Id3v2Reader::decodeText(const uint8_t* data, size_t size, TextEncodi
         
         case TextEncoding::UTF16_BOM:
         case TextEncoding::UTF16_BE: {
-            // UTF-16 conversion using Windows API
             if (size < 2) return "";
-            
-            // Determine byte order
             bool isBigEndian = (encoding == TextEncoding::UTF16_BE);
             if (encoding == TextEncoding::UTF16_BOM && size >= 2) {
                 if (data[0] == 0xFE && data[1] == 0xFF) {
@@ -99,47 +92,70 @@ std::string Id3v2Reader::decodeText(const uint8_t* data, size_t size, TextEncodi
                     size -= 2;
                 }
             }
-            
-            // Convert to wstring
-            std::wstring wideStr;
-            for (size_t i = 0; i + 1 < size; i += 2) {
-                wchar_t wc;
-                if (isBigEndian) {
-                    wc = (data[i] << 8) | data[i + 1];
-                } else {
-                    wc = (data[i + 1] << 8) | data[i];
-                }
-                if (wc == 0) break; // Null terminator
-                wideStr += wc;
-            }
-            
-            // Convert wstring to UTF-8
-            if (wideStr.empty()) return "";
-            
-#ifdef _WIN32
-            // Windows: Use WideCharToMultiByte
-            int utf8Size = WideCharToMultiByte(CP_UTF8, 0, wideStr.c_str(), -1, nullptr, 0, nullptr, nullptr);
-            if (utf8Size <= 0) return "";
-            
-            std::string utf8Str(utf8Size - 1, '\0');
-            WideCharToMultiByte(CP_UTF8, 0, wideStr.c_str(), -1, &utf8Str[0], utf8Size, nullptr, nullptr);
-            
-            return utf8Str;
-#else
-            // Linux/macOS: ASCII fallback for UTF-16 text
-            // Non-ASCII characters are replaced with '?' placeholder
-            // For full UTF-16 support, consider using ICU library or std::codecvt
+
             std::string result;
-            result.reserve(wideStr.size());
-            for (wchar_t wc : wideStr) {
-                if (wc < 128) {
-                    result += static_cast<char>(wc);
+            result.reserve(size);
+            const auto appendUtf8 = [&result](uint32_t codePoint) {
+                if (codePoint <= 0x7F) {
+                    result.push_back(static_cast<char>(codePoint));
+                } else if (codePoint <= 0x7FF) {
+                    result.push_back(static_cast<char>(0xC0 | (codePoint >> 6)));
+                    result.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+                } else if (codePoint <= 0xFFFF) {
+                    result.push_back(static_cast<char>(0xE0 | (codePoint >> 12)));
+                    result.push_back(static_cast<char>(
+                        0x80 | ((codePoint >> 6) & 0x3F)));
+                    result.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
                 } else {
-                    result += '?';  // Non-ASCII placeholder
+                    result.push_back(static_cast<char>(0xF0 | (codePoint >> 18)));
+                    result.push_back(static_cast<char>(
+                        0x80 | ((codePoint >> 12) & 0x3F)));
+                    result.push_back(static_cast<char>(
+                        0x80 | ((codePoint >> 6) & 0x3F)));
+                    result.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
                 }
+            };
+
+            for (size_t i = 0; i + 1 < size; i += 2) {
+                uint32_t codePoint;
+                if (isBigEndian) {
+                    codePoint = (static_cast<uint32_t>(data[i]) << 8) |
+                                data[i + 1];
+                } else {
+                    codePoint = (static_cast<uint32_t>(data[i + 1]) << 8) |
+                                data[i];
+                }
+                if (codePoint == 0) break;
+
+                if (codePoint >= 0xD800 && codePoint <= 0xDBFF) {
+                    if (i + 3 < size) {
+                        uint32_t lowSurrogate;
+                        if (isBigEndian) {
+                            lowSurrogate =
+                                (static_cast<uint32_t>(data[i + 2]) << 8) |
+                                data[i + 3];
+                        } else {
+                            lowSurrogate =
+                                (static_cast<uint32_t>(data[i + 3]) << 8) |
+                                data[i + 2];
+                        }
+                        if (lowSurrogate >= 0xDC00 && lowSurrogate <= 0xDFFF) {
+                            codePoint = 0x10000 +
+                                ((codePoint - 0xD800) << 10) +
+                                (lowSurrogate - 0xDC00);
+                            i += 2;
+                        } else {
+                            codePoint = 0xFFFD;
+                        }
+                    } else {
+                        codePoint = 0xFFFD;
+                    }
+                } else if (codePoint >= 0xDC00 && codePoint <= 0xDFFF) {
+                    codePoint = 0xFFFD;
+                }
+                appendUtf8(codePoint);
             }
             return result;
-#endif
         }
     }
     
@@ -164,6 +180,44 @@ std::string Id3v2Reader::parseTextFrame(const uint8_t* frameData, uint32_t frame
         result.pop_back();
     }
     
+    return result;
+}
+
+std::string Id3v2Reader::parseCommentFrame(
+    const uint8_t* frameData, uint32_t frameSize) {
+    if (frameSize < 4) return "";
+
+    const TextEncoding encoding = static_cast<TextEncoding>(frameData[0]);
+    const uint8_t* textData = frameData + 4;
+    const size_t remainingSize = frameSize - 4;
+    size_t descriptionSize = 0;
+
+    if (encoding == TextEncoding::UTF16_BOM ||
+        encoding == TextEncoding::UTF16_BE) {
+        while (descriptionSize + 1 < remainingSize &&
+               (textData[descriptionSize] != 0 ||
+                textData[descriptionSize + 1] != 0)) {
+            descriptionSize += 2;
+        }
+        if (descriptionSize + 1 >= remainingSize) return "";
+        descriptionSize += 2;
+    } else if (encoding == TextEncoding::ISO_8859_1 ||
+               encoding == TextEncoding::UTF8) {
+        while (descriptionSize < remainingSize &&
+               textData[descriptionSize] != 0) {
+            ++descriptionSize;
+        }
+        if (descriptionSize == remainingSize) return "";
+        ++descriptionSize;
+    } else {
+        return "";
+    }
+
+    std::string result = decodeText(
+        textData + descriptionSize, remainingSize - descriptionSize, encoding);
+    while (!result.empty() && result.back() == '\0') {
+        result.pop_back();
+    }
     return result;
 }
 
@@ -297,7 +351,7 @@ std::optional<AudioMetadata> Id3v2Reader::readFromMemory(const uint8_t* data, si
         } else if (frameId == "TCON") {
             metadata.genre = parseTextFrame(frameData, frameHeader.size);
         } else if (frameId == "COMM") {
-            metadata.comment = parseTextFrame(frameData, frameHeader.size);
+            metadata.comment = parseCommentFrame(frameData, frameHeader.size);
         } else if (frameId == "TLEN") {
             std::string durationStr = parseTextFrame(frameData, frameHeader.size);
             if (!durationStr.empty()) {

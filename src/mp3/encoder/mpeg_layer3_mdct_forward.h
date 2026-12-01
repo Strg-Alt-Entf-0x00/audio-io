@@ -49,11 +49,22 @@ static inline void mpeg_layer3_mdct_forward_antialias(
 static inline void mpeg_layer3_mdct36_forward_scalar(
     const float in[36], const float window[36], float out[18])
 {
+    static double mdct36_cos[18][36];
+    static int mdct36_ready;
+    if (!mdct36_ready) {
+        for (int k = 0; k < 18; ++k) {
+            for (int n = 0; n < 36; ++n) {
+                mdct36_cos[k][n] = cos(
+                    M_PI / 72.0 * (2.0 * n + 19.0) * (2.0 * k + 1.0));
+            }
+        }
+        mdct36_ready = 1;
+    }
     for (int k = 0; k < 18; ++k) {
         double sum = 0.0;
         for (int n = 0; n < 36; ++n)
             sum += in[n] * window[n] *
-                cos(M_PI / 72.0 * (2.0 * n + 19.0) * (2.0 * k + 1.0));
+                mdct36_cos[k][n];
         out[k] = (float)(sum / 9.0);
     }
 }
@@ -65,11 +76,22 @@ static inline void mpeg_layer3_mdct36_forward_scalar(
 static inline void mpeg_layer3_mdct12_forward_scalar(
     const float in[12], float out[6])
 {
+    static double mdct12_cos[6][12];
+    static int mdct12_ready;
+    if (!mdct12_ready) {
+        for (int k = 0; k < 6; ++k) {
+            for (int n = 0; n < 12; ++n) {
+                mdct12_cos[k][n] =
+                    sin(M_PI / 12.0 * (n + 0.5)) *
+                    cos(M_PI / 24.0 * (2.0 * n + 7.0) * (2.0 * k + 1.0));
+            }
+        }
+        mdct12_ready = 1;
+    }
     for (int k = 0; k < 6; ++k) {
         double sum = 0.0;
         for (int n = 0; n < 12; ++n)
-            sum += in[n] * sin(M_PI / 12.0 * (n + 0.5)) *
-                cos(M_PI / 24.0 * (2.0 * n + 7.0) * (2.0 * k + 1.0));
+            sum += in[n] * mdct12_cos[k][n];
         out[k] = (float)sum;
     }
 }
@@ -110,10 +132,11 @@ static inline void mpeg_layer3_mdct_forward_compute(
                 context[18 + i] = subband[i][sb];
             for (int w = 0; w < 3; ++w) {
                 float in12[12], out6[6];
-                /* Each short window advances through the bounded 36-sample
-                 * previous/current context by six samples. */
+                /* The three short windows occupy context positions 6..29,
+                 * matching the inverse transform's synthesis placement. */
+                int context_start = (w + 1) * 6;
                 for (int i = 0; i < 12; ++i) {
-                    float s = context[w * 6 + i];
+                    float s = context[context_start + i];
                     in12[i] = s;
                 }
                 mpeg_layer3_mdct12_forward_scalar(in12, out6);

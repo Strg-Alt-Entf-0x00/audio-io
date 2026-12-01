@@ -1,14 +1,15 @@
 /*
- * mpeg_layer3.h — public C ABI
+ * mpeg_layer3.h — internal C interface for the MP3 implementation
  *
- * Single include for all users of the codec.
+ * This header is consumed by audio-io's implementation and is not installed
+ * as part of the public package API.
  * No ID3/tag handling.  Pure elementary-stream frames only.
  * No global state — every function is reentrant.
  * Error reporting via return values (no errno-style globals).
  *
  * Usage pattern (encoder):
  *   mpeg_layer3_encoder_config cfg = { .sample_rate = 44100, .channels = 2,
- *       .rate_mode = MPEG_LAYER3_RATE_MODE_VBR, .vbr_quality = 2 };
+ *       .rate_mode = MPEG_LAYER3_RATE_MODE_CBR, .bitrate_kbps = 192 };
  *   mpeg_layer3_encoder *enc = mpeg_layer3_encoder_create(&cfg);
  *   size_t written = mpeg_layer3_encoder_encode(enc, pcm, n, out, out_cap);
  *   written += mpeg_layer3_encoder_flush(enc, out + written, out_cap - written);
@@ -29,6 +30,9 @@
 #include <stddef.h>   /* size_t */
 #include <stdint.h>   /* uint8_t, int16_t */
 
+/* Encoder output alignment used by the internal gapless metadata writer. */
+#define MPEG_LAYER3_ENCODER_OUTPUT_DELAY_SAMPLES 1057
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -45,9 +49,9 @@ typedef struct mpeg_layer3_decoder mpeg_layer3_decoder;
 /* ------------------------------------------------------------------ */
 
 typedef enum {
-    MPEG_LAYER3_RATE_MODE_CBR = 0,  /* constant bitrate                 */
-    MPEG_LAYER3_RATE_MODE_ABR = 1,  /* average bitrate                  */
-    MPEG_LAYER3_RATE_MODE_VBR = 2   /* variable bitrate, quality-driven */
+    MPEG_LAYER3_RATE_MODE_CBR = 0,  /* constant bitrate                  */
+    MPEG_LAYER3_RATE_MODE_ABR = 1,  /* average-rate budget, legal frame rates */
+    MPEG_LAYER3_RATE_MODE_VBR = 2   /* quality-budget-driven variable rate */
 } mpeg_layer3_rate_mode;
 
 typedef enum {
@@ -74,11 +78,11 @@ typedef struct {
 
     /* Rate control */
     mpeg_layer3_rate_mode rate_mode;
-    int bitrate_kbps;   /* CBR/ABR target (e.g. 128, 192, 320)             */
-    int vbr_quality;    /* 0 = best quality / most bits,
-                           9 = smallest files / fewest bits; VBR only      */
+    int bitrate_kbps;   /* CBR bitrate, ABR target, or VBR maximum */
+                        /* ABR accepts any integer within the MPEG version's range. */
+    int vbr_quality;    /* VBR bit-budget scale: 0 highest, 9 lowest */
 
-    /* Channel mode hint — codec may override per-granule for MS/Intensity */
+    /* Channel mode. Joint Stereo currently applies MS to all subband slices. */
     mpeg_layer3_channel_mode channel_mode_hint;
 
     /* PCM input format */
@@ -138,9 +142,12 @@ size_t mpeg_layer3_encoder_encode_int16(
     size_t               out_cap);
 
 /*
- * mpeg_layer3_encoder_flush — drain any remaining buffered samples and
- * pad them to a full frame. Returns (size_t)-1 if the output buffer is
- * too small or encoding fails.
+ * mpeg_layer3_encoder_flush — drain any remaining buffered samples and add
+ * zero-padded frames as needed to cover the encoder output delay. Without
+ * Xing/gapless metadata, the decoded stream may still include delay and
+ * padding around the source samples.
+ *
+ * Returns (size_t)-1 if the output buffer is too small or encoding fails.
  *
  * Call once at end of stream.
  * Returns bytes written, or (size_t)-1 on error.

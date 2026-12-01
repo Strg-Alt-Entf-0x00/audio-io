@@ -28,6 +28,7 @@
 
 #include "../common/mpeg_layer3_bit_reader.h"
 #include "../common/mpeg_layer3_frame_header_format.h"
+#include "../common/mpeg_layer3_crc.h"
 #include "../common/mpeg_layer3_scalefactor_bands.h"
 #include "../common/mpeg_layer3_window_functions.h"
 #include "../common/mpeg_layer3_tables.h"
@@ -47,6 +48,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 /* ------------------------------------------------------------------ */
 /* Decoder state struct                                               */
@@ -94,19 +96,34 @@ mpeg_layer3_decoder *mpeg_layer3_decoder_create(void) {
     if (!dec) return NULL;
     dec->synth_pos[0] = MPEG_LAYER3_SYNTHESIS_FIFO_TOP;
     dec->synth_pos[1] = MPEG_LAYER3_SYNTHESIS_FIFO_TOP;
-    /* Optimized kernels remain disabled until they pass scalar equivalence
-     * tests; correctness must not depend on the host CPU. */
-    mpeg_layer3_simd_table_init(&dec->simd, MPEG_LAYER3_SIMD_SCALAR);
-    {
-        const char *trace_path = getenv("MPEG_LAYER3_DECODER_TRACE");
-        if (trace_path && trace_path[0] != '\0' &&
-            fopen_s(&dec->trace_file, trace_path, "w") == 0) {
+    mpeg_layer3_simd_table_init(&dec->simd, -1);
+#if defined(_WIN32)
+    char *trace_path = NULL;
+    size_t trace_path_length = 0;
+    if (_dupenv_s(
+            &trace_path, &trace_path_length, "MPEG_LAYER3_DECODER_TRACE") != 0)
+        trace_path = NULL;
+#else
+    const char *trace_path = getenv("MPEG_LAYER3_DECODER_TRACE");
+#endif
+    if (trace_path && trace_path[0] != '\0') {
+        int trace_opened = 0;
+#if defined(_WIN32)
+        trace_opened = fopen_s(&dec->trace_file, trace_path, "w") == 0;
+#else
+        dec->trace_file = fopen(trace_path, "w");
+        trace_opened = dec->trace_file != NULL;
+#endif
+        if (trace_opened) {
             fprintf(dec->trace_file,
                 "frame,granule,channel,global_gain,part2_3_length,big_values,"
                 "scalefac_compress,scalefac_scale,block_type,nonzero,max_abs,"
                 "quant_energy\n");
         }
     }
+#if defined(_WIN32)
+    free(trace_path);
+#endif
     return dec;
 }
 
@@ -161,6 +178,17 @@ int mpeg_layer3_decoder_decode(
     /* --- Step 2: Parse side information --- */
     size_t side_info_offset = header_offset + 4 + (dec->header.crc_protected ? 2 : 0);
     if (side_info_offset + (size_t)dec->header.side_info_size > len) return 0;
+    if (dec->header.crc_protected) {
+        const uint16_t expected_crc = (uint16_t)(
+            ((uint16_t)data[header_offset + 4] << 8) |
+            data[header_offset + 5]);
+        uint16_t actual_crc = mpeg_layer3_crc16(
+            data + header_offset + 2, 2, 0xFFFFu);
+        actual_crc = mpeg_layer3_crc16(
+            data + side_info_offset, (size_t)dec->header.side_info_size,
+            actual_crc);
+        if (actual_crc != expected_crc) return MPEG_LAYER3_ERR_CORRUPT;
+    }
 
     mpeg_layer3_bit_reader side_reader;
     mpeg_layer3_bit_reader_init(&side_reader,
@@ -172,6 +200,7 @@ int mpeg_layer3_decoder_decode(
     int n_channels = dec->header.n_channels;
     int total_samples = 0;
     int scalefac_values[2][2][57] = {{{0}}};
+    int intensity_pos_invalid[2][2][57] = {{{0}}};
 
     /* Main data is one continuous bitstream for the complete frame.  The
      * reservoir must therefore be filled and positioned once, before the
@@ -189,8 +218,9 @@ int mpeg_layer3_decoder_decode(
 
             /* Step 4 */
             mpeg_layer3_scalefactor_decode(&main_reader,
-                &dec->side_info, gr, ch, scalefac,
-                scalefac_values[0][ch]);
+                &dec->side_info, &dec->header, gr, ch, scalefac,
+                scalefac_values[0][ch],
+                intensity_pos_invalid[gr][ch]);
 
             /* Step 5 */
             mpeg_layer3_huffman_decode(&main_reader,
@@ -233,7 +263,9 @@ int mpeg_layer3_decoder_decode(
         /* Step 8: Stereo reconstruction (MS + Intensity) */
         if (n_channels == 2)
             mpeg_layer3_stereo_reconstruct(
-                &dec->side_info, gr, &dec->header, xr_ch[0], xr_ch[1]);
+                &dec->side_info, gr, &dec->header,
+                scalefac_values[gr][1],
+                intensity_pos_invalid[gr][1], xr_ch[0], xr_ch[1]);
 
         /* Steps 9-12: per-channel */
         for (int ch = 0; ch < n_channels; ++ch) {
@@ -264,12 +296,6 @@ int mpeg_layer3_decoder_decode(
                 pcm_out + (total_samples * n_channels) + ch,
                 n_channels,
                 &dec->simd);
-            /* MPEG-1 32 kHz synthesis has an existing global phase-sign
-             * convention mismatch with the encoder; normalize it here. */
-            if (dec->header.sample_rate == 32000) {
-                for (int i = 0; i < MPEG_LAYER3_SAMPLES_PER_GRANULE; ++i)
-                    pcm_out[(total_samples + i) * n_channels + ch] *= -1.0f;
-            }
 
         }
         total_samples += MPEG_LAYER3_SAMPLES_PER_GRANULE;

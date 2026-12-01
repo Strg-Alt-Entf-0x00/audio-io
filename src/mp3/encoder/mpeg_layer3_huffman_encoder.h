@@ -18,12 +18,18 @@
 #include <limits.h>
 #include "../common/mpeg_layer3_tables.h"
 
+static const uint8_t mpeg_layer3_huffman_pair_widths[34] = {
+    0, 2, 3, 3, 0, 4, 4, 6, 6, 6, 8, 8, 8, 16, 0,
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    16, 16, 16, 16, 16, 4, 4
+};
+
 /* ------------------------------------------------------------------ */
 /* Count bits needed for a single (x,y) pair using a Huffman table   */
 /* ------------------------------------------------------------------ */
 
 static inline int mpeg_layer3_huff_pair_bits(
-    const mpeg_layer3_huffman_table *tbl, int x, int y)
+    const mpeg_layer3_huffman_table *tbl, int pair_width, int x, int y)
 {
     if (!tbl || tbl->count == 0) return INT_MAX;
 
@@ -47,11 +53,10 @@ static inline int mpeg_layer3_huff_pair_bits(
         }
     }
 
-    int width = 1;
-    while (width * width < tbl->count) ++width;
-    if (width * width != tbl->count || lx >= width || ly >= width)
+    if (pair_width * pair_width != tbl->count ||
+        lx >= pair_width || ly >= pair_width)
         return INT_MAX;
-    int code_bits = tbl->lengths[ly * width + lx];
+    int code_bits = tbl->lengths[ly * pair_width + lx];
     int sign_bits = (ax > 0 ? 1 : 0) + (ay > 0 ? 1 : 0);
 
     return code_bits + sign_bits + extra_bits;
@@ -115,7 +120,9 @@ static inline int mpeg_layer3_huffman_count_bits(
         int valid = 1;
         for (int i = 0; i < big_end; i += 2) {
             int pair_bits = mpeg_layer3_huff_pair_bits(
-                candidate_table, ix[i], ix[i + 1]);
+                candidate_table,
+                mpeg_layer3_huffman_pair_widths[candidate],
+                ix[i], ix[i + 1]);
             if (pair_bits == INT_MAX) {
                 valid = 0;
                 break;

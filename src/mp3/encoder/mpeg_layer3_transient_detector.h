@@ -1,11 +1,8 @@
 // ============================================================
 // Datei:    mpeg_layer3_transient_detector.h
-// Zweck:    Erkennt Transienten (Attacks) im PCM-Signal und
-//           entscheidet den Block-Typ (long/short/mixed) für
-//           die MDCT. Verhindert Pre-Echo-Artefakte bei schnellen
-//           Einsätzen (Snare, Becken, Percussion).
-//           Dies ist laut Spec der größte Qualitätssprung gegenüber
-//           naiven Implementierungen.
+// Zweck:    Erkennt Transienten im PCM-Signal und entscheidet zwischen
+//           Long- und Short-Bloecken. Uebergaenge werden als START/STOP
+//           codiert; Mixed Blocks sind noch nicht implementiert.
 // Davor:    mpeg_layer3_polyphase_analysis_filter.h
 // Danach:   mpeg_layer3_psychoacoustic_model.h
 // ============================================================
@@ -14,8 +11,13 @@
 #define MPEG_LAYER3_TRANSIENT_DETECTOR_H
 
 #include <math.h>
+#include "../common/mpeg_layer3_frame_header_format.h"
 #include "mpeg_layer3_polyphase_analysis_filter.h"
 #include "../include/mpeg_layer3.h"
+
+#ifndef MPEG_LAYER3_PCM_BUFFER_SAMPLES
+#define MPEG_LAYER3_PCM_BUFFER_SAMPLES 4096
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Transient detection parameters (empirically tuned)                */
@@ -36,19 +38,16 @@
  * Algorithm:
  *   - Divide the 576-sample granule into 8 sub-windows of 72 samples.
  *   - Compute energy in each sub-window.
- *   - If any sub-window energy > threshold × previous sub-window energy,
- *     a transient is detected → switch to SHORT blocks.
- *   - On transition long→short use START; on transition short→long use STOP.
- *
- * TODO: integrate perceptual entropy from the psychoacoustic model
- *       (Section 6.2 of spec) for more accurate block-type decisions.
+ *   - Compare each sub-window with both adjacent windows and the corresponding
+ *     window from the previous granule. A large isolated rise indicates an
+ *     attack; a steady onset such as a sine wave should not.
  */
-static inline mpeg_layer3_block_type mpeg_layer3_transient_detect(
+static inline int mpeg_layer3_transient_measure(
     const float *pcm_buf,
     int          pcm_read_pos,
-    float       *prev_energy)   /* MPEG_LAYER3_TRANSIENT_SUB_WINDOWS floats */
+    const float *prev_energy,
+    float        energy[MPEG_LAYER3_TRANSIENT_SUB_WINDOWS])
 {
-    float energy[MPEG_LAYER3_TRANSIENT_SUB_WINDOWS] = {0};
     int sw_len = MPEG_LAYER3_SAMPLES_PER_GRANULE / MPEG_LAYER3_TRANSIENT_SUB_WINDOWS;
 
     for (int w = 0; w < MPEG_LAYER3_TRANSIENT_SUB_WINDOWS; ++w) {
@@ -61,28 +60,63 @@ static inline mpeg_layer3_block_type mpeg_layer3_transient_detect(
         energy[w] = e;
     }
 
-    /* Transient: any sub-window energy spike relative to the previous */
     int transient = 0;
     for (int w = 0; w < MPEG_LAYER3_TRANSIENT_SUB_WINDOWS; ++w) {
-        float prev = prev_energy[w];
-        if (prev > 1e-10f && energy[w] > MPEG_LAYER3_TRANSIENT_THRESHOLD * prev) {
+        float local_reference = prev_energy[w];
+        if (w > 0 && energy[w - 1] > local_reference)
+            local_reference = energy[w - 1];
+        if (w + 1 < MPEG_LAYER3_TRANSIENT_SUB_WINDOWS &&
+            energy[w + 1] > local_reference)
+            local_reference = energy[w + 1];
+        float reference = fmaxf(local_reference, 1e-10f);
+        if (energy[w] >
+            MPEG_LAYER3_TRANSIENT_THRESHOLD * reference) {
             transient = 1;
             break;
         }
     }
 
-    /* Update previous energy */
+    return transient;
+}
+
+static inline int mpeg_layer3_transient_peek(
+    const float *pcm_buf,
+    int          pcm_read_pos,
+    const float *prev_energy)
+{
+    float energy[MPEG_LAYER3_TRANSIENT_SUB_WINDOWS];
+    return mpeg_layer3_transient_measure(
+        pcm_buf, pcm_read_pos, prev_energy, energy);
+}
+
+static inline mpeg_layer3_block_type mpeg_layer3_transient_detect(
+    const float *pcm_buf,
+    int          pcm_read_pos,
+    float       *prev_energy)   /* MPEG_LAYER3_TRANSIENT_SUB_WINDOWS floats */
+{
+    float energy[MPEG_LAYER3_TRANSIENT_SUB_WINDOWS];
+    int transient = mpeg_layer3_transient_measure(
+        pcm_buf, pcm_read_pos, prev_energy, energy);
     for (int w = 0; w < MPEG_LAYER3_TRANSIENT_SUB_WINDOWS; ++w)
         prev_energy[w] = energy[w];
 
-    /* TODO: implement hysteresis and START/STOP state machine.
-     *       For now, return LONG or SHORT only. */
     return transient ? MPEG_LAYER3_BLOCK_SHORT : MPEG_LAYER3_BLOCK_LONG;
 }
 
-/* Silence the PCM_BUFFER_SAMPLES reference from analysis_filter header */
-#ifndef MPEG_LAYER3_PCM_BUFFER_SAMPLES
-#define MPEG_LAYER3_PCM_BUFFER_SAMPLES 4096
-#endif
+static inline mpeg_layer3_block_type mpeg_layer3_transient_select_block_type(
+    mpeg_layer3_block_type previous,
+    int                    transient)
+{
+    switch (previous) {
+        case MPEG_LAYER3_BLOCK_START:
+            return MPEG_LAYER3_BLOCK_SHORT;
+        case MPEG_LAYER3_BLOCK_SHORT:
+            return transient ? MPEG_LAYER3_BLOCK_SHORT : MPEG_LAYER3_BLOCK_STOP;
+        case MPEG_LAYER3_BLOCK_STOP:
+            return transient ? MPEG_LAYER3_BLOCK_START : MPEG_LAYER3_BLOCK_LONG;
+        default:
+            return transient ? MPEG_LAYER3_BLOCK_START : MPEG_LAYER3_BLOCK_LONG;
+    }
+}
 
 #endif /* MPEG_LAYER3_TRANSIENT_DETECTOR_H */

@@ -11,11 +11,15 @@
 #include "mp3/mpeg_layer3_codec.h"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>  // For memcpy, memset
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#endif
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <utility>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -39,7 +43,84 @@ std::string lowercaseExtension(const std::filesystem::path& filePath) {
     return extension;
 }
 
+std::optional<std::string> validateBwfMetadata(const BwfMetadata& metadata) {
+    if (!metadata.hasData) return std::nullopt;
+    if (metadata.version > 1) {
+        return "WAV BWF writing supports versions 0 and 1 only";
+    }
+
+    const auto validTextField = [](const std::string& value, size_t maxSize) {
+        if (value.size() > maxSize) return false;
+        for (unsigned char ch : value) {
+            if (ch < 0x20 || ch > 0x7E) return false;
+        }
+        return true;
+    };
+    if (!validTextField(metadata.description, 256) ||
+        !validTextField(metadata.originator, 32) ||
+        !validTextField(metadata.originatorReference, 32)) {
+        return "WAV BWF text fields must be ASCII and fit their fixed-width fields";
+    }
+
+    const auto validDate = [](const std::string& value) {
+        if (value.empty()) return true;
+        if (value.size() != 10 || value[4] != '-' || value[7] != '-')
+            return false;
+        for (size_t i = 0; i < value.size(); ++i) {
+            if (i != 4 && i != 7 &&
+                (value[i] < '0' || value[i] > '9')) return false;
+        }
+        const int year = (value[0] - '0') * 1000
+            + (value[1] - '0') * 100
+            + (value[2] - '0') * 10
+            + value[3] - '0';
+        const int month = (value[5] - '0') * 10 + value[6] - '0';
+        const int day = (value[8] - '0') * 10 + value[9] - '0';
+        if (year == 0 || month < 1 || month > 12 || day < 1)
+            return false;
+        static constexpr int daysPerMonth[] = {
+            31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+        };
+        const bool leapYear =
+            year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        const int maximumDay =
+            daysPerMonth[month - 1] + (month == 2 && leapYear ? 1 : 0);
+        return day <= maximumDay;
+    };
+    const auto validTime = [](const std::string& value) {
+        if (value.empty()) return true;
+        if (value.size() != 8 || value[2] != ':' || value[5] != ':')
+            return false;
+        for (size_t i = 0; i < value.size(); ++i) {
+            if (i != 2 && i != 5 &&
+                (value[i] < '0' || value[i] > '9')) return false;
+        }
+        const int hour = (value[0] - '0') * 10 + value[1] - '0';
+        const int minute = (value[3] - '0') * 10 + value[4] - '0';
+        const int second = (value[6] - '0') * 10 + value[7] - '0';
+        return hour < 24 && minute < 60 && second < 60;
+    };
+    if (!validDate(metadata.originationDate) ||
+        !validTime(metadata.originationTime)) {
+        return "WAV BWF origination date/time must use YYYY-MM-DD and HH:MM:SS";
+    }
+    if (metadata.umid.size() > 64 ||
+        (metadata.version == 0 && !metadata.umid.empty())) {
+        return "WAV BWF UMID requires version 1 and must fit 64 bytes";
+    }
+    return std::nullopt;
+}
+
 } // namespace
+
+namespace {
+
+int defaultMp3BitrateForSampleRate(int sampleRateHz)
+{
+    return sampleRateHz >= 32000 ? 320 : 128;
+}
+
+}
 
 // Encode PCM to MP3 (with optional metadata)
 Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeMp3(
@@ -50,21 +131,83 @@ Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeMp3(
     int bitrateKbps,
     const AudioMetadata* metadata
 ) {
+    return encodeMp3(
+        pcmSamples, sampleFrameCount, sampleRateHz, channelCount,
+        Mp3EncodeOptions{bitrateKbps, false}, metadata);
+}
+
+Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeMp3(
+    const float* pcmSamples,
+    int64_t sampleFrameCount,
+    int sampleRateHz,
+    int channelCount,
+    const Mp3EncodeOptions& options,
+    const AudioMetadata* metadata
+) {
     mp3::Mp3Codec codec;
-    auto result = codec.encode(pcmSamples, sampleFrameCount, sampleRateHz, channelCount, bitrateKbps);
+    int bitrateKbps = options.bitrateKbps;
+    mp3::Mp3RateControlMode rateMode;
+    if (options.rateMode == Mp3RateMode::ConstantBitrate) {
+        rateMode = mp3::Mp3RateControlMode::ConstantBitrate;
+        if (bitrateKbps == 0)
+            bitrateKbps = defaultMp3BitrateForSampleRate(sampleRateHz);
+    } else if (options.rateMode == Mp3RateMode::AverageBitrate) {
+        rateMode = mp3::Mp3RateControlMode::AverageBitrate;
+        if (bitrateKbps == 0)
+            bitrateKbps = sampleRateHz >= 32000 ? 192 : 128;
+    } else if (options.rateMode == Mp3RateMode::VariableBitrate) {
+        rateMode = mp3::Mp3RateControlMode::VariableBitrate;
+        if (bitrateKbps == 0)
+            bitrateKbps = sampleRateHz >= 32000 ? 320 : 160;
+    } else {
+        return makeUnexpected(AudioError{"Unsupported MP3 rate mode", 0});
+    }
+    if (options.writeGaplessInfo && !options.writeXingHeader) {
+        return makeUnexpected(AudioError{
+            "MP3 gapless metadata requires a Xing/Info header", 0});
+    }
+    auto result = codec.encode(
+        pcmSamples, sampleFrameCount, sampleRateHz, channelCount,
+        bitrateKbps, options.enableCrc, rateMode, options.vbrQuality,
+        options.writeXingHeader, options.writeGaplessInfo);
     if (!result) return result;
     
     if (metadata && !metadata->isEmpty()) {
-        return metadata::Id3v2Writer::prependTag(result.value(), *metadata);
+        auto tagged = metadata::Id3v2Writer::prependTag(result.value(), *metadata);
+        if (!tagged) {
+            return makeUnexpected(AudioError{tagged.error(), 0});
+        }
+        return std::move(*tagged);
     }
     
     return result;
+}
+
+Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeMp3(
+    const float* pcmSamples,
+    int64_t sampleFrameCount,
+    int sampleRateHz,
+    int channelCount,
+    const AudioMetadata* metadata
+) {
+    return encodeMp3(
+        pcmSamples, sampleFrameCount, sampleRateHz, channelCount,
+        defaultMp3BitrateForSampleRate(sampleRateHz), metadata);
 }
 
 // Convenience wrapper
 Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeMp3(
     const AudioData& audioData,
     int bitrateKbps,
+    const AudioMetadata* metadata
+) {
+    return encodeMp3(
+        audioData, Mp3EncodeOptions{bitrateKbps, false}, metadata);
+}
+
+Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeMp3(
+    const AudioData& audioData,
+    const Mp3EncodeOptions& options,
     const AudioMetadata* metadata
 ) {
     // SAFETY: totalSampleFrames might not be set correctly, derive from samples vector
@@ -78,9 +221,18 @@ Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeMp3(
         sampleFrameCount,
         audioData.format.sampleRateHz,
         audioData.format.channelCount,
-        bitrateKbps,
+        options,
         metadata
     );
+}
+
+Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeMp3(
+    const AudioData& audioData,
+    const AudioMetadata* metadata
+) {
+    return encodeMp3(
+        audioData, defaultMp3BitrateForSampleRate(
+            audioData.format.sampleRateHz), metadata);
 }
 
 // Encode PCM to WAV (with optional RIFF INFO metadata)
@@ -91,58 +243,123 @@ Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeWav(
     int channelCount,
     int bitDepth,
     const AudioMetadata* metadata
-) {
+) try {
     if (bitDepth != 16 && bitDepth != 24 && bitDepth != 32) {
         return makeUnexpected(AudioError{"Only 16-bit, 24-bit, and 32-bit (float) WAV supported", 0});
+    }
+    if (sampleFrameCount < 0 || sampleRateHz < 8000 || sampleRateHz > 192000 ||
+        channelCount < 1 || channelCount > 8) {
+        return makeUnexpected(AudioError{"Invalid WAV input dimensions or sample rate", 0});
+    }
+    if (sampleFrameCount > 0 && pcmSamples == nullptr) {
+        return makeUnexpected(AudioError{"WAV input samples are null", 0});
+    }
+    if (metadata != nullptr) {
+        auto bwfError = validateBwfMetadata(metadata->bwf);
+        if (bwfError) return makeUnexpected(AudioError{*bwfError, 0});
+    }
+
+    const size_t bytesPerSample = static_cast<size_t>(bitDepth / 8);
+    const uint64_t frameCount = static_cast<uint64_t>(sampleFrameCount);
+    const uint64_t channels = static_cast<uint64_t>(channelCount);
+    const uint32_t fmtChunkSize = channelCount > 2 ? 40u : 16u;
+    const uint64_t riffSizeOverhead = 20u + fmtChunkSize;
+    const size_t wavHeaderSize = 28u + fmtChunkSize;
+    if (frameCount > (std::numeric_limits<size_t>::max)() / channels) {
+        return makeUnexpected(AudioError{"WAV input sample count overflows", 0});
+    }
+    const size_t totalSamples = static_cast<size_t>(frameCount * channels);
+    constexpr uint64_t maxRiffChunkSize =
+        (std::numeric_limits<uint32_t>::max)();
+    if (static_cast<uint64_t>(totalSamples) >
+        maxRiffChunkSize / bytesPerSample) {
+        return makeUnexpected(AudioError{"WAV input exceeds RIFF size limits", 0});
+    }
+    const uint64_t dataBytes =
+        static_cast<uint64_t>(totalSamples) * bytesPerSample;
+    const uint64_t dataPadding = dataBytes & 1u;
+    if (riffSizeOverhead + dataBytes + dataPadding > maxRiffChunkSize ||
+        dataBytes > (std::numeric_limits<size_t>::max)() -
+            wavHeaderSize - static_cast<size_t>(dataPadding)) {
+        return makeUnexpected(AudioError{"WAV input exceeds RIFF size limits", 0});
+    }
+    if (bitDepth != 32) {
+        for (size_t i = 0; i < totalSamples; ++i) {
+            if (!std::isfinite(pcmSamples[i])) {
+                return makeUnexpected(AudioError{"WAV PCM input contains a non-finite value", 0});
+            }
+        }
     }
 
     std::vector<uint8_t> wavData;
     
     // Calculate sizes
-    int byteRate = sampleRateHz * channelCount * (bitDepth / 8);
-    short blockAlign = static_cast<short>(channelCount * (bitDepth / 8));
-    int dataSize = static_cast<int>(sampleFrameCount * channelCount * (bitDepth / 8));
-    int chunkSize = 36 + dataSize;
+    const uint32_t dataSize = static_cast<uint32_t>(dataBytes);
+    const uint32_t byteRate = static_cast<uint32_t>(
+        static_cast<uint64_t>(sampleRateHz) * channels * bytesPerSample);
+    const uint16_t blockAlign = static_cast<uint16_t>(channels * bytesPerSample);
+    const uint32_t chunkSize = static_cast<uint32_t>(
+        riffSizeOverhead + dataBytes + dataPadding);
     
-    wavData.reserve(44 + dataSize);
+    wavData.reserve(
+        wavHeaderSize + static_cast<size_t>(dataSize) +
+        static_cast<size_t>(dataPadding));
     
     // RIFF chunk descriptor
     wavData.insert(wavData.end(), {'R', 'I', 'F', 'F'});
-    wavData.insert(wavData.end(), reinterpret_cast<uint8_t*>(&chunkSize), reinterpret_cast<uint8_t*>(&chunkSize) + 4);
+    wavData.insert(wavData.end(), reinterpret_cast<const uint8_t*>(&chunkSize), reinterpret_cast<const uint8_t*>(&chunkSize) + 4);
     wavData.insert(wavData.end(), {'W', 'A', 'V', 'E'});
     
     // fmt sub-chunk
-    int fmtChunkSize = 16;
-    short audioFormat = (bitDepth == 32) ? 3 : 1; // 1 = PCM, 3 = IEEE float
-    short numChannels = static_cast<short>(channelCount);
+    const uint16_t subFormatCode = (bitDepth == 32) ? 3 : 1;
+    const uint16_t audioFormat = channelCount > 2 ? 0xFFFE : subFormatCode;
+    const uint16_t numChannels = static_cast<uint16_t>(channelCount);
     
     wavData.insert(wavData.end(), {'f', 'm', 't', ' '});
-    wavData.insert(wavData.end(), reinterpret_cast<uint8_t*>(&fmtChunkSize), reinterpret_cast<uint8_t*>(&fmtChunkSize) + 4);
-    wavData.insert(wavData.end(), reinterpret_cast<uint8_t*>(&audioFormat), reinterpret_cast<uint8_t*>(&audioFormat) + 2);
-    wavData.insert(wavData.end(), reinterpret_cast<uint8_t*>(&numChannels), reinterpret_cast<uint8_t*>(&numChannels) + 2);
-    wavData.insert(wavData.end(), reinterpret_cast<uint8_t*>(&sampleRateHz), reinterpret_cast<uint8_t*>(&sampleRateHz) + 4);
-    wavData.insert(wavData.end(), reinterpret_cast<uint8_t*>(&byteRate), reinterpret_cast<uint8_t*>(&byteRate) + 4);
-    wavData.insert(wavData.end(), reinterpret_cast<uint8_t*>(&blockAlign), reinterpret_cast<uint8_t*>(&blockAlign) + 2);
-    short bitsPerSample = static_cast<short>(bitDepth);
-    wavData.insert(wavData.end(), reinterpret_cast<uint8_t*>(&bitsPerSample), reinterpret_cast<uint8_t*>(&bitsPerSample) + 2);
+    wavData.insert(wavData.end(), reinterpret_cast<const uint8_t*>(&fmtChunkSize), reinterpret_cast<const uint8_t*>(&fmtChunkSize) + 4);
+    wavData.insert(wavData.end(), reinterpret_cast<const uint8_t*>(&audioFormat), reinterpret_cast<const uint8_t*>(&audioFormat) + 2);
+    wavData.insert(wavData.end(), reinterpret_cast<const uint8_t*>(&numChannels), reinterpret_cast<const uint8_t*>(&numChannels) + 2);
+    wavData.insert(wavData.end(), reinterpret_cast<const uint8_t*>(&sampleRateHz), reinterpret_cast<const uint8_t*>(&sampleRateHz) + 4);
+    wavData.insert(wavData.end(), reinterpret_cast<const uint8_t*>(&byteRate), reinterpret_cast<const uint8_t*>(&byteRate) + 4);
+    wavData.insert(wavData.end(), reinterpret_cast<const uint8_t*>(&blockAlign), reinterpret_cast<const uint8_t*>(&blockAlign) + 2);
+    const uint16_t bitsPerSample = static_cast<uint16_t>(bitDepth);
+    wavData.insert(wavData.end(), reinterpret_cast<const uint8_t*>(&bitsPerSample), reinterpret_cast<const uint8_t*>(&bitsPerSample) + 2);
+    if (channelCount > 2) {
+        const uint16_t extensionSize = 22;
+        const uint16_t validBitsPerSample = static_cast<uint16_t>(bitDepth);
+        const uint32_t channelMask = 0;
+        const uint8_t subFormat[16] = {
+            static_cast<uint8_t>(subFormatCode), 0, 0, 0,
+            0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71
+        };
+        wavData.insert(wavData.end(),
+            reinterpret_cast<const uint8_t*>(&extensionSize),
+            reinterpret_cast<const uint8_t*>(&extensionSize) + 2);
+        wavData.insert(wavData.end(),
+            reinterpret_cast<const uint8_t*>(&validBitsPerSample),
+            reinterpret_cast<const uint8_t*>(&validBitsPerSample) + 2);
+        wavData.insert(wavData.end(),
+            reinterpret_cast<const uint8_t*>(&channelMask),
+            reinterpret_cast<const uint8_t*>(&channelMask) + 4);
+        wavData.insert(wavData.end(), subFormat, subFormat + sizeof(subFormat));
+    }
     
     // data sub-chunk
     wavData.insert(wavData.end(), {'d', 'a', 't', 'a'});
-    wavData.insert(wavData.end(), reinterpret_cast<uint8_t*>(&dataSize), reinterpret_cast<uint8_t*>(&dataSize) + 4);
+    wavData.insert(wavData.end(), reinterpret_cast<const uint8_t*>(&dataSize), reinterpret_cast<const uint8_t*>(&dataSize) + 4);
     
     // Write audio data
     size_t headerSize = wavData.size();
     wavData.resize(headerSize + dataSize);
     uint8_t* outPtr = wavData.data() + headerSize;
     
-    int totalSamples = static_cast<int>(sampleFrameCount * channelCount);
     if (bitDepth == 16) {
         // TPDF Dithering: Triangular Probability Density Function
         // Eliminates quantization distortion when converting Float to Int16
         uint32_t rng_state = 123456789;
         
 #if defined(__x86_64__) || defined(_M_X64)
-        int i = 0;
+        size_t i = 0;
         __m128i rng = _mm_set_epi32(rng_state ^ 0x12345678, rng_state ^ 0x9ABCDEF0, 
                                     rng_state ^ 0x0FEDCBA9, rng_state ^ 0x87654321);
         __m128 scale32k = _mm_set1_ps(32768.0f);
@@ -150,7 +367,7 @@ Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeWav(
         __m128 offset = _mm_set1_ps(-0.5f);
         __m128i mask = _mm_set1_epi32(0xFFFF);
         
-        for (; i <= totalSamples - 4; i += 4) {
+        for (; i + 4 <= totalSamples; i += 4) {
             rng = _mm_xor_si128(rng, _mm_slli_epi32(rng, 13));
             rng = _mm_xor_si128(rng, _mm_srli_epi32(rng, 17));
             rng = _mm_xor_si128(rng, _mm_slli_epi32(rng, 5));
@@ -189,7 +406,7 @@ Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeWav(
             outPtr += 2;
         }
 #else
-        for (int i = 0; i < totalSamples; ++i) {
+        for (size_t i = 0; i < totalSamples; ++i) {
             float sample = pcmSamples[i];
             rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
             float r1 = (float)(rng_state & 0xFFFF) * (1.0f / 65535.0f) - 0.5f;
@@ -210,7 +427,7 @@ Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeWav(
         const float max_val = 8388607.0f; // 2^23 - 1
         const float min_val = -8388608.0f;
         
-        for (int i = 0; i < totalSamples; ++i) {
+        for (size_t i = 0; i < totalSamples; ++i) {
             float sample = pcmSamples[i];
             
             rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
@@ -233,13 +450,26 @@ Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeWav(
             outPtr += 3;
         }
     } else {
-        std::memcpy(outPtr, pcmSamples, totalSamples * sizeof(float));
+        if (totalSamples != 0) {
+            std::memcpy(outPtr, pcmSamples, totalSamples * sizeof(float));
+        }
     }
+    if (dataPadding != 0) wavData.push_back(0);
     
     if (metadata && !metadata->isEmpty()) {
-        return metadata::RiffInfoWriter::appendInfoChunk(wavData, *metadata);
+        auto result = metadata::RiffInfoWriter::insertMetadataChunks(
+            wavData, *metadata);
+        if (!result) {
+            return makeUnexpected(AudioError{
+                "Unable to insert WAV metadata into the RIFF chunk layout", 0});
+        }
+        return std::move(*result);
     }
     return wavData;
+} catch (const std::bad_alloc&) {
+    return makeUnexpected(AudioError{"Insufficient memory while encoding WAV", 0});
+} catch (const std::length_error&) {
+    return makeUnexpected(AudioError{"WAV output exceeds container limits", 0});
 }
 
 Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeFlac(
@@ -384,7 +614,9 @@ Expected<bool, AudioError> AudioWriter::writeFile(
     const AudioMetadata* metadata
 ) {
     const std::string extension = lowercaseExtension(filePath);
-    const int defaultQuality = extension == "mp3" ? 192 : 16;
+    const int defaultQuality = extension == "mp3"
+        ? (audioData.format.sampleRateHz >= 32000 ? 192 : 128)
+        : 16;
     return writeFile(filePath, audioData, defaultQuality, metadata);
 }
 
@@ -409,6 +641,59 @@ Expected<bool, AudioError> AudioWriter::writeToFile(
 // ============================================================================
 // WINDOWS IMPLEMENTATION
 // ============================================================================
+
+namespace {
+
+bool writeHandleExactly(
+    HANDLE fileHandle,
+    const void* data,
+    size_t size,
+    DWORD& error)
+{
+    const auto* cursor = static_cast<const uint8_t*>(data);
+    while (size != 0) {
+        const DWORD requested = static_cast<DWORD>(
+            (std::min)(size,
+                static_cast<size_t>((std::numeric_limits<DWORD>::max)())));
+        DWORD written = 0;
+        if (!WriteFile(fileHandle, cursor, requested, &written, nullptr)) {
+            error = GetLastError();
+            return false;
+        }
+        if (written == 0) {
+            error = ERROR_WRITE_FAULT;
+            return false;
+        }
+        cursor += written;
+        size -= written;
+    }
+    return true;
+}
+
+bool writeHandleAt(
+    HANDLE fileHandle,
+    LONGLONG offset,
+    const void* data,
+    size_t size,
+    DWORD& error)
+{
+    LARGE_INTEGER position;
+    position.QuadPart = offset;
+    if (!SetFilePointerEx(fileHandle, position, nullptr, FILE_BEGIN)) {
+        error = GetLastError();
+        return false;
+    }
+    return writeHandleExactly(fileHandle, data, size, error);
+}
+
+void encodeUint32LE(uint8_t* destination, uint32_t value) {
+    destination[0] = static_cast<uint8_t>(value & 0xFF);
+    destination[1] = static_cast<uint8_t>((value >> 8) & 0xFF);
+    destination[2] = static_cast<uint8_t>((value >> 16) & 0xFF);
+    destination[3] = static_cast<uint8_t>((value >> 24) & 0xFF);
+}
+
+} // namespace
 
 struct AudioWriteStream::Impl {
     HANDLE    fileHandle = INVALID_HANDLE_VALUE;
@@ -464,11 +749,38 @@ Expected<bool, AudioError> AudioWriteStream::open(
     int sampleRateHz,
     int channelCount,
     int bitDepth_or_bitrate,
-    const AudioMetadata* /*metadata*/
+    const AudioMetadata* metadata
 ) {
     if (!m_impl) return makeUnexpected(AudioError{"Stream object moved-from", 0});
     if (m_impl->fileHandle != INVALID_HANDLE_VALUE) {
         return makeUnexpected(AudioError{"Stream already open", 0});
+    }
+    if (metadata != nullptr && !metadata->isEmpty()) {
+        return makeUnexpected(AudioError{
+            "AudioWriteStream does not support metadata; use AudioWriter::writeFile()",
+            0});
+    }
+    if (format == FileFormat::Wave) {
+        if (sampleRateHz < 8000 || sampleRateHz > 192000 ||
+            channelCount < 1 || channelCount > 8) {
+            return makeUnexpected(AudioError{
+                "WAV stream sample rate or channel count is invalid", 0});
+        }
+        if (bitDepth_or_bitrate != 16 && bitDepth_or_bitrate != 24 &&
+            bitDepth_or_bitrate != 32) {
+            return makeUnexpected(AudioError{
+                "WAV stream bitDepth must be 16, 24, or 32", 0});
+        }
+    } else if (format == FileFormat::Mp3) {
+        if (sampleRateHz < 8000 || sampleRateHz > 48000 ||
+            channelCount < 1 || channelCount > 2 ||
+            bitDepth_or_bitrate < 8 || bitDepth_or_bitrate > 320) {
+            return makeUnexpected(AudioError{
+                "MP3 stream sample rate, channels, or bitrate is invalid", 0});
+        }
+    } else {
+        return makeUnexpected(AudioError{
+            "AudioWriteStream: unsupported format", 0});
     }
 
 #ifdef _WIN32
@@ -495,11 +807,6 @@ Expected<bool, AudioError> AudioWriteStream::open(
     if (format == FileFormat::Wave) {
         m_impl->isWav    = true;
         m_impl->bitDepth = bitDepth_or_bitrate;
-        if (m_impl->bitDepth != 16 && m_impl->bitDepth != 24 && m_impl->bitDepth != 32) {
-            CloseHandle(hFile);
-            m_impl->fileHandle = INVALID_HANDLE_VALUE;
-            return makeUnexpected(AudioError{"WAV stream: bitDepth must be 16, 24, or 32", 0});
-        }
 
         // Write a WAV header with placeholder sizes (patched in close())
         uint8_t header[44];
@@ -526,16 +833,18 @@ Expected<bool, AudioError> AudioWriteStream::open(
         memcpy(header + 36, "data", 4);
         // header[4..7] and header[40..43] are zero (patched in close())
 
-        DWORD bw;
-        WriteFile(hFile, header, 44, &bw, nullptr);
+        DWORD writeError = ERROR_SUCCESS;
+        if (!writeHandleExactly(hFile, header, sizeof(header), writeError)) {
+            CloseHandle(hFile);
+            m_impl->fileHandle = INVALID_HANDLE_VALUE;
+            return makeUnexpected(AudioError{
+                "Failed to write WAV stream header",
+                static_cast<int>(writeError)});
+        }
     } else if (format == FileFormat::Mp3) {
         m_impl->isWav      = false;
         m_impl->mp3Bitrate = bitDepth_or_bitrate;
         m_impl->mp3PcmBuffer.clear();
-    } else {
-        CloseHandle(hFile);
-        m_impl->fileHandle = INVALID_HANDLE_VALUE;
-        return makeUnexpected(AudioError{"AudioWriteStream: unsupported format", 0});
     }
 
     return true;
@@ -548,18 +857,75 @@ Expected<bool, AudioError> AudioWriteStream::writeChunk(
     if (!m_impl || m_impl->fileHandle == INVALID_HANDLE_VALUE) {
         return makeUnexpected(AudioError{"Stream not open", 0});
     }
-    if (!pcmSamples || sampleFrameCount == 0) return true;
+    if (sampleFrameCount == 0) return true;
+    if (!pcmSamples) {
+        return makeUnexpected(AudioError{
+            "AudioWriteStream samples are null", 0});
+    }
 
     int ch = m_impl->channels;
+    const size_t channelCount = static_cast<size_t>(ch);
+    if (sampleFrameCount >
+        (std::numeric_limits<size_t>::max)() / channelCount) {
+        return makeUnexpected(AudioError{
+            "AudioWriteStream sample count overflows", 0});
+    }
+    const size_t totalSampleCount = sampleFrameCount * channelCount;
+    if (totalSampleCount >
+        static_cast<size_t>((std::numeric_limits<int>::max)())) {
+        return makeUnexpected(AudioError{
+            "AudioWriteStream chunk exceeds the supported size", 0});
+    }
+    const int totalSamples = static_cast<int>(totalSampleCount);
 
     if (m_impl->isWav) {
         // Convert float PCM to target bit depth and write directly to disk
-        int totalSamples   = static_cast<int>(sampleFrameCount * ch);
         int bytesPerSample = m_impl->bitDepth / 8;
-        size_t chunkBytes  = static_cast<size_t>(totalSamples) * bytesPerSample;
+        const uint64_t frameBytes =
+            static_cast<uint64_t>(channelCount) * bytesPerSample;
+        const uint64_t currentFrames =
+            static_cast<uint64_t>(m_impl->totalSamplesWritten);
+        const uint64_t maxFrames =
+            ((std::numeric_limits<uint32_t>::max)() - 36ull) / frameBytes;
+        if (m_impl->totalSamplesWritten < 0 ||
+            currentFrames > maxFrames ||
+            static_cast<uint64_t>(sampleFrameCount) >
+                maxFrames - currentFrames) {
+            return makeUnexpected(AudioError{
+                "WAV stream exceeds RIFF size limits", 0});
+        }
+        const uint64_t resultingDataBytes =
+            (currentFrames + static_cast<uint64_t>(sampleFrameCount))
+            * frameBytes;
+        if (36ull + resultingDataBytes + (resultingDataBytes & 1ull) >
+            (std::numeric_limits<uint32_t>::max)()) {
+            return makeUnexpected(AudioError{
+                "WAV stream exceeds RIFF size limits", 0});
+        }
 
+        if (totalSampleCount >
+            (std::numeric_limits<size_t>::max)() /
+                static_cast<size_t>(bytesPerSample)) {
+            return makeUnexpected(AudioError{
+                "WAV stream chunk size overflows", 0});
+        }
+        const size_t chunkBytes =
+            totalSampleCount * static_cast<size_t>(bytesPerSample);
+        if (chunkBytes >
+            static_cast<size_t>((std::numeric_limits<DWORD>::max)())) {
+            return makeUnexpected(AudioError{
+                "WAV stream chunk exceeds the Windows write limit", 0});
+        }
+        if (m_impl->bitDepth != 32) {
+            for (size_t i = 0; i < totalSampleCount; ++i) {
+                if (!std::isfinite(pcmSamples[i])) {
+                    return makeUnexpected(AudioError{
+                        "WAV PCM stream contains a non-finite value", 0});
+                }
+            }
+        }
         // Use stack buffer for small chunks, heap for large
-        constexpr size_t STACK_LIMIT = 32768;
+        constexpr size_t STACK_LIMIT = 4096;
         uint8_t stackBuf[STACK_LIMIT];
         std::vector<uint8_t> heapBuf;
         uint8_t* outBuf;
@@ -567,7 +933,15 @@ Expected<bool, AudioError> AudioWriteStream::writeChunk(
         if (chunkBytes <= STACK_LIMIT) {
             outBuf = stackBuf;
         } else {
-            heapBuf.resize(chunkBytes);
+            try {
+                heapBuf.resize(chunkBytes);
+            } catch (const std::bad_alloc&) {
+                return makeUnexpected(AudioError{
+                    "Insufficient memory for WAV stream chunk", 0});
+            } catch (const std::length_error&) {
+                return makeUnexpected(AudioError{
+                    "WAV stream chunk exceeds container limits", 0});
+            }
             outBuf = heapBuf.data();
         }
 
@@ -690,19 +1064,41 @@ Expected<bool, AudioError> AudioWriteStream::writeChunk(
             memcpy(ptr, pcmSamples, totalSamples * sizeof(float));
         }
 
-        DWORD bw;
-        if (!WriteFile(m_impl->fileHandle, outBuf, static_cast<DWORD>(chunkBytes), &bw, nullptr)) {
-            return makeUnexpected(AudioError{"Failed to write WAV chunk", static_cast<int>(GetLastError())});
+        DWORD writeError = ERROR_SUCCESS;
+        if (!writeHandleExactly(
+                m_impl->fileHandle, outBuf, chunkBytes, writeError)) {
+            CloseHandle(m_impl->fileHandle);
+            m_impl->fileHandle = INVALID_HANDLE_VALUE;
+            return makeUnexpected(AudioError{
+                "Failed to write WAV stream chunk",
+                static_cast<int>(writeError)});
         }
         m_impl->totalSamplesWritten += static_cast<int64_t>(sampleFrameCount);
 
     } else {
         // MP3: accumulate interleaved PCM (encode all at once in close())
-        size_t totalFloats = sampleFrameCount * ch;
-        m_impl->mp3PcmBuffer.insert(
-            m_impl->mp3PcmBuffer.end(),
-            pcmSamples, pcmSamples + totalFloats
-        );
+        if (static_cast<uint64_t>(sampleFrameCount) >
+            static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()
+                - m_impl->totalSamplesWritten)) {
+            return makeUnexpected(AudioError{
+                "MP3 stream sample count overflows", 0});
+        }
+        if (totalSampleCount >
+            m_impl->mp3PcmBuffer.max_size() - m_impl->mp3PcmBuffer.size()) {
+            return makeUnexpected(AudioError{
+                "MP3 stream buffer exceeds container limits", 0});
+        }
+        try {
+            m_impl->mp3PcmBuffer.insert(
+                m_impl->mp3PcmBuffer.end(),
+                pcmSamples, pcmSamples + totalSampleCount);
+        } catch (const std::bad_alloc&) {
+            return makeUnexpected(AudioError{
+                "Insufficient memory for MP3 stream buffer", 0});
+        } catch (const std::length_error&) {
+            return makeUnexpected(AudioError{
+                "MP3 stream buffer exceeds container limits", 0});
+        }
         m_impl->totalSamplesWritten += static_cast<int64_t>(sampleFrameCount);
     }
 
@@ -714,24 +1110,51 @@ Expected<bool, AudioError> AudioWriteStream::close() {
         return makeUnexpected(AudioError{"Stream not open", 0});
     }
 
-    DWORD bw;
+    const auto closeWithError = [this](const char* message, DWORD error) {
+        CloseHandle(m_impl->fileHandle);
+        m_impl->fileHandle = INVALID_HANDLE_VALUE;
+        return makeUnexpected(AudioError{message, static_cast<int>(error)});
+    };
 
     if (m_impl->isWav) {
-        // Patch RIFF header sizes
-        int bytesPerSample = m_impl->bitDepth / 8;
-        int dataSize = static_cast<int>(
-            m_impl->totalSamplesWritten * m_impl->channels * bytesPerSample
-        );
-        int riffSize = 36 + dataSize;
+        const uint64_t bytesPerFrame =
+            static_cast<uint64_t>(m_impl->channels) *
+            static_cast<uint64_t>(m_impl->bitDepth / 8);
+        if (m_impl->totalSamplesWritten < 0) {
+            return closeWithError("Invalid WAV stream frame count", ERROR_INVALID_DATA);
+        }
+        const uint64_t frameCount =
+            static_cast<uint64_t>(m_impl->totalSamplesWritten);
+        if (frameCount >
+            (static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()) -
+             36u) / bytesPerFrame) {
+            return closeWithError(
+                "WAV stream exceeds RIFF size limits", ERROR_FILE_TOO_LARGE);
+        }
+        const uint64_t dataSize = frameCount * bytesPerFrame;
+        const uint64_t dataPadding = dataSize & 1u;
+        const uint64_t riffSize = 36u + dataSize + dataPadding;
+        if (dataSize > (std::numeric_limits<uint32_t>::max)() ||
+            riffSize > (std::numeric_limits<uint32_t>::max)()) {
+            return closeWithError("WAV stream exceeds RIFF size limits", ERROR_FILE_TOO_LARGE);
+        }
 
-        LARGE_INTEGER pos;
-        pos.QuadPart = 4;
-        SetFilePointerEx(m_impl->fileHandle, pos, nullptr, FILE_BEGIN);
-        WriteFile(m_impl->fileHandle, &riffSize, 4, &bw, nullptr);
+        DWORD writeError = ERROR_SUCCESS;
+        const uint8_t padding = 0;
+        if (dataPadding != 0 &&
+            !writeHandleExactly(m_impl->fileHandle, &padding, 1, writeError)) {
+            return closeWithError("Failed to pad WAV stream data", writeError);
+        }
 
-        pos.QuadPart = 40;
-        SetFilePointerEx(m_impl->fileHandle, pos, nullptr, FILE_BEGIN);
-        WriteFile(m_impl->fileHandle, &dataSize, 4, &bw, nullptr);
+        uint8_t sizeBytes[4];
+        encodeUint32LE(sizeBytes, static_cast<uint32_t>(riffSize));
+        if (!writeHandleAt(m_impl->fileHandle, 4, sizeBytes, sizeof(sizeBytes), writeError)) {
+            return closeWithError("Failed to patch WAV RIFF size", writeError);
+        }
+        encodeUint32LE(sizeBytes, static_cast<uint32_t>(dataSize));
+        if (!writeHandleAt(m_impl->fileHandle, 40, sizeBytes, sizeof(sizeBytes), writeError)) {
+            return closeWithError("Failed to patch WAV data size", writeError);
+        }
 
     } else if (!m_impl->mp3PcmBuffer.empty()) {
         // Encode all accumulated PCM via Mp3Codec (compiled in its own TU)
@@ -750,12 +1173,26 @@ Expected<bool, AudioError> AudioWriteStream::close() {
             return makeUnexpected(result.error());
         }
         const auto& mp3Data = result.value();
-        WriteFile(m_impl->fileHandle, mp3Data.data(),
-                  static_cast<DWORD>(mp3Data.size()), &bw, nullptr);
+        DWORD writeError = ERROR_SUCCESS;
+        if (!writeHandleExactly(
+                m_impl->fileHandle, mp3Data.data(),
+                mp3Data.size(), writeError)) {
+            m_impl->mp3PcmBuffer.clear();
+            return closeWithError("Failed to write MP3 stream data", writeError);
+        }
         m_impl->mp3PcmBuffer.clear();
     }
 
-    CloseHandle(m_impl->fileHandle);
+    if (!FlushFileBuffers(m_impl->fileHandle)) {
+        return closeWithError(
+            "Failed to flush output stream", GetLastError());
+    }
+    if (!CloseHandle(m_impl->fileHandle)) {
+        const DWORD closeError = GetLastError();
+        m_impl->fileHandle = INVALID_HANDLE_VALUE;
+        return makeUnexpected(AudioError{
+            "Failed to close output stream", static_cast<int>(closeError)});
+    }
     m_impl->fileHandle = INVALID_HANDLE_VALUE;
     return true;
 }

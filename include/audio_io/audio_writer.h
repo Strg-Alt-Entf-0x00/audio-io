@@ -16,6 +16,26 @@
 
 namespace audio_io {
 
+enum class Mp3RateMode : uint8_t {
+    ConstantBitrate = 0,
+    VariableBitrate = 1,
+    AverageBitrate = 2
+};
+
+struct AUDIO_IO_API Mp3EncodeOptions {
+    // CBR bitrate, ABR average target, or VBR maximum. Zero selects a default.
+    int bitrateKbps = 0;
+    // Protects audio frames; the generated Xing/Info frame is unprotected.
+    bool enableCrc = false;
+    Mp3RateMode rateMode = Mp3RateMode::ConstantBitrate;
+    // VBR scale: 0 is the highest bit budget, 9 the lowest.
+    int vbrQuality = 4;
+    // Embed a Xing/Info frame for stream counts and seeking.
+    bool writeXingHeader = true;
+    // Store encoder delay and padding; requires writeXingHeader.
+    bool writeGaplessInfo = true;
+};
+
 // Audio file writer class
 class AUDIO_IO_API AudioWriter {
 public:
@@ -36,31 +56,63 @@ public:
     // Parameters:
     //   pcmSamples: Float samples normalized to [-1.0, 1.0], interleaved (L,R,L,R for stereo)
     //   sampleFrameCount: Number of sample frames (stereo frame = 2 samples)
-    //   sampleRateHz: Sample rate (32000, 44100, or 48000 Hz)
+    //   sampleRateHz: Standard MPEG-1, MPEG-2, or MPEG-2.5 sample rate
     //   channelCount: 1 (mono) or 2 (stereo)
-    //   bitrateKbps: Target bitrate (128, 192, 256, or 320 kbps recommended)
+    //   bitrateKbps: CBR bitrate valid for the selected MPEG version
     //   metadata: Optional tags to embed (title, artist, album, genre, comment, year, track)
     Expected<std::vector<uint8_t>, AudioError> encodeMp3(
         const float* pcmSamples,
         int64_t sampleFrameCount,
         int sampleRateHz,
         int channelCount,
-        int bitrateKbps = 320,
+        int bitrateKbps,
+        const AudioMetadata* metadata = nullptr
+    );
+
+    // Encode MP3 with explicit rate-control and frame options.
+    Expected<std::vector<uint8_t>, AudioError> encodeMp3(
+        const float* pcmSamples,
+        int64_t sampleFrameCount,
+        int sampleRateHz,
+        int channelCount,
+        const Mp3EncodeOptions& options,
+        const AudioMetadata* metadata = nullptr
+    );
+
+    // Without an explicit bitrate, uses 320 kbit/s for MPEG-1 and
+    // 128 kbit/s for MPEG-2/2.5.
+    Expected<std::vector<uint8_t>, AudioError> encodeMp3(
+        const float* pcmSamples,
+        int64_t sampleFrameCount,
+        int sampleRateHz,
+        int channelCount,
         const AudioMetadata* metadata = nullptr
     );
 
     // Convenience: encode from AudioData
     Expected<std::vector<uint8_t>, AudioError> encodeMp3(
         const AudioData& audioData,
-        int bitrateKbps = 320,
+        int bitrateKbps,
+        const AudioMetadata* metadata = nullptr
+    );
+
+    Expected<std::vector<uint8_t>, AudioError> encodeMp3(
+        const AudioData& audioData,
+        const Mp3EncodeOptions& options,
+        const AudioMetadata* metadata = nullptr
+    );
+
+    // Uses the same version-appropriate default bitrate as the PCM overload.
+    Expected<std::vector<uint8_t>, AudioError> encodeMp3(
+        const AudioData& audioData,
         const AudioMetadata* metadata = nullptr
     );
 
     // WAV ENCODING
     // Encode PCM samples to WAV format.
     // Returns WAV file bytes ready to write to disk.
-    // If metadata is provided, a RIFF INFO LIST chunk is appended and the
-    // RIFF header size is updated automatically.
+    // If metadata is provided, RIFF INFO and supported BWF chunks are inserted
+    // before audio data and the RIFF header size is updated automatically.
     //
     // bitDepth: 16 (default, standard PCM) or 32 (IEEE float)
     // metadata: Optional tags to embed (INAM, IART, IPRD, IGNR, ICMT, ICRD, ITRK)
@@ -104,7 +156,8 @@ public:
     // WAV, MP3, FLAC (.flac), or Ogg-FLAC (.oga/.ogg).
     // quality: MP3 bitrate; WAV depth (16/24-bit PCM or 32-bit float); FLAC
     // integer depth (4-32 bits). The overload without quality chooses a
-    // format-appropriate default.
+    // format-appropriate default (MP3: 192 kbit/s for MPEG-1, 128 kbit/s
+    // for MPEG-2/2.5).
     Expected<bool, AudioError> writeFile(
         const std::filesystem::path& filePath,
         const AudioData& audioData,
@@ -223,6 +276,7 @@ public:
     // bitDepth_or_bitrate:
     //   - For WAV: 16, 24, or 32
     //   - For MP3: Target bitrate in kbps (e.g. 128, 192, 256, 320)
+    // Non-empty metadata is not supported by AudioWriteStream; use writeFile().
     Expected<bool, AudioError> open(
         const std::filesystem::path& filePath,
         FileFormat format,

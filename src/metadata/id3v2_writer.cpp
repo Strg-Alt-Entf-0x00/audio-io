@@ -3,9 +3,88 @@
 
 #include "id3v2_writer.h"
 
-
 namespace audio_io {
 namespace metadata {
+
+namespace {
+
+constexpr size_t kMaxId3TagSize = 0x0FFFFFFF;
+
+Expected<std::vector<uint8_t>, std::string> encodeUtf8AsUtf16Le(
+    const std::string& value) {
+    if (value.size() > (kMaxId3TagSize - 18) / 2) {
+        return makeUnexpected(std::string("ID3v2 tag exceeds the supported size"));
+    }
+
+    std::vector<uint8_t> encoded;
+    encoded.reserve(2 + value.size() * 2);
+    encoded.push_back(0xFF);
+    encoded.push_back(0xFE);
+
+    const auto appendCodeUnit = [&encoded](uint16_t codeUnit) {
+        encoded.push_back(static_cast<uint8_t>(codeUnit & 0xFF));
+        encoded.push_back(static_cast<uint8_t>(codeUnit >> 8));
+    };
+
+    size_t index = 0;
+    while (index < value.size()) {
+        const uint8_t first = static_cast<uint8_t>(value[index]);
+        uint32_t codePoint = 0;
+        size_t continuationCount = 0;
+
+        if (first <= 0x7F) {
+            codePoint = first;
+        } else if (first >= 0xC2 && first <= 0xDF) {
+            codePoint = first & 0x1F;
+            continuationCount = 1;
+        } else if (first >= 0xE0 && first <= 0xEF) {
+            codePoint = first & 0x0F;
+            continuationCount = 2;
+        } else if (first >= 0xF0 && first <= 0xF4) {
+            codePoint = first & 0x07;
+            continuationCount = 3;
+        } else {
+            return makeUnexpected(std::string("MP3 metadata is not valid UTF-8"));
+        }
+
+        if (continuationCount > value.size() - index - 1) {
+            return makeUnexpected(std::string("MP3 metadata is not valid UTF-8"));
+        }
+        for (size_t offset = 1; offset <= continuationCount; ++offset) {
+            const uint8_t continuation =
+                static_cast<uint8_t>(value[index + offset]);
+            if ((continuation & 0xC0) != 0x80) {
+                return makeUnexpected(std::string("MP3 metadata is not valid UTF-8"));
+            }
+            if (offset == 1 &&
+                ((first == 0xE0 && continuation < 0xA0) ||
+                 (first == 0xED && continuation >= 0xA0) ||
+                 (first == 0xF0 && continuation < 0x90) ||
+                 (first == 0xF4 && continuation >= 0x90))) {
+                return makeUnexpected(std::string("MP3 metadata is not valid UTF-8"));
+            }
+            codePoint = (codePoint << 6) | (continuation & 0x3F);
+        }
+        index += continuationCount + 1;
+
+        if (codePoint == 0) {
+            return makeUnexpected(std::string(
+                "MP3 metadata must not contain embedded null characters"));
+        }
+
+        if (codePoint <= 0xFFFF) {
+            appendCodeUnit(static_cast<uint16_t>(codePoint));
+        } else {
+            codePoint -= 0x10000;
+            appendCodeUnit(static_cast<uint16_t>(0xD800 + (codePoint >> 10)));
+            appendCodeUnit(static_cast<uint16_t>(0xDC00 + (codePoint & 0x3FF)));
+        }
+    }
+
+    return encoded;
+}
+
+} // namespace
 
 // ============================================================================
 // Private helpers
@@ -26,11 +105,11 @@ void Id3v2Writer::writeSynchsafeInt(std::vector<uint8_t>& buf, uint32_t value) {
     buf.push_back(static_cast<uint8_t>(value & 0x7F));
 }
 
-void Id3v2Writer::writeTextFrame(std::vector<uint8_t>& buf, const char id[4], const std::string& value) {
-    if (value.empty()) return;
-
-    // Frame content: encoding byte (0x03 = UTF-8) + UTF-8 string (no null terminator needed)
-    uint32_t contentSize = 1 + static_cast<uint32_t>(value.size());
+void Id3v2Writer::writeTextFrame(
+    std::vector<uint8_t>& buf, const char id[4],
+    const std::vector<uint8_t>& utf16Text) {
+    const uint32_t contentSize =
+        1 + static_cast<uint32_t>(utf16Text.size());
 
     // Frame ID (4 bytes)
     buf.push_back(static_cast<uint8_t>(id[0]));
@@ -42,61 +121,129 @@ void Id3v2Writer::writeTextFrame(std::vector<uint8_t>& buf, const char id[4], co
     // Frame flags (2 bytes, all zero)
     buf.push_back(0x00);
     buf.push_back(0x00);
-    // Content: encoding + UTF-8 text
-    buf.push_back(0x03); // UTF-8
-    for (char c : value) buf.push_back(static_cast<uint8_t>(c));
+    buf.push_back(0x01);
+    buf.insert(buf.end(), utf16Text.begin(), utf16Text.end());
 }
 
-void Id3v2Writer::writeCommentFrame(std::vector<uint8_t>& buf, const std::string& comment) {
-    if (comment.empty()) return;
-
-    // COMM frame: encoding(1) + language(3) + short description(1, empty) + text
-    // We use UTF-8, language "eng", empty short description
-    uint32_t contentSize = 1 + 3 + 1 + static_cast<uint32_t>(comment.size());
+void Id3v2Writer::writeCommentFrame(
+    std::vector<uint8_t>& buf,
+    const std::vector<uint8_t>& utf16Comment) {
+    const uint32_t contentSize =
+        1 + 3 + 2 + 2 + static_cast<uint32_t>(utf16Comment.size());
 
     buf.push_back('C'); buf.push_back('O'); buf.push_back('M'); buf.push_back('M');
     writeUint32BE(buf, contentSize);
-    buf.push_back(0x00); buf.push_back(0x00); // flags
-    buf.push_back(0x03); // encoding: UTF-8
-    buf.push_back('e'); buf.push_back('n'); buf.push_back('g'); // language
-    buf.push_back(0x00); // empty short description (null terminator)
-    for (char c : comment) buf.push_back(static_cast<uint8_t>(c));
+    buf.push_back(0x00); buf.push_back(0x00);
+    buf.push_back(0x01);
+    buf.push_back('e'); buf.push_back('n'); buf.push_back('g');
+    buf.push_back(0xFF); buf.push_back(0xFE);
+    buf.push_back(0x00); buf.push_back(0x00);
+    buf.insert(buf.end(), utf16Comment.begin(), utf16Comment.end());
 }
 
 // ============================================================================
 // Public API
 // ============================================================================
 
-std::vector<uint8_t> Id3v2Writer::prependTag(
+Expected<std::vector<uint8_t>, std::string> Id3v2Writer::prependTag(
     const std::vector<uint8_t>& mp3,
     const AudioMetadata& metadata)
 {
     if (metadata.isEmpty()) return mp3;
 
+    if (!metadata.coverArtData.empty() ||
+        !metadata.coverArtMimeType.empty() ||
+        metadata.bwf.hasData) {
+        return makeUnexpected(std::string(
+            "MP3 ID3v2 encoding does not support cover art or BWF metadata"));
+    }
+
+    constexpr size_t maxTagSize = kMaxId3TagSize;
+    size_t tagPayloadSize = 0;
+    const auto accountFrame = [&tagPayloadSize](size_t valueSize,
+                                                 size_t overhead) {
+        if (valueSize > maxTagSize - overhead) return false;
+        const size_t frameSize = valueSize + overhead;
+        if (tagPayloadSize > maxTagSize - frameSize) return false;
+        tagPayloadSize += frameSize;
+        return true;
+    };
+
+    const auto isWithinInputLimit = [](const std::string& value) {
+        return value.size() <= (kMaxId3TagSize - 18) / 2;
+    };
+    if (!isWithinInputLimit(metadata.title) ||
+        !isWithinInputLimit(metadata.artist) ||
+        !isWithinInputLimit(metadata.album) ||
+        !isWithinInputLimit(metadata.genre) ||
+        !isWithinInputLimit(metadata.comment)) {
+        return makeUnexpected(std::string("ID3v2 tag exceeds the supported size"));
+    }
+
     // Build all frames into a buffer
     std::vector<uint8_t> frames;
-    frames.reserve(256);
+    std::string encodingError;
+    const auto appendTextFrame = [&](const char id[4],
+                                     const std::string& value) {
+        if (value.empty()) return true;
+        auto encoded = encodeUtf8AsUtf16Le(value);
+        if (!encoded) {
+            encodingError = encoded.error();
+            return false;
+        }
+        if (!accountFrame(encoded->size(), 11)) {
+            encodingError = "ID3v2 tag exceeds the supported size";
+            return false;
+        }
+        writeTextFrame(frames, id, *encoded);
+        return true;
+    };
+    if (!appendTextFrame("TIT2", metadata.title) ||
+        !appendTextFrame("TPE1", metadata.artist) ||
+        !appendTextFrame("TALB", metadata.album) ||
+        !appendTextFrame("TCON", metadata.genre)) {
+        return makeUnexpected(encodingError);
+    }
 
-    writeTextFrame(frames, "TIT2", metadata.title);
-    writeTextFrame(frames, "TPE1", metadata.artist);
-    writeTextFrame(frames, "TALB", metadata.album);
-    writeTextFrame(frames, "TCON", metadata.genre);
-    writeCommentFrame(frames, metadata.comment);
+    if (!metadata.comment.empty()) {
+        auto encoded = encodeUtf8AsUtf16Le(metadata.comment);
+        if (!encoded) return makeUnexpected(encoded.error());
+        if (!accountFrame(encoded->size(), 18)) {
+            return makeUnexpected(std::string(
+                "ID3v2 tag exceeds the supported size"));
+        }
+        writeCommentFrame(frames, *encoded);
+    }
 
     if (metadata.year > 0) {
-        writeTextFrame(frames, "TYER", std::to_string(metadata.year));
+        if (!appendTextFrame("TYER", std::to_string(metadata.year))) {
+            return makeUnexpected(encodingError);
+        }
     }
     if (metadata.trackNumber > 0) {
-        writeTextFrame(frames, "TRCK", std::to_string(metadata.trackNumber));
+        if (!appendTextFrame("TRCK", std::to_string(metadata.trackNumber))) {
+            return makeUnexpected(encodingError);
+        }
+    }
+    if (metadata.durationMs > 0) {
+        if (!appendTextFrame("TLEN", std::to_string(metadata.durationMs))) {
+            return makeUnexpected(encodingError);
+        }
     }
 
     if (frames.empty()) return mp3;
 
     // Build the ID3v2.3 header (10 bytes)
-    uint32_t tagPayloadSize = static_cast<uint32_t>(frames.size());
+    if (frames.size() != tagPayloadSize) {
+        return makeUnexpected(std::string("ID3v2 tag size calculation mismatch"));
+    }
 
     std::vector<uint8_t> result;
-    result.reserve(10 + tagPayloadSize + mp3.size());
+    const size_t headerAndTagSize = 10 + tagPayloadSize;
+    if (mp3.size() > result.max_size() - headerAndTagSize) {
+        return makeUnexpected(std::string("MP3 file with ID3v2 tag exceeds the supported size"));
+    }
+    result.reserve(headerAndTagSize + mp3.size());
 
     // ID3 identifier
     result.push_back('I'); result.push_back('D'); result.push_back('3');
@@ -105,7 +252,7 @@ std::vector<uint8_t> Id3v2Writer::prependTag(
     // Flags: none
     result.push_back(0x00);
     // Tag size as synchsafe integer
-    writeSynchsafeInt(result, tagPayloadSize);
+    writeSynchsafeInt(result, static_cast<uint32_t>(tagPayloadSize));
 
     // Append frames
     result.insert(result.end(), frames.begin(), frames.end());

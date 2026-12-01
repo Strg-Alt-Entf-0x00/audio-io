@@ -85,8 +85,10 @@ int main() {
         return std::sqrt(re * re + im * im) / count;
     };
 
-    const float tone440 = projectedTone(decoded.value().samples, 48000.0f, 440.0f);
-    const float tone1107 = projectedTone(decoded.value().samples, 48000.0f, 1107.0f);
+    const float tone440 = static_cast<float>(
+        projectedTone(decoded.value().samples, 48000.0f, 440.0f));
+    const float tone1107 = static_cast<float>(
+        projectedTone(decoded.value().samples, 48000.0f, 1107.0f));
     printf("\nTone acceptance: 440Hz=%.6f, 1107Hz=%.6f\n", tone440, tone1107);
     float decodedRms = 0.0f;
     for (float sample : decoded.value().samples) {

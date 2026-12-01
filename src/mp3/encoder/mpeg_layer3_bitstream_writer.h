@@ -13,6 +13,7 @@
 #include <string.h>
 #include "../common/mpeg_layer3_bit_writer.h"
 #include "../common/mpeg_layer3_frame_header_format.h"
+#include "../common/mpeg_layer3_crc.h"
 #include "mpeg_layer3_quantizer.h"
 #include "mpeg_layer3_huffman_encoder.h"
 #include "mpeg_layer3_bit_reservoir_writer.h"
@@ -20,35 +21,18 @@
 /* forward declaration — struct is defined in encoder.h */
 struct mpeg_layer3_encoder;
 
-/* ------------------------------------------------------------------ */
-/* CRC-16 (polynomial 0x8005, as used in MPEG audio)                 */
-/* ------------------------------------------------------------------ */
-
-static inline uint16_t mpeg_layer3_crc16(
-    const uint8_t *data, size_t len, uint16_t init)
-{
-    uint16_t crc = init;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= (uint16_t)(data[i] << 8);
-        for (int b = 0; b < 8; ++b)
-            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x8005u)
-                                  : (uint16_t)(crc << 1);
-    }
-    return crc;
-}
-
-/* ------------------------------------------------------------------ */
 /* Write 4-byte frame header                                          */
 /* ------------------------------------------------------------------ */
 
 static inline void mpeg_layer3_write_frame_header(
     mpeg_layer3_bit_writer              *w,
     struct mpeg_layer3_encoder          *enc,
+    int                                  bitrate_kbps,
     int                                  main_data_begin,
     int                                  padding)
 {
     int sample_rate = enc->cfg.sample_rate;
-    int bitrate     = enc->cfg.bitrate_kbps;
+    int bitrate     = bitrate_kbps;
 
     /* Find table indices */
     int sr_idx  = -1, br_row = -1;
@@ -66,10 +50,15 @@ static inline void mpeg_layer3_write_frame_header(
     for (int i = 1; i < 15; ++i)
         if (mpeg_layer3_bitrate_table[br_row][i] == bitrate) { br_idx = i; break; }
 
-    int ch_mode = (enc->cfg.channels == 1) ? MPEG_LAYER3_HDR_CH_MONO
-                : (enc->cfg.channel_mode_hint == MPEG_LAYER3_CHANNEL_JOINT_STEREO)
-                    ? MPEG_LAYER3_HDR_CH_JOINT_STEREO
-                    : MPEG_LAYER3_HDR_CH_STEREO;
+    int ch_mode = MPEG_LAYER3_HDR_CH_MONO;
+    if (enc->cfg.channels == 2) {
+        if (enc->cfg.channel_mode_hint == MPEG_LAYER3_CHANNEL_JOINT_STEREO)
+            ch_mode = MPEG_LAYER3_HDR_CH_JOINT_STEREO;
+        else if (enc->cfg.channel_mode_hint == MPEG_LAYER3_CHANNEL_DUAL)
+            ch_mode = MPEG_LAYER3_HDR_CH_DUAL;
+        else
+            ch_mode = MPEG_LAYER3_HDR_CH_STEREO;
+    }
     int mode_extension = (ch_mode == MPEG_LAYER3_HDR_CH_JOINT_STEREO) ? 2 : 0;
 
     uint32_t h = mpeg_layer3_frame_header_build(
@@ -255,6 +244,83 @@ static inline void mpeg_layer3_write_scalefactors_mpeg1_short(
     }
 }
 
+static inline int mpeg_layer3_abr_candidate_frame(
+    const struct mpeg_layer3_encoder *enc,
+    int bitrate_index,
+    int available_bits,
+    int *frame_size,
+    int *padding,
+    int *next_padding_remainder)
+{
+    const int sample_rate = enc->cfg.sample_rate;
+    const int bitrate_row = sample_rate >= 32000 ? 0 : 1;
+    const int coefficient = sample_rate < 32000 ? 72 : 144;
+    const int bitrate = mpeg_layer3_bitrate_table[bitrate_row][bitrate_index];
+    const int numerator = coefficient * bitrate * 1000;
+    const int base_size = numerator / sample_rate;
+    int remainder = enc->abr_padding_remainders[bitrate_index] +
+        numerator % sample_rate;
+    const int wants_padding = remainder >= sample_rate;
+
+    *padding = 0;
+    *frame_size = base_size;
+    if (wants_padding &&
+        (int64_t)(base_size + 1) * 8 <= available_bits) {
+        *padding = 1;
+        *frame_size = base_size + 1;
+        remainder -= sample_rate;
+    } else if ((int64_t)base_size * 8 > available_bits) {
+        return 0;
+    }
+
+    *next_padding_remainder = remainder;
+    return 1;
+}
+
+static inline int mpeg_layer3_abr_prepare_frame(
+    struct mpeg_layer3_encoder *enc)
+{
+    const int sample_rate = enc->cfg.sample_rate;
+    const int coefficient = sample_rate < 32000 ? 72 : 144;
+    const int64_t numerator =
+        (int64_t)coefficient * enc->cfg.bitrate_kbps * 8000 +
+        enc->abr_target_remainder;
+    const int64_t target_bits = numerator / sample_rate;
+    const int64_t available_bits = target_bits + enc->abr_credit_bits;
+    if (available_bits < 0 || available_bits > 0x7fffffff)
+        return 0;
+
+    enc->abr_pending_target_remainder =
+        (int)(numerator % sample_rate);
+    enc->abr_frame_budget_bits = (int)available_bits;
+    enc->abr_main_data_budget_bits = -1;
+
+    const int side_size = sample_rate < 32000
+        ? (enc->cfg.channels == 1
+            ? MPEG_LAYER3_SIDE_INFO_SIZE_MPEG2_MONO
+            : MPEG_LAYER3_SIDE_INFO_SIZE_MPEG2_STEREO)
+        : (enc->cfg.channels == 1
+            ? MPEG_LAYER3_SIDE_INFO_SIZE_MPEG1_MONO
+            : MPEG_LAYER3_SIDE_INFO_SIZE_MPEG1_STEREO);
+    for (int bitrate_index = 1; bitrate_index < 15; ++bitrate_index) {
+        int candidate_size = 0;
+        int candidate_padding = 0;
+        int next_remainder = 0;
+        if (!mpeg_layer3_abr_candidate_frame(
+                enc, bitrate_index, enc->abr_frame_budget_bits,
+                &candidate_size, &candidate_padding, &next_remainder))
+            continue;
+        const int capacity = mpeg_layer3_reservoir_frame_bit_capacity(
+            candidate_size, side_size, enc->cfg.enable_crc);
+        if (capacity > enc->abr_main_data_budget_bits)
+            enc->abr_main_data_budget_bits = capacity;
+        (void)candidate_padding;
+        (void)next_remainder;
+    }
+
+    return enc->abr_main_data_budget_bits >= 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Pack one complete frame into `out`                                 */
 /* ------------------------------------------------------------------ */
@@ -267,13 +333,14 @@ static inline size_t mpeg_layer3_bitstream_pack(
     int                                 n_gr,
     int                                 n_ch)
 {
-    /* Determine frame size */
+    /* Determine the fixed frame size here. VBR selects its frame bitrate
+     * after the exact main-data payload size is known. */
     int sample_rate = enc->cfg.sample_rate;
     int bitrate     = enc->cfg.bitrate_kbps;
     int coefficient = (sample_rate < 32000) ? 72 : 144;
-    int frame_size = 417;
+    int frame_size = 0;
     int padding = 0;
-    if (bitrate > 0 && sample_rate > 0) {
+    if (enc->cfg.rate_mode == MPEG_LAYER3_RATE_MODE_CBR) {
         int numerator = coefficient * bitrate * 1000;
         frame_size = numerator / sample_rate;
         enc->padding_remainder += numerator % sample_rate;
@@ -284,11 +351,6 @@ static inline size_t mpeg_layer3_bitstream_pack(
         }
     }
 
-    if ((size_t)frame_size > out_cap) return (size_t)-1;
-
-    /* Zero output frame */
-    memset(out, 0, (size_t)frame_size);
-
     /* Reservoir accounting */
     int mpeg2 = sample_rate < 32000;
     int side_size = mpeg2
@@ -296,8 +358,12 @@ static inline size_t mpeg_layer3_bitstream_pack(
                        : MPEG_LAYER3_SIDE_INFO_SIZE_MPEG2_STEREO)
         : ((n_ch == 1) ? MPEG_LAYER3_SIDE_INFO_SIZE_MPEG1_MONO
                        : MPEG_LAYER3_SIDE_INFO_SIZE_MPEG1_STEREO);
-    int frame_cap  = mpeg_layer3_reservoir_frame_bit_capacity(
-                        frame_size, side_size, enc->cfg.enable_crc);
+    int frame_cap = 0;
+    if (enc->cfg.rate_mode == MPEG_LAYER3_RATE_MODE_CBR)
+        frame_cap = mpeg_layer3_reservoir_frame_bit_capacity(
+            frame_size, side_size, enc->cfg.enable_crc);
+    int abr_selected_index = -1;
+    int abr_selected_padding_remainder = 0;
 
     /* Derive part2_3_length from the exact writer path. This keeps the
      * side-info field and the subsequent Huffman payload synchronized even
@@ -355,6 +421,88 @@ static inline size_t mpeg_layer3_bitstream_pack(
         for (int ch = 0; ch < n_ch; ++ch)
             bits_used += q->part2_3_length[gr][ch];
 
+    if (enc->cfg.rate_mode == MPEG_LAYER3_RATE_MODE_VBR) {
+        const int bitrate_row = sample_rate >= 32000 ? 0 : 1;
+        int selected = 0;
+        for (int bitrate_index = 1; bitrate_index < 15; ++bitrate_index) {
+            const int candidate_bitrate =
+                mpeg_layer3_bitrate_table[bitrate_row][bitrate_index];
+            if (candidate_bitrate > enc->cfg.bitrate_kbps) continue;
+
+            const int numerator = coefficient * candidate_bitrate * 1000;
+            int candidate_remainder =
+                enc->padding_bitrate_kbps == candidate_bitrate
+                    ? enc->padding_remainder : 0;
+            int candidate_size = numerator / sample_rate;
+            int candidate_padding = 0;
+            candidate_remainder += numerator % sample_rate;
+            if (candidate_remainder >= sample_rate) {
+                candidate_remainder -= sample_rate;
+                candidate_padding = 1;
+                ++candidate_size;
+            }
+            const int candidate_capacity =
+                mpeg_layer3_reservoir_frame_bit_capacity(
+                    candidate_size, side_size, enc->cfg.enable_crc);
+            if (bits_used <= candidate_capacity) {
+                bitrate = candidate_bitrate;
+                frame_size = candidate_size;
+                padding = candidate_padding;
+                frame_cap = candidate_capacity;
+                enc->padding_remainder = candidate_remainder;
+                enc->padding_bitrate_kbps = candidate_bitrate;
+                selected = 1;
+                break;
+            }
+        }
+        if (!selected) {
+            fprintf(stderr,
+                "VBR frame payload exceeds configured maximum bitrate: "
+                "used=%d max=%dkbps\n",
+                bits_used, enc->cfg.bitrate_kbps);
+            return (size_t)-1;
+        }
+    } else if (enc->cfg.rate_mode == MPEG_LAYER3_RATE_MODE_ABR) {
+        const int bitrate_row = sample_rate >= 32000 ? 0 : 1;
+        int selected = 0;
+        for (int bitrate_index = 1; bitrate_index < 15; ++bitrate_index) {
+            int candidate_size = 0;
+            int candidate_padding = 0;
+            int next_remainder = 0;
+            if (!mpeg_layer3_abr_candidate_frame(
+                    enc, bitrate_index, enc->abr_frame_budget_bits,
+                    &candidate_size, &candidate_padding, &next_remainder))
+                continue;
+
+            const int candidate_capacity =
+                mpeg_layer3_reservoir_frame_bit_capacity(
+                    candidate_size, side_size, enc->cfg.enable_crc);
+            if (bits_used > candidate_capacity) continue;
+
+            bitrate = mpeg_layer3_bitrate_table[bitrate_row][bitrate_index];
+            frame_size = candidate_size;
+            padding = candidate_padding;
+            frame_cap = candidate_capacity;
+            abr_selected_index = bitrate_index;
+            abr_selected_padding_remainder = next_remainder;
+            selected = 1;
+            break;
+        }
+        if (!selected) {
+            fprintf(stderr,
+                "ABR frame payload exceeds the available average-rate budget: "
+                "used=%d budget=%d\n",
+                bits_used, enc->abr_frame_budget_bits);
+            return (size_t)-1;
+        }
+
+    }
+
+    if (frame_size <= 0 || (size_t)frame_size > out_cap)
+        return (size_t)-1;
+
+    memset(out, 0, (size_t)frame_size);
+
     /* Reservoir borrowing is disabled until main-data history is packed
      * across frames; emitting a nonzero main_data_begin without that queue
      * creates structurally valid but corrupt audio. */
@@ -380,9 +528,10 @@ static inline size_t mpeg_layer3_bitstream_pack(
     /* Write frame header */
     mpeg_layer3_bit_writer bw;
     mpeg_layer3_bit_writer_init(&bw, out, (size_t)frame_size);
-    mpeg_layer3_write_frame_header(&bw, enc, main_data_begin, padding);
+    mpeg_layer3_write_frame_header(
+        &bw, enc, bitrate, main_data_begin, padding);
 
-    /* Optional CRC (placeholder) */
+    /* CRC is filled after the frame and side information are packed. */
     if (enc->cfg.enable_crc)
         mpeg_layer3_bit_writer_write(&bw, 0xFFFF, 16);
 
@@ -440,6 +589,26 @@ static inline size_t mpeg_layer3_bitstream_pack(
             "packed frame overflow written_bits=%zu frame_bits=%d\n",
             mpeg_layer3_bit_writer_pos(&bw), frame_size * 8);
         return (size_t)-1;
+    }
+
+    if (enc->cfg.enable_crc) {
+        uint16_t crc = mpeg_layer3_crc16(out + 2, 2, 0xFFFFu);
+        crc = mpeg_layer3_crc16(out + 6, (size_t)side_size, crc);
+        out[4] = (uint8_t)(crc >> 8);
+        out[5] = (uint8_t)crc;
+    }
+
+    if (enc->cfg.rate_mode == MPEG_LAYER3_RATE_MODE_ABR) {
+        enc->abr_padding_remainders[abr_selected_index] =
+            abr_selected_padding_remainder;
+        enc->abr_credit_bits =
+            (int64_t)enc->abr_frame_budget_bits - (int64_t)frame_size * 8;
+        enc->abr_target_remainder = enc->abr_pending_target_remainder;
+        const int64_t max_credit =
+            ((int64_t)coefficient * enc->cfg.bitrate_kbps * 8000 /
+             sample_rate + 1) * 10;
+        if (enc->abr_credit_bits > max_credit)
+            enc->abr_credit_bits = max_credit;
     }
 
     return (size_t)frame_size;

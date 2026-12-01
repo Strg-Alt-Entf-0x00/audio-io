@@ -25,33 +25,37 @@ static const int mpeg_layer3_slen_mpeg1[16][2] = {
     {2,1},{2,2},{2,3},{3,1},{3,2},{3,3},{4,2},{4,3}
 };
 
-static const uint8_t mpeg_layer3_mpeg2_scf_partitions[3][28] = {
-    { 6,5,5,5,6,5,5,5,6,5,7,3,11,10,0,0,7,7,7,0,6,6,6,3,8,8,5,0 },
-    { 9,9,9,9,9,9,12,6,18,18,0,0,12,12,12,0,12,9,9,6,15,12,9,0,0,0,0,0 },
-    { 6,9,9,9,6,9,12,6,15,18,0,0,6,15,12,0,6,12,9,6,6,18,9,0,0,0,0,0 }
-};
-
-static const uint8_t mpeg_layer3_mpeg2_scf_mod[24] = {
-    5,5,4,4,5,5,4,1,4,3,1,1,5,6,6,1,4,4,4,1,4,3,1,1
+/* LSF value counts [normal/IS class][long/short/mixed block][partition]. */
+static const uint8_t mpeg_layer3_mpeg2_scf_partitions[6][3][4] = {
+    { { 6, 5, 5, 5 }, { 9, 9, 9, 9 }, { 6, 9, 9, 9 } },
+    { { 6, 5, 7, 3 }, { 9, 9,12, 6 }, { 6, 9,12, 6 } },
+    { {11,10, 0, 0 }, {18,18, 0, 0 }, {15,18, 0, 0 } },
+    { { 7, 7, 7, 0 }, {12,12,12, 0 }, { 6,15,12, 0 } },
+    { { 6, 6, 6, 3 }, {12, 9, 9, 6 }, { 6,12, 9, 6 } },
+    { { 8, 8, 5, 0 }, {15,12, 9, 0 }, { 6,18, 9, 0 } }
 };
 
 /* ------------------------------------------------------------------ */
 /* Decode scalefactors for one granule / one channel                  */
 /*                                                                    */
-/* out_scalefac — array of 39 ints:                                  */
+/* out_scalefac — array of 57 ints:                                  */
 /*   [0..20]  long-block scalefactors (21 bands)                     */
-/*   [21..38] short-block scalefactors (3 windows × 6 bands = 18)   */
+/*   [21..56] short-block scalefactors (3 windows × 12 bands = 36)  */
 /* ------------------------------------------------------------------ */
 
 static inline void mpeg_layer3_scalefactor_decode(
     mpeg_layer3_bit_reader           *r,
     const mpeg_layer3_parsed_side_info *si,
+    const mpeg_layer3_parsed_header   *hdr,
     int                               gr,
     int                               ch,
     int                              *out_scalefac,
-    const int                        *previous_scalefac)
+    const int                        *previous_scalefac,
+    int                              *intensity_pos_invalid)
 {
     const mpeg_layer3_granule_side_info *g = &si->gr[gr][ch];
+    for (int i = 0; i < 57; ++i)
+        intensity_pos_invalid[i] = 0;
 
     if (si->n_granules == 2) {
         /* MPEG-1 */
@@ -59,16 +63,15 @@ static inline void mpeg_layer3_scalefactor_decode(
         int slen2 = mpeg_layer3_slen_mpeg1[g->scalefac_compress][1];
 
         if (g->window_switching && g->block_type == 2) {
-            /* Short blocks (including mixed) */
-            int sfb_start = g->mixed_block ? 8 : 0;
-            /* Mixed long part */
-            for (int sfb = 0; sfb < sfb_start; ++sfb) {
-                int bits = (sfb < 11) ? slen1 : slen2;
-                out_scalefac[sfb] = (bits > 0) ?
-                    (int)mpeg_layer3_bit_reader_read(r, bits) : 0;
+            int mixed_long_sfb_count = g->mixed_block ? 8 : 0;
+            int short_sfb_start = g->mixed_block ? 3 : 0;
+
+            for (int sfb = 0; sfb < mixed_long_sfb_count; ++sfb) {
+                out_scalefac[sfb] = (slen1 > 0) ?
+                    (int)mpeg_layer3_bit_reader_read(r, slen1) : 0;
             }
-            /* Short part */
-            for (int sfb = sfb_start; sfb < 12; ++sfb) {
+
+            for (int sfb = short_sfb_start; sfb < 12; ++sfb) {
                 int bits = (sfb < 6) ? slen1 : slen2;
                 for (int w = 0; w < 3; ++w) {
                     out_scalefac[21 + sfb * 3 + w] = (bits > 0) ?
@@ -98,47 +101,83 @@ static inline void mpeg_layer3_scalefactor_decode(
     } else {
         int compress = g->scalefac_compress;
         int slen[4] = { 0, 0, 0, 0 };
-        int partition = (g->window_switching && g->block_type == 2)
-            ? (g->mixed_block ? 1 : 2) : 0;
-        int scalar = compress;
-        int offset = 0;
-        while (scalar >= 0 && offset <= 20) {
-            int product = 1;
-            for (int i = 3; i >= 0; --i) {
-                int modulus = mpeg_layer3_mpeg2_scf_mod[offset + i];
-                slen[i] = (scalar / product) % modulus;
-                product *= modulus;
+        /* 0 = long, 1 = pure short, 2 = mixed. */
+        int block_class = (g->window_switching && g->block_type == 2)
+            ? (g->mixed_block ? 2 : 1) : 0;
+        int intensity_channel = hdr->intensity_stereo &&
+            hdr->n_channels == 2 && ch == 1;
+        int table;
+
+        if (intensity_channel) {
+            int scalar = compress >> 1;
+            if (scalar < 180) {
+                slen[0] = scalar / 36;
+                slen[1] = (scalar % 36) / 6;
+                slen[2] = scalar % 6;
+                table = 3;
+            } else if (scalar < 244) {
+                scalar -= 180;
+                slen[0] = (scalar % 64) >> 4;
+                slen[1] = (scalar % 16) >> 2;
+                slen[2] = scalar % 4;
+                table = 4;
+            } else {
+                scalar -= 244;
+                slen[0] = scalar / 3;
+                slen[1] = scalar % 3;
+                table = 5;
             }
-            scalar -= product;
-            offset += 4;
-        }
-        for (int i = 0; i < 57; ++i) out_scalefac[i] = 0;
-        const uint8_t *counts = mpeg_layer3_mpeg2_scf_partitions[partition];
-        if (g->window_switching && g->block_type == 2) {
-            int index = g->mixed_block ? 6 : 21;
-            int count = g->mixed_block ? 30 : 36;
-            for (int group = 0; group < 4 && count > 0; ++group) {
-                int take = counts[offset + group];
-                if (take > count) take = count;
-                for (int i = 0; i < take; ++i) {
-                    int bits = slen[group];
-                    out_scalefac[index++] =
-                        bits ? (int)mpeg_layer3_bit_reader_read(r, bits) : 0;
-                }
-                count -= take;
-            }
+        } else if (compress < 400) {
+            slen[0] = (compress >> 4) / 5;
+            slen[1] = (compress >> 4) % 5;
+            slen[2] = (compress % 16) >> 2;
+            slen[3] = compress % 4;
+            table = 0;
+        } else if (compress < 500) {
+            compress -= 400;
+            slen[0] = (compress >> 2) / 5;
+            slen[1] = (compress >> 2) % 5;
+            slen[2] = compress % 4;
+            table = 1;
         } else {
-            int index = 0;
-            int count = 21;
-            for (int group = 0; group < 4 && count > 0; ++group) {
-                int take = counts[offset + group];
-                if (take > count) take = count;
-                for (int i = 0; i < take; ++i) {
-                    int bits = slen[group];
-                    out_scalefac[index++] = bits ?
-                        (int)mpeg_layer3_bit_reader_read(r, bits) : 0;
+            compress -= 500;
+            slen[0] = compress / 3;
+            slen[1] = compress % 3;
+            table = 2;
+        }
+
+        for (int i = 0; i < 57; ++i)
+            out_scalefac[i] = 0;
+        int sequential_index = 0;
+        int expected_count = block_class == 0 ? 21 :
+            (block_class == 1 ? 36 : 33);
+        const uint8_t *counts =
+            mpeg_layer3_mpeg2_scf_partitions[table][block_class];
+        for (int group = 0; group < 4; ++group) {
+            int bits = slen[group];
+            int max_value = bits ? (1 << bits) - 1 : 0;
+            for (int i = 0; i < counts[group]; ++i) {
+                int value = bits
+                    ? (int)mpeg_layer3_bit_reader_read(r, bits) : 0;
+                if (sequential_index < expected_count) {
+                    int output_index;
+                    if (block_class == 0) {
+                        output_index = sequential_index;
+                    } else if (block_class == 1) {
+                        output_index = 21 + sequential_index;
+                    } else if (sequential_index < 6) {
+                        output_index = sequential_index;
+                    } else {
+                        int short_index = sequential_index - 6;
+                        int sfb = 3 + short_index / 3;
+                        int window = short_index % 3;
+                        output_index = 21 + sfb * 3 + window;
+                    }
+                    out_scalefac[output_index] = value;
+                    if (intensity_channel && value == max_value)
+                        intensity_pos_invalid[output_index] = 1;
                 }
-                count -= take;
+                ++sequential_index;
             }
         }
     }
