@@ -146,10 +146,12 @@ if(AUDIO_IO_ENABLE_AVX2 AND
         check_c_compiler_flag("-mavx2" AUDIO_IO_C_HAS_MAVX2)
         check_cxx_compiler_flag("-mavx2" AUDIO_IO_CXX_HAS_MAVX2)
         check_c_compiler_flag("-mfma" AUDIO_IO_C_HAS_MFMA)
+        check_cxx_compiler_flag("-mfma" AUDIO_IO_CXX_HAS_MFMA)
         if(AUDIO_IO_C_HAS_MAVX2 AND AUDIO_IO_CXX_HAS_MAVX2)
             set(AUDIO_IO_AVX2_OPTIONS "-mavx2")
         endif()
-        if(AUDIO_IO_C_HAS_MAVX2 AND AUDIO_IO_C_HAS_MFMA)
+        if(AUDIO_IO_C_HAS_MAVX2 AND AUDIO_IO_C_HAS_MFMA AND
+           AUDIO_IO_CXX_HAS_MAVX2 AND AUDIO_IO_CXX_HAS_MFMA)
             set(AUDIO_IO_AVX2_FMA_OPTIONS "-mavx2;-mfma")
         endif()
     endif()
@@ -157,8 +159,13 @@ endif()
 
 if(AUDIO_IO_AVX2_OPTIONS)
     target_sources(audio-io PRIVATE src/resampler/sinc_resampler_avx2.cpp)
-    set_source_files_properties(src/resampler/sinc_resampler_avx2.cpp
-        PROPERTIES COMPILE_OPTIONS "${AUDIO_IO_AVX2_OPTIONS}")
+    if(AUDIO_IO_AVX2_FMA_OPTIONS)
+        set_source_files_properties(src/resampler/sinc_resampler_avx2.cpp
+            PROPERTIES COMPILE_OPTIONS "${AUDIO_IO_AVX2_FMA_OPTIONS}")
+    else()
+        set_source_files_properties(src/resampler/sinc_resampler_avx2.cpp
+            PROPERTIES COMPILE_OPTIONS "${AUDIO_IO_AVX2_OPTIONS}")
+    endif()
     target_compile_definitions(audio-io PRIVATE AUDIO_IO_HAS_AVX2=1)
     message(STATUS "Resampler AVX2 kernel: enabled in isolated translation unit")
 else()
@@ -170,19 +177,24 @@ else()
 endif()
 
 if(AUDIO_IO_AVX2_FMA_OPTIONS)
-    target_sources(audio-io PRIVATE src/mp3/simd/mpeg_layer3_simd_avx2_fma.c)
-    set_source_files_properties(src/mp3/simd/mpeg_layer3_simd_avx2_fma.c
+    target_sources(audio-io PRIVATE
+        src/mp3/simd/mpeg_layer3_simd_avx2_fma.c
+        src/flac/flac_simd_avx2.cpp
+    )
+    set_source_files_properties(
+        src/mp3/simd/mpeg_layer3_simd_avx2_fma.c
+        src/flac/flac_simd_avx2.cpp
         PROPERTIES
             COMPILE_OPTIONS "${AUDIO_IO_AVX2_FMA_OPTIONS}"
             COMPILE_DEFINITIONS AUDIO_IO_HAS_AVX2_FMA=1
     )
     target_compile_definitions(audio-io PRIVATE AUDIO_IO_HAS_AVX2_FMA=1)
-    message(STATUS "MP3 AVX2+FMA kernel: enabled in isolated translation unit")
+    message(STATUS "MP3 & FLAC AVX2+FMA kernels: enabled in isolated translation units")
 else()
     if(AUDIO_IO_ENABLE_AVX2)
-        message(STATUS "MP3 AVX2+FMA kernel: unavailable; runtime dispatch uses SSE2")
+        message(STATUS "MP3 & FLAC AVX2+FMA kernels: unavailable; runtime dispatch uses portable fallback")
     else()
-        message(STATUS "MP3 AVX2+FMA kernel: disabled; runtime dispatch uses SSE2")
+        message(STATUS "MP3 & FLAC AVX2+FMA kernels: disabled; runtime dispatch uses portable fallback")
     endif()
 endif()
 

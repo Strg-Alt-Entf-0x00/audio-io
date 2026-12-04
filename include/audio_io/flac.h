@@ -80,10 +80,15 @@ struct FlacMetadata {
     std::vector<FlacVorbisComment> additionalComments;
 };
 
+inline constexpr int kFlacMinCompressionLevel = 0;
+inline constexpr int kFlacDefaultCompressionLevel = 5;
+inline constexpr int kFlacMaxCompressionLevel = 8;
+
 struct FlacEncodeOptions {
     unsigned threadCount = 0;
     uint32_t blockSize = kFlacDefaultBlockSize;
     FlacContainer container = FlacContainer::Native;
+    int compressionLevel = kFlacDefaultCompressionLevel;
 };
 
 using FlacPcmFrameCallback =

@@ -43,6 +43,9 @@ struct AudioFormat {
     
     // Duration
     int64_t totalSampleFrames;  // Total frames (one frame = one sample per channel)
+
+    // Multi-channel speaker layout bitmask (WAVE_FORMAT_EXTENSIBLE dwChannelMask, 0 = unspecified)
+    uint32_t channelMask = 0;
     
     // Calculated properties
     double durationSeconds() const {

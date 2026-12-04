@@ -41,39 +41,74 @@ Expected<std::vector<uint8_t>, AudioError> WaveDecoder::readEntireFile(const std
     return io::readEntireFile(filePath);
 }
 
-// Find chunk in WAVE file
+// Find chunk in WAVE/RF64 file
 bool WaveDecoder::findChunk(const uint8_t* fileData, size_t fileSize,
                            const char* chunkId, size_t* offsetOut, size_t* sizeOut) {
     if (!fileData || !chunkId || !offsetOut || !sizeOut || fileSize < 12) {
         return false;
     }
 
-    // Skip RIFF header (12 bytes)
+    const bool isRf64 = std::memcmp(fileData, "RF64", 4) == 0;
+    bool hasDs64 = false;
+    uint64_t ds64DataSize = 0;
+    const uint8_t* ds64TablePtr = nullptr;
+    uint32_t ds64TableEntries = 0;
+
+    // Skip RIFF/RF64 header (12 bytes)
     size_t offset = 12;
-    
+
     while (offset <= fileSize && fileSize - offset >= sizeof(ChunkHeader)) {
-        // Read chunk header
         ChunkHeader header;
         std::memcpy(&header, fileData + offset, sizeof(ChunkHeader));
         header.chunkSize = readUint32LE(fileData + offset + 4);
         const size_t dataOffset = offset + sizeof(ChunkHeader);
-        
+
+        uint64_t effectiveSize = header.chunkSize;
+        if (isRf64 && !hasDs64 && std::memcmp(header.chunkId, "ds64", 4) == 0) {
+            if (header.chunkSize >= 28 && header.chunkSize <= fileSize - dataOffset) {
+                hasDs64 = true;
+                ds64DataSize = readUint64LE(fileData + dataOffset + 8);
+                const uint32_t tableLen = readUint32LE(fileData + dataOffset + 24);
+                const uint64_t tableBytes = static_cast<uint64_t>(tableLen) * 12u;
+                if (28u + tableBytes <= header.chunkSize) {
+                    ds64TablePtr = fileData + dataOffset + 28;
+                    ds64TableEntries = tableLen;
+                }
+            }
+        } else if (isRf64 && hasDs64 && header.chunkSize == 0xFFFFFFFFu) {
+            if (std::memcmp(header.chunkId, "data", 4) == 0) {
+                effectiveSize = ds64DataSize;
+            } else if (ds64TablePtr != nullptr) {
+                for (uint32_t i = 0; i < ds64TableEntries; ++i) {
+                    const uint8_t* entry = ds64TablePtr + static_cast<size_t>(i) * 12;
+                    if (std::memcmp(entry, header.chunkId, 4) == 0) {
+                        effectiveSize = readUint64LE(entry + 4);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (effectiveSize > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            return false;
+        }
+        const size_t chunkSize = static_cast<size_t>(effectiveSize);
+
         // Check if this is the chunk we're looking for
         if (std::memcmp(header.chunkId, chunkId, 4) == 0) {
             *offsetOut = dataOffset;
-            *sizeOut = header.chunkSize;
+            *sizeOut = chunkSize;
             return true;
         }
-        
+
         // A preceding chunk must be complete before its next header can be read.
-        const size_t chunkSize = header.chunkSize;
         if (chunkSize > fileSize - dataOffset) return false;
         const size_t remaining = fileSize - dataOffset - chunkSize;
         const size_t padding = chunkSize & 1u;
         if (padding > remaining) return false;
         offset = dataOffset + chunkSize + padding;
     }
-    
+
     return false;
 }
 
@@ -111,6 +146,7 @@ Expected<AudioFormat, AudioError> WaveDecoder::parseFmtChunk(
         if (extensionSize < 22 || extensionSize > fmtSize - 18) {
             return makeUnexpected(AudioError{"Invalid WAVE_FORMAT_EXTENSIBLE extension size", 0});
         }
+        format.channelMask = readUint32LE(fmtData + 20);
         const uint8_t* subFormat = fmtData + 24;
         if (std::memcmp(subFormat, pcmGuid, sizeof(pcmGuid)) == 0) {
             audioFormat = kWaveFormatPcm;
@@ -175,57 +211,51 @@ Expected<AudioFormat, AudioError> WaveDecoder::parseFmtChunk(
 }
 
 // Read format only (fast)
-Expected<AudioFormat, AudioError> WaveDecoder::readFormat(const std::filesystem::path& filePath) {
-    // Read entire file (we need to parse chunks anyway)
-    auto fileDataResult = readEntireFile(filePath);
-    if (!fileDataResult) {
-        return makeUnexpected(fileDataResult.error());
-    }
-    
-    const auto& fileData = *fileDataResult;
-    
-    // Verify RIFF/WAVE header
+Expected<AudioFormat, AudioError> WaveDecoder::readFormat(std::span<const uint8_t> fileData) {
+    // Verify RIFF/RF64 + WAVE header
     if (fileData.size() < 12) {
         return makeUnexpected(AudioError{"File too small to be valid WAV", 0});
     }
-    
+
     RiffChunkHeader riffHeader;
     std::memcpy(&riffHeader, fileData.data(), sizeof(RiffChunkHeader));
-    
-    if (std::memcmp(riffHeader.chunkId, "RIFF", 4) != 0) {
-        return makeUnexpected(AudioError{"Not a valid WAV file (missing RIFF)", 0});
+
+    const bool isRiff = std::memcmp(riffHeader.chunkId, "RIFF", 4) == 0;
+    const bool isRf64 = std::memcmp(riffHeader.chunkId, "RF64", 4) == 0;
+    if (!isRiff && !isRf64) {
+        return makeUnexpected(AudioError{"Not a valid WAV file (missing RIFF/RF64)", 0});
     }
-    
+
     if (std::memcmp(riffHeader.format, "WAVE", 4) != 0) {
         return makeUnexpected(AudioError{"Not a valid WAV file (missing WAVE)", 0});
     }
-    
+
     // Find fmt chunk
-    size_t fmtOffset, fmtSize;
+    size_t fmtOffset = 0, fmtSize = 0;
     if (!findChunk(fileData.data(), fileData.size(), "fmt ", &fmtOffset, &fmtSize)) {
         return makeUnexpected(AudioError{"WAV file missing fmt chunk", 0});
     }
     if (fmtOffset > fileData.size() || fmtSize > fileData.size() - fmtOffset) {
         return makeUnexpected(AudioError{"Truncated WAV fmt chunk", 0});
     }
-    
+
     // Parse fmt chunk
     auto formatResult = parseFmtChunk(fileData.data() + fmtOffset, fmtSize);
     if (!formatResult) {
         return makeUnexpected(formatResult.error());
     }
-    
+
     AudioFormat format = *formatResult;
-    
+
     // Find data chunk to get sample count
-    size_t dataOffset, dataSize;
+    size_t dataOffset = 0, dataSize = 0;
     if (!findChunk(fileData.data(), fileData.size(), "data", &dataOffset, &dataSize)) {
         return makeUnexpected(AudioError{"WAV file missing data chunk", 0});
     }
     if (dataOffset > fileData.size() || dataSize > fileData.size() - dataOffset) {
         return makeUnexpected(AudioError{"Truncated WAV data chunk", 0});
     }
-    
+
     // Calculate total sample frames
     int bytesPerFrame = format.bytesPerSampleFrame();
     if (bytesPerFrame == 0) {
@@ -235,10 +265,18 @@ Expected<AudioFormat, AudioError> WaveDecoder::readFormat(const std::filesystem:
         return makeUnexpected(AudioError{
             "WAV data chunk ends with an incomplete sample frame", 0});
     }
-    
+
     format.totalSampleFrames = static_cast<int64_t>(dataSize) / bytesPerFrame;
-    
+
     return format;
+}
+
+Expected<AudioFormat, AudioError> WaveDecoder::readFormat(const std::filesystem::path& filePath) {
+    auto fileDataResult = readEntireFile(filePath);
+    if (!fileDataResult) {
+        return makeUnexpected(fileDataResult.error());
+    }
+    return readFormat(std::span<const uint8_t>{*fileDataResult});
 }
 
 // Convert samples to normalized float
@@ -410,46 +448,40 @@ void WaveDecoder::convertFloat64ToFloat(const uint8_t* input, float* output, siz
     }
 }
 
-// Decode entire WAV file
-Expected<AudioData, AudioError> WaveDecoder::decode(const std::filesystem::path& filePath) {
-    // Read entire file once
-    auto fileDataResult = readEntireFile(filePath);
-    if (!fileDataResult) {
-        return makeUnexpected(fileDataResult.error());
-    }
-    
-    const auto& fileData = *fileDataResult;
-    
-    // Verify RIFF/WAVE header
+// Decode entire WAV buffer (supports RIFF and RF64)
+Expected<AudioData, AudioError> WaveDecoder::decode(std::span<const uint8_t> fileData) {
+    // Verify RIFF/RF64 + WAVE header
     if (fileData.size() < 12) {
         return makeUnexpected(AudioError{"File too small to be valid WAV", 0});
     }
-    
+
     RiffChunkHeader riffHeader;
     std::memcpy(&riffHeader, fileData.data(), sizeof(RiffChunkHeader));
-    
-    if (std::memcmp(riffHeader.chunkId, "RIFF", 4) != 0 || std::memcmp(riffHeader.format, "WAVE", 4) != 0) {
+
+    const bool isRiff = std::memcmp(riffHeader.chunkId, "RIFF", 4) == 0;
+    const bool isRf64 = std::memcmp(riffHeader.chunkId, "RF64", 4) == 0;
+    if ((!isRiff && !isRf64) || std::memcmp(riffHeader.format, "WAVE", 4) != 0) {
         return makeUnexpected(AudioError{"Not a valid WAV file", 0});
     }
-    
+
     // Find and parse fmt chunk
-    size_t fmtOffset, fmtSize;
+    size_t fmtOffset = 0, fmtSize = 0;
     if (!findChunk(fileData.data(), fileData.size(), "fmt ", &fmtOffset, &fmtSize)) {
         return makeUnexpected(AudioError{"WAV file missing fmt chunk", 0});
     }
     if (fmtOffset > fileData.size() || fmtSize > fileData.size() - fmtOffset) {
         return makeUnexpected(AudioError{"Truncated WAV fmt chunk", 0});
     }
-    
+
     auto formatResult = parseFmtChunk(fileData.data() + fmtOffset, fmtSize);
     if (!formatResult) {
         return makeUnexpected(formatResult.error());
     }
-    
+
     AudioFormat format = *formatResult;
-    
+
     // Find data chunk
-    size_t dataOffset, dataSize;
+    size_t dataOffset = 0, dataSize = 0;
     if (!findChunk(fileData.data(), fileData.size(), "data", &dataOffset, &dataSize)) {
         return makeUnexpected(AudioError{"WAV file missing data chunk", 0});
     }
@@ -462,21 +494,30 @@ Expected<AudioData, AudioError> WaveDecoder::decode(const std::filesystem::path&
         return makeUnexpected(AudioError{
             "WAV data chunk ends with an incomplete sample frame", 0});
     }
-    
+
     // Convert samples to float
     std::vector<float> samples = convertSamplesToFloat(
         fileData.data() + dataOffset,
         dataSize,
         format
     );
-    
+
     // Return audio data
     AudioData audioData;
     audioData.samples = std::move(samples);
-    format.totalSampleFrames = audioData.samples.size() / format.channelCount;
+    format.totalSampleFrames = static_cast<int64_t>(audioData.samples.size() / static_cast<size_t>(format.channelCount));
     audioData.format = format;
-    
+
     return audioData;
+}
+
+// Decode entire WAV file
+Expected<AudioData, AudioError> WaveDecoder::decode(const std::filesystem::path& filePath) {
+    auto fileDataResult = readEntireFile(filePath);
+    if (!fileDataResult) {
+        return makeUnexpected(fileDataResult.error());
+    }
+    return decode(std::span<const uint8_t>{*fileDataResult});
 }
 
 } // namespace wave

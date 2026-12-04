@@ -2,13 +2,14 @@
 // Part of audio-io-1.0.0
 //
 // Algorithm details:
-//   1. Compute GCD-reduced rational ratio P/Q (src_rate/P -> dst_rate/Q).
-//   2. Build a Kaiser-windowed Sinc filter at the Nyquist of the lower rate.
-//   3. Polyphase decomposition: for each output sample, apply the correct
-//      filter phase to the input without materializing the upsampled buffer.
-//
-// Kaiser window parameter beta=8.0 gives ~80dB stopband attenuation.
-// Filter half-length = 32 taps per polyphase phase.
+//   1. Compute GCD-reduced rational ratio L/M (dst_rate/L = src_rate/M).
+//   2. Build a Kaiser-windowed Sinc filter (beta=10.0, ~100dB stopband
+//      attenuation, unity DC-normalized per phase) at the Nyquist of the
+//      lower rate.
+//   3. Contiguous 32-byte-aligned polyphase table shared via cache, with
+//      incremental phase stepping (zero integer division in inner loop) and
+//      4-accumulator SIMD (AVX2) / unrolled scalar kernels for both batch
+//      and streaming resampling.
 
 #include "sinc_resampler.h"
 #include <algorithm>
@@ -16,9 +17,11 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <numeric>
-#include <mutex>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <numeric>
 #include <stdexcept>
 
 #ifndef M_PI
@@ -28,17 +31,53 @@
 namespace audio_io {
 namespace resampler {
 
+constexpr int NUM_TAPS = 64;
+constexpr int HALF_TAPS = 32;
+constexpr int MAX_POLYPHASE_PHASES = 4096;
+
+namespace detail {
+
+struct PolyphaseTable {
+    int phases = 0;
+    float* data = nullptr;
+    float* data_stereo = nullptr;
+
+    explicit PolyphaseTable(int num_phases) : phases(num_phases) {
+        if (num_phases > 0) {
+            const size_t count = static_cast<size_t>(num_phases) * NUM_TAPS;
+            data = static_cast<float*>(
+                ::operator new(count * sizeof(float), std::align_val_t{32}));
+            std::memset(data, 0, count * sizeof(float));
+            data_stereo = static_cast<float*>(
+                ::operator new(count * 2 * sizeof(float), std::align_val_t{32}));
+            std::memset(data_stereo, 0, count * 2 * sizeof(float));
+        }
+    }
+
+    ~PolyphaseTable() {
+        if (data != nullptr) {
+            ::operator delete(data, std::align_val_t{32});
+        }
+        if (data_stereo != nullptr) {
+            ::operator delete(data_stereo, std::align_val_t{32});
+        }
+    }
+
+    PolyphaseTable(const PolyphaseTable&) = delete;
+    PolyphaseTable& operator=(const PolyphaseTable&) = delete;
+};
+
+} // namespace detail
+
 // ============================================================================
 // Math helpers
 // ============================================================================
 
-// Modified Bessel function of the first kind, order 0 (for Kaiser window).
-// Uses the series expansion: I0(x) = sum_{k=0}^{inf} ((x/2)^k / k!)^2
 static double bessel_i0(double x) {
     double sum  = 1.0;
     double term = 1.0;
     double half = x * 0.5;
-    for (int k = 1; k <= 30; ++k) {
+    for (int k = 1; k <= 32; ++k) {
         term *= (half / k) * (half / k);
         sum  += term;
         if (term < sum * 1e-15) break;
@@ -46,7 +85,6 @@ static double bessel_i0(double x) {
     return sum;
 }
 
-// Normalized sinc: sinc(x) = sin(pi*x) / (pi*x), sinc(0) = 1
 static double sinc(double x) {
     if (std::fabs(x) < 1e-12) return 1.0;
     const double px = M_PI * x;
@@ -57,32 +95,26 @@ static double sinc(double x) {
 // Filter construction
 // ============================================================================
 
-// Build a Kaiser-windowed lowpass FIR filter.
-//   cutoff_hz:    cutoff frequency in normalized units [0, 0.5] (0.5 = Nyquist)
-//   half_length:  half the filter length (total = 2*half_length + 1 taps)
-//   beta:         Kaiser window beta (8.0 -> ~80dB attenuation)
-// Returns filter coefficients centered around index half_length.
 static std::vector<double> build_kaiser_sinc(int half_length, double cutoff_norm, double beta) {
-    const int   length    = 2 * half_length + 1;
-    const double i0_beta  = bessel_i0(beta);
+    const int length = 2 * half_length + 1;
+    const double i0_beta = bessel_i0(beta);
+    const double inv_half = 1.0 / static_cast<double>(half_length);
 
-    std::vector<double> h(length);
+    std::vector<double> h(static_cast<size_t>(length));
     for (int n = 0; n < length; ++n) {
-        double x  = n - half_length;
-        // Kaiser window
-        double r  = 1.0 - (x / half_length) * (x / half_length);
-        double w  = bessel_i0(beta * std::sqrt(std::max(0.0, r))) / i0_beta;
-        // Windowed sinc (lowpass at cutoff_norm * 2, so we multiply by 2*cutoff)
-        h[n] = w * 2.0 * cutoff_norm * sinc(2.0 * cutoff_norm * x);
+        const double x = static_cast<double>(n - half_length);
+        const double xn = x * inv_half;
+        const double r = 1.0 - xn * xn;
+        const double w = bessel_i0(beta * std::sqrt(std::max(0.0, r))) / i0_beta;
+        h[static_cast<size_t>(n)] = w * 2.0 * cutoff_norm * sinc(2.0 * cutoff_norm * x);
     }
     return h;
 }
 
 // ============================================================================
-// Core resample_mono implementation
+// CPU feature detection (x86/x64 AVX2)
 // ============================================================================
 
-// SIMD includes (x86/x64 only)
 #if defined(_MSC_VER) || defined(__GNUC__)
   #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
     #ifdef _MSC_VER
@@ -106,7 +138,6 @@ static uint64_t read_xcr0() {
 }
 #endif
 
-// Check AVX2 support at runtime (x86/x64 only)
 static bool has_avx2() {
 #if defined(AUDIO_IO_HAS_AVX2) && defined(HAS_X86_SIMD)
   #ifdef _MSC_VER
@@ -114,16 +145,22 @@ static bool has_avx2() {
     __cpuid(cpuInfo, 0);
     if (cpuInfo[0] < 7) return false;
     __cpuid(cpuInfo, 1);
+    const bool hasFma = (cpuInfo[2] & (1 << 12)) != 0;
     if ((cpuInfo[2] & (1 << 27)) && (cpuInfo[2] & (1 << 28)) &&
+        hasFma &&
         (read_xcr0() & 0x6) == 0x6) {
         __cpuidex(cpuInfo, 7, 0);
-        return (cpuInfo[1] & (1 << 5)) != 0; // AVX2
+        return (cpuInfo[1] & (1 << 5)) != 0;
     }
   #else
-    // GCC/Clang
     unsigned int eax, ebx, ecx, edx;
     if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
-        if ((ecx & bit_AVX) && (ecx & bit_OSXSAVE) &&
+#if defined(AUDIO_IO_HAS_AVX2_FMA)
+        const bool fmaOk = (ecx & (1u << 12)) != 0;
+#else
+        const bool fmaOk = true;
+#endif
+        if ((ecx & bit_AVX) && (ecx & bit_OSXSAVE) && fmaOk &&
             (read_xcr0() & 0x6) == 0x6) {
             if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
                 return (ebx & bit_AVX2) != 0;
@@ -135,7 +172,32 @@ static bool has_avx2() {
     return false;
 }
 
-// Filter Cache for Resampler (2D Polyphase Table)
+#if defined(AUDIO_IO_HAS_AVX2)
+void resampler_process_mono_avx2(
+    const float* padded_input,
+    const float* poly_table,
+    size_t out_frames,
+    int L,
+    int M,
+    uint64_t start_out_frame,
+    uint64_t physical_origin,
+    float* output) noexcept;
+
+void resampler_process_stereo_avx2(
+    const float* padded_interleaved,
+    const float* poly_table,
+    size_t out_frames,
+    int L,
+    int M,
+    uint64_t start_out_frame,
+    uint64_t physical_origin,
+    float* output) noexcept;
+#endif
+
+// ============================================================================
+// Shared Polyphase Filter Cache
+// ============================================================================
+
 struct FilterCacheKey {
     int L, M;
     bool operator<(const FilterCacheKey& other) const {
@@ -145,45 +207,218 @@ struct FilterCacheKey {
 };
 
 static std::mutex g_filterCacheMutex;
-static std::map<FilterCacheKey, std::vector<std::vector<float>>> g_filterCache;
+static std::map<FilterCacheKey, std::shared_ptr<const detail::PolyphaseTable>> g_filterCache;
 
-constexpr int NUM_TAPS = 64;
-constexpr int HALF_TAPS = 32;
-constexpr int MAX_POLYPHASE_PHASES = 4096;
+static std::shared_ptr<const detail::PolyphaseTable> build_polyphase_table(int L, int M) {
+    auto table = std::make_shared<detail::PolyphaseTable>(L);
+    if (L == 1 && M == 1) {
+        table->data[31] = 1.0f;
+        table->data_stereo[62] = 1.0f;
+        table->data_stereo[63] = 1.0f;
+        return table;
+    }
 
-#if defined(AUDIO_IO_HAS_AVX2)
-float resampler_dot_product_avx2(const float* input, const float* filter);
-#endif
-
-// Build 2D Polyphase Table
-static std::vector<std::vector<float>> build_polyphase_table(int L, double cutoff_norm, double beta) {
-    std::vector<std::vector<float>> table(L, std::vector<float>(NUM_TAPS, 0.0f));
+    // Kaiser beta = 10.0 (~100 dB stopband attenuation) with cutoff slightly
+    // inside Nyquist so the stopband edge sits right at Nyquist (eliminating
+    // aliasing while preserving passband flatness up to ~0.90*Nyquist).
+    constexpr double kBeta = 10.0;
+    const double cutoff_norm = 0.460 / static_cast<double>(std::max(L, M));
     const int half_len = HALF_TAPS * L;
-    auto h_proto = build_kaiser_sinc(half_len, cutoff_norm, beta);
+    const auto h_proto = build_kaiser_sinc(half_len, cutoff_norm, kBeta);
+    const int proto_size = static_cast<int>(h_proto.size());
 
     for (int phase = 0; phase < L; ++phase) {
+        float* row = table->data + static_cast<size_t>(phase) * NUM_TAPS;
+        float* row_st = table->data_stereo + static_cast<size_t>(phase) * (NUM_TAPS * 2);
+        double sum = 0.0;
+        double temp[NUM_TAPS]{};
         for (int k = 0; k < NUM_TAPS; ++k) {
-            int old_k = k - 31; // maps k in [0, 63] to [-31, 32]
-            int h_idx = half_len - old_k * L + phase;
-            if (h_idx >= 0 && h_idx < static_cast<int>(h_proto.size())) {
-                table[phase][k] = static_cast<float>(h_proto[h_idx] * L); // pre-multiply gain L
+            const int old_k = k - 31; // [-31, 32]
+            const int h_idx = half_len - old_k * L + phase;
+            if (h_idx >= 0 && h_idx < proto_size) {
+                const double val = h_proto[static_cast<size_t>(h_idx)] * L;
+                temp[k] = val;
+                sum += val;
             }
+        }
+        // Normalize each phase to exact unity DC gain (zero passband ripple).
+        const double inv_sum = (std::fabs(sum) > 1e-12) ? (1.0 / sum) : 1.0;
+        for (int k = 0; k < NUM_TAPS; ++k) {
+            const float w = static_cast<float>(temp[k] * inv_sum);
+            row[k] = w;
+            row_st[2 * k + 0] = w;
+            row_st[2 * k + 1] = w;
         }
     }
     return table;
 }
 
-static std::vector<std::vector<float>> get_polyphase_table(int L, int M) {
-    const double cutoff_norm = 0.5 / std::max(L, M);
+static std::shared_ptr<const detail::PolyphaseTable> get_polyphase_table(int L, int M) {
     std::lock_guard<std::mutex> lock(g_filterCacheMutex);
-    FilterCacheKey key{L, M};
+    const FilterCacheKey key{L, M};
     auto it = g_filterCache.find(key);
     if (it != g_filterCache.end()) return it->second;
 
-    auto table = build_polyphase_table(L, cutoff_norm, 8.0);
+    auto table = build_polyphase_table(L, M);
     g_filterCache.emplace(key, table);
     return table;
 }
+
+// ============================================================================
+// Portable Scalar Kernels (4-accumulator unrolled, incremental phase)
+// ============================================================================
+
+static void resampler_process_mono_scalar(
+    const float* __restrict padded_input,
+    const float* __restrict poly_table,
+    size_t out_frames,
+    int L,
+    int M,
+    uint64_t start_out_frame,
+    uint64_t physical_origin,
+    float* __restrict output) noexcept
+{
+    if (out_frames == 0) return;
+
+    const uint64_t uL = static_cast<uint64_t>(L);
+    const uint64_t uM = static_cast<uint64_t>(M);
+    const uint64_t q0 = start_out_frame / uL;
+    const uint64_t r0 = start_out_frame % uL;
+    const uint64_t rM = r0 * uM;
+    const uint64_t center = q0 * uM + rM / uL;
+    int phase = static_cast<int>(rM % uL);
+
+    const uint64_t step_int = uM / uL;
+    const int step_rem = static_cast<int>(uM % uL);
+
+    size_t n_in = static_cast<size_t>(center - physical_origin);
+
+    for (size_t i = 0; i < out_frames; ++i) {
+        const float* __restrict in = padded_input + n_in;
+        const float* __restrict f = poly_table + static_cast<size_t>(phase) * NUM_TAPS;
+
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int k = 0; k < NUM_TAPS; k += 4) {
+            s0 += in[k + 0] * f[k + 0];
+            s1 += in[k + 1] * f[k + 1];
+            s2 += in[k + 2] * f[k + 2];
+            s3 += in[k + 3] * f[k + 3];
+        }
+        output[i] = (s0 + s1) + (s2 + s3);
+
+        n_in += static_cast<size_t>(step_int);
+        phase += step_rem;
+        if (phase >= L) {
+            phase -= L;
+            ++n_in;
+        }
+    }
+}
+
+static void resampler_process_stereo_scalar(
+    const float* __restrict padded_interleaved,
+    const float* __restrict poly_table,
+    size_t out_frames,
+    int L,
+    int M,
+    uint64_t start_out_frame,
+    uint64_t physical_origin,
+    float* __restrict output) noexcept
+{
+    if (out_frames == 0) return;
+
+    const uint64_t uL = static_cast<uint64_t>(L);
+    const uint64_t uM = static_cast<uint64_t>(M);
+    const uint64_t q0 = start_out_frame / uL;
+    const uint64_t r0 = start_out_frame % uL;
+    const uint64_t rM = r0 * uM;
+    const uint64_t center = q0 * uM + rM / uL;
+    int phase = static_cast<int>(rM % uL);
+
+    const uint64_t step_int = uM / uL;
+    const int step_rem = static_cast<int>(uM % uL);
+
+    size_t n_in = static_cast<size_t>(center - physical_origin);
+
+    for (size_t i = 0; i < out_frames; ++i) {
+        const float* __restrict in = padded_interleaved + n_in * 2;
+        const float* __restrict f = poly_table + static_cast<size_t>(phase) * NUM_TAPS;
+
+        float l0 = 0.0f, l1 = 0.0f, r0a = 0.0f, r1a = 0.0f;
+        for (int k = 0; k < NUM_TAPS; k += 2) {
+            const float fk0 = f[k];
+            const float fk1 = f[k + 1];
+            l0  += in[2 * k + 0] * fk0;
+            r0a += in[2 * k + 1] * fk0;
+            l1  += in[2 * k + 2] * fk1;
+            r1a += in[2 * k + 3] * fk1;
+        }
+        output[i * 2 + 0] = l0 + l1;
+        output[i * 2 + 1] = r0a + r1a;
+
+        n_in += static_cast<size_t>(step_int);
+        phase += step_rem;
+        if (phase >= L) {
+            phase -= L;
+            ++n_in;
+        }
+    }
+}
+
+static void resampler_process_multi_scalar(
+    const float* __restrict padded_interleaved,
+    const float* __restrict poly_table,
+    size_t out_frames,
+    size_t channel_count,
+    int L,
+    int M,
+    uint64_t start_out_frame,
+    uint64_t physical_origin,
+    float* __restrict output) noexcept
+{
+    if (out_frames == 0) return;
+
+    const uint64_t uL = static_cast<uint64_t>(L);
+    const uint64_t uM = static_cast<uint64_t>(M);
+    const uint64_t q0 = start_out_frame / uL;
+    const uint64_t r0 = start_out_frame % uL;
+    const uint64_t rM = r0 * uM;
+    const uint64_t center = q0 * uM + rM / uL;
+    int phase = static_cast<int>(rM % uL);
+
+    const uint64_t step_int = uM / uL;
+    const int step_rem = static_cast<int>(uM % uL);
+
+    size_t n_in = static_cast<size_t>(center - physical_origin);
+
+    for (size_t i = 0; i < out_frames; ++i) {
+        const float* __restrict in_base = padded_interleaved + n_in * channel_count;
+        const float* __restrict f = poly_table + static_cast<size_t>(phase) * NUM_TAPS;
+        float* __restrict out = output + i * channel_count;
+
+        for (size_t ch = 0; ch < channel_count; ++ch) {
+            out[ch] = 0.0f;
+        }
+        for (int k = 0; k < NUM_TAPS; ++k) {
+            const float fk = f[k];
+            const float* __restrict frame_in = in_base + static_cast<size_t>(k) * channel_count;
+            for (size_t ch = 0; ch < channel_count; ++ch) {
+                out[ch] += frame_in[ch] * fk;
+            }
+        }
+
+        n_in += static_cast<size_t>(step_int);
+        phase += step_rem;
+        if (phase >= L) {
+            phase -= L;
+            ++n_in;
+        }
+    }
+}
+
+// ============================================================================
+// Core resample_mono implementation
+// ============================================================================
 
 static std::vector<float> resample_mono_impl(
     const float* input,
@@ -214,7 +449,7 @@ static std::vector<float> resample_mono_impl(
 
     const int g = std::gcd(src_rate_hz, dst_rate_hz);
     const int L = dst_rate_hz / g;
-    const int M = src_rate_hz  / g;
+    const int M = src_rate_hz / g;
 
     if (L > MAX_POLYPHASE_PHASES) {
         return {};
@@ -227,8 +462,7 @@ static std::vector<float> resample_mono_impl(
         return {};
     }
 
-    const int64_t scaledInputFrames =
-        static_cast<int64_t>(input_frames) * L;
+    const int64_t scaledInputFrames = static_cast<int64_t>(input_frames) * L;
     const int64_t outputFrames =
         scaledInputFrames / M + (scaledInputFrames % M != 0 ? 1 : 0);
     if (static_cast<uint64_t>(outputFrames) > sizeLimit.max_size()) {
@@ -238,35 +472,21 @@ static std::vector<float> resample_mono_impl(
     const size_t out_frames = static_cast<size_t>(outputFrames);
     std::vector<float> output(out_frames);
 
-    // Zero-pad input to avoid bounds checking in the inner loop
-    // input index maps: n_in_int + old_k. old_k goes down to -31 and up to +32.
-    // So we need 31 padding zeros at the start and 32 at the end.
+    // Zero-pad input (31 leading zeros, 32 trailing zeros) for branch-free convolution.
     std::vector<float> padded_input(input_frames + NUM_TAPS, 0.0f);
     std::memcpy(padded_input.data() + 31, input, input_frames * sizeof(float));
 
-    for (size_t n_out = 0; n_out < out_frames; ++n_out) {
-        const int64_t numerator = static_cast<int64_t>(n_out) * M;
-        const int64_t n_in_int  = numerator / L;
-        const int     phase     = static_cast<int>(numerator % L);
-
-        const float* in_ptr = padded_input.data() + n_in_int;
-        const float* f_ptr  = poly_table[phase].data();
-
-        float acc = 0.0f;
-
 #if defined(AUDIO_IO_HAS_AVX2)
-        if (use_avx2) {
-            acc = resampler_dot_product_avx2(in_ptr, f_ptr);
-        } else
+    if (use_avx2) {
+        resampler_process_mono_avx2(
+            padded_input.data(), poly_table->data, out_frames, L, M, 0, 0,
+            output.data());
+    } else
 #endif
-        {
-            // Portable scalar fallback (ARM, non-AVX2 x86, etc.)
-            for (int k = 0; k < NUM_TAPS; ++k) {
-                acc += in_ptr[k] * f_ptr[k];
-            }
-        }
-
-        output[n_out] = acc;
+    {
+        resampler_process_mono_scalar(
+            padded_input.data(), poly_table->data, out_frames, L, M, 0, 0,
+            output.data());
     }
 
     return output;
@@ -275,7 +495,8 @@ static std::vector<float> resample_mono_impl(
 namespace detail {
 
 bool resampler_avx2_available() {
-    return has_avx2();
+    static const bool available = has_avx2();
+    return available;
 }
 
 std::vector<float> resample_mono_with_kernel(
@@ -286,7 +507,7 @@ std::vector<float> resample_mono_with_kernel(
     ResamplerKernel kernel)
 {
     const bool use_avx2 = kernel == ResamplerKernel::AVX2;
-    if (use_avx2 && !has_avx2()) {
+    if (use_avx2 && !resampler_avx2_available()) {
         return {};
     }
     return resample_mono_impl(
@@ -301,14 +522,38 @@ std::vector<float> resample_mono(
     int src_rate_hz,
     int dst_rate_hz)
 {
-    static const bool use_avx2 = has_avx2();
     return resample_mono_impl(
-        input, input_frames, src_rate_hz, dst_rate_hz, use_avx2);
+        input, input_frames, src_rate_hz, dst_rate_hz,
+        detail::resampler_avx2_available());
+}
+
+// ============================================================================
+// StreamingSincResampler (Zero-branch padded history + AVX2 mono/stereo)
+// ============================================================================
+
+static uint64_t ceil_mul_div_u64(uint64_t value, uint64_t mul, uint64_t div) {
+    const uint64_t quotient = value / div;
+    const uint64_t remainder = value % div;
+    if (quotient > std::numeric_limits<uint64_t>::max() / mul) {
+        throw std::length_error("Streaming resampler output size overflow");
+    }
+    const uint64_t base = quotient * mul;
+    const uint64_t remProd = remainder * mul;
+    const uint64_t extra = remProd / div + (remProd % div != 0 ? 1 : 0);
+    if (extra > std::numeric_limits<uint64_t>::max() - base) {
+        throw std::length_error("Streaming resampler output size overflow");
+    }
+    const uint64_t result = base + extra;
+    if (result > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        throw std::length_error("Streaming resampler output size overflow");
+    }
+    return result;
 }
 
 StreamingSincResampler::StreamingSincResampler(
     int src_rate_hz, int dst_rate_hz, size_t channel_count)
-    : channel_count_(channel_count) {
+    : channel_count_(channel_count),
+      use_avx2_(detail::resampler_avx2_available()) {
     if (src_rate_hz <= 0 || dst_rate_hz <= 0 || channel_count == 0) return;
     const int divisor = std::gcd(src_rate_hz, dst_rate_hz);
     upsample_factor_ = dst_rate_hz / divisor;
@@ -318,13 +563,14 @@ StreamingSincResampler::StreamingSincResampler(
         downsample_factor_ = 0;
         return;
     }
-    polyphase_table_ = get_polyphase_table(
-        upsample_factor_, downsample_factor_);
+    polyphase_table_ = get_polyphase_table(upsample_factor_, downsample_factor_);
+    // Initialize with 31 leading zero frames (logical frames -31..-1).
+    input_buffer_.assign(31 * channel_count_, 0.0f);
 }
 
 bool StreamingSincResampler::isValid() const {
     return upsample_factor_ > 0 && downsample_factor_ > 0 &&
-        channel_count_ > 0 && !polyphase_table_.empty();
+        channel_count_ > 0 && polyphase_table_ != nullptr;
 }
 
 size_t StreamingSincResampler::recommendedInputFrames(
@@ -359,150 +605,228 @@ std::vector<float> StreamingSincResampler::process(
         throw std::length_error("Streaming resampler input size overflow");
     }
     const size_t input_samples = input_frames * channel_count_;
-    if (input_samples > input_buffer_.max_size() - input_buffer_.size()) {
+    const size_t trailing_zeros = end_of_input ? (32 * channel_count_) : 0;
+    if (input_samples > input_buffer_.max_size() - input_buffer_.size() ||
+        trailing_zeros > input_buffer_.max_size() - input_buffer_.size() - input_samples) {
         throw std::length_error("Streaming resampler input exceeds limits");
     }
     if (input_frames > static_cast<uint64_t>(
             std::numeric_limits<int64_t>::max()) - total_input_frames_) {
         throw std::length_error("Streaming resampler frame count overflow");
     }
-    if (input_samples > 0) {
-        input_buffer_.insert(
-            input_buffer_.end(), interleaved_input,
-            interleaved_input + input_samples);
-    }
-    total_input_frames_ += input_frames;
-    if (end_of_input) finished_ = true;
 
-    uint64_t output_limit = std::numeric_limits<uint64_t>::max();
-    if (end_of_input) {
-        const uint64_t input = total_input_frames_;
-        const uint64_t divisor =
-            static_cast<uint64_t>(downsample_factor_);
-        const uint64_t multiplier =
-            static_cast<uint64_t>(upsample_factor_);
-        const uint64_t quotient = input / divisor;
-        const uint64_t remainder = input % divisor;
-        if (quotient >
-            std::numeric_limits<uint64_t>::max() / multiplier) {
-            throw std::length_error("Streaming resampler output size overflow");
-        }
-        output_limit = quotient * multiplier;
-        const uint64_t remainderProduct = remainder * multiplier;
-        const uint64_t extra = remainderProduct / divisor +
-            (remainderProduct % divisor != 0 ? 1 : 0);
-        if (extra > std::numeric_limits<uint64_t>::max() - output_limit) {
-            throw std::length_error("Streaming resampler output size overflow");
-        }
-        output_limit += extra;
-        if (output_limit > static_cast<uint64_t>(
-                std::numeric_limits<int64_t>::max())) {
-            throw std::length_error("Streaming resampler output size overflow");
-        }
-    }
+    const uint64_t uL = static_cast<uint64_t>(upsample_factor_);
+    const uint64_t uM = static_cast<uint64_t>(downsample_factor_);
 
-    std::vector<float> output;
-    for (;;) {
-        if (end_of_input && next_output_frame_ >= output_limit) break;
-        if (next_output_frame_ >
-            std::numeric_limits<uint64_t>::max() /
-                static_cast<uint64_t>(downsample_factor_)) {
-            throw std::length_error("Streaming resampler phase overflow");
+    // Zero-copy one-shot fast path: avoid duplicating the entire input buffer
+    // into input_buffer_ when a complete buffer is processed in a single call.
+    if (total_input_frames_ == 0 && end_of_input && input_frames >= 64) {
+        total_input_frames_ = input_frames;
+        finished_ = true;
+        input_buffer_.clear();
+
+        const uint64_t out_frames_u64 = ceil_mul_div_u64(total_input_frames_, uL, uM);
+        if (out_frames_u64 == 0) {
+            return {};
         }
-        const uint64_t numerator =
-            next_output_frame_ *
-            static_cast<uint64_t>(downsample_factor_);
-        const uint64_t center =
-            numerator / static_cast<uint64_t>(upsample_factor_);
-        const int phase = static_cast<int>(
-            numerator % static_cast<uint64_t>(upsample_factor_));
-        if (!end_of_input &&
-            (center > total_input_frames_ ||
-             total_input_frames_ - center <= 32)) {
-            break;
-        }
-        if (next_output_frame_ >= static_cast<uint64_t>(
-                std::numeric_limits<int64_t>::max())) {
-            throw std::length_error("Streaming resampler position overflow");
-        }
-        if (channel_count_ > output.max_size() - output.size()) {
+        if (out_frames_u64 > std::numeric_limits<size_t>::max() / channel_count_) {
             throw std::length_error("Streaming resampler output exceeds limits");
         }
-        const float* filter = polyphase_table_[phase].data();
-        for (size_t channel = 0; channel < channel_count_; ++channel) {
-            float accumulator = 0.0f;
-            for (int tap = 0; tap < NUM_TAPS; ++tap) {
-                const int offset = tap - 31;
-                uint64_t input_frame = 0;
-                bool hasInput = true;
-                if (offset < 0) {
-                    const uint64_t distance =
-                        static_cast<uint64_t>(-offset);
-                    if (center < distance) {
-                        hasInput = false;
-                    } else {
-                        input_frame = center - distance;
-                    }
-                } else {
-                    input_frame = center + static_cast<uint64_t>(offset);
+        const size_t out_frames = static_cast<size_t>(out_frames_u64);
+        std::vector<float> output(out_frames * channel_count_);
+
+        auto runSpan = [&](const float* padded_src, size_t count,
+                           uint64_t start_out, uint64_t phys_origin, float* dst) {
+            if (count == 0) return;
+            if (channel_count_ == 1) {
+#if defined(AUDIO_IO_HAS_AVX2)
+                if (use_avx2_) {
+                    resampler_process_mono_avx2(
+                        padded_src, polyphase_table_->data, count,
+                        upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
+                } else
+#endif
+                {
+                    resampler_process_mono_scalar(
+                        padded_src, polyphase_table_->data, count,
+                        upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
                 }
-                if (!hasInput || input_frame >= total_input_frames_) continue;
-                if (input_frame < buffer_start_frame_) {
-                    throw std::logic_error(
-                        "Streaming resampler discarded required history");
+            } else if (channel_count_ == 2) {
+#if defined(AUDIO_IO_HAS_AVX2)
+                if (use_avx2_) {
+                    resampler_process_stereo_avx2(
+                        padded_src, polyphase_table_->data_stereo, count,
+                        upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
+                } else
+#endif
+                {
+                    resampler_process_stereo_scalar(
+                        padded_src, polyphase_table_->data, count,
+                        upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
                 }
-                const uint64_t buffer_frame =
-                    input_frame - buffer_start_frame_;
-                if (buffer_frame >
-                    std::numeric_limits<size_t>::max() / channel_count_) {
-                    throw std::length_error(
-                        "Streaming resampler buffer index overflow");
-                }
-                const size_t sample_index =
-                    static_cast<size_t>(buffer_frame) * channel_count_ +
-                    channel;
-                if (sample_index >= input_buffer_.size()) {
-                    throw std::logic_error(
-                        "Streaming resampler input buffer is inconsistent");
-                }
-                accumulator += input_buffer_[sample_index] * filter[tap];
+            } else {
+                resampler_process_multi_scalar(
+                    padded_src, polyphase_table_->data, count, channel_count_,
+                    upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
             }
-            output.push_back(accumulator);
+        };
+
+        // First output frame with center >= 31: floor(i * M / L) >= 31 => i >= ceil(31 * L / M).
+        const uint64_t bulk_start = std::min<uint64_t>(
+            out_frames_u64, ceil_mul_div_u64(31, uL, uM));
+        // Last output frame with center <= input_frames - 33 => i < ceil((input_frames - 32) * L / M).
+        const uint64_t bulk_end = std::min<uint64_t>(
+            out_frames_u64,
+            std::max<uint64_t>(bulk_start, ceil_mul_div_u64(input_frames - 32, uL, uM)));
+
+        // 1. Leading edge (needs 31 leading zeros)
+        if (bulk_start > 0) {
+            const size_t lead_copy = std::min<size_t>(input_frames, 96);
+            std::vector<float> head((31 + lead_copy) * channel_count_, 0.0f);
+            std::memcpy(head.data() + 31 * channel_count_, interleaved_input,
+                        lead_copy * channel_count_ * sizeof(float));
+            runSpan(head.data(), static_cast<size_t>(bulk_start), 0, 0, output.data());
         }
-        ++next_output_frame_;
+
+        // 2. Bulk interior: zero-copy directly from interleaved_input!
+        //    For physical_origin = 31, n_in = center - 31 reads frames [center-31 .. center+32].
+        if (bulk_end > bulk_start) {
+            runSpan(interleaved_input,
+                    static_cast<size_t>(bulk_end - bulk_start),
+                    bulk_start, 31,
+                    output.data() + static_cast<size_t>(bulk_start) * channel_count_);
+        }
+
+        // 3. Trailing edge (needs 32 trailing zeros)
+        if (bulk_end < out_frames_u64) {
+            const uint64_t q_tail = bulk_end / uL;
+            const uint64_t r_tail = bulk_end % uL;
+            const uint64_t tail_center = q_tail * uM + (r_tail * uM) / uL;
+            const uint64_t tail_start_frame = (tail_center > 31) ? (tail_center - 31) : 0;
+            const size_t tail_copy = static_cast<size_t>(input_frames - tail_start_frame);
+            std::vector<float> tail((tail_copy + 32) * channel_count_, 0.0f);
+            std::memcpy(tail.data(),
+                        interleaved_input + static_cast<size_t>(tail_start_frame) * channel_count_,
+                        tail_copy * channel_count_ * sizeof(float));
+            runSpan(tail.data(),
+                    static_cast<size_t>(out_frames_u64 - bulk_end),
+                    bulk_end, tail_start_frame + 31,
+                    output.data() + static_cast<size_t>(bulk_end) * channel_count_);
+        }
+
+        next_output_frame_ = out_frames_u64;
+        return output;
     }
 
-    if (next_output_frame_ >
-        std::numeric_limits<uint64_t>::max() /
-            static_cast<uint64_t>(downsample_factor_)) {
-        throw std::length_error("Streaming resampler phase overflow");
+    if (input_samples > 0 || trailing_zeros > 0) {
+        const size_t old_size = input_buffer_.size();
+        const size_t needed = old_size + input_samples + trailing_zeros;
+        if (input_buffer_.capacity() < needed) {
+            input_buffer_.reserve(needed);
+        }
+        if (input_samples > 0) {
+            input_buffer_.resize(old_size + input_samples);
+            std::memcpy(
+                input_buffer_.data() + old_size, interleaved_input,
+                input_samples * sizeof(float));
+        }
     }
-    const uint64_t nextNumerator =
-        next_output_frame_ *
-        static_cast<uint64_t>(downsample_factor_);
-    const uint64_t nextCenter =
-        nextNumerator / static_cast<uint64_t>(upsample_factor_);
-    const uint64_t keepFrom = nextCenter > 31 ? nextCenter - 31 : 0;
-    if (keepFrom > buffer_start_frame_) {
-        const uint64_t framesToRemove = std::min<uint64_t>(
-            keepFrom - buffer_start_frame_,
-            input_buffer_.size() / channel_count_);
-        const size_t samplesToRemove =
-            static_cast<size_t>(framesToRemove) * channel_count_;
-        input_buffer_.erase(
-            input_buffer_.begin(),
-            input_buffer_.begin() + static_cast<std::ptrdiff_t>(samplesToRemove));
-        buffer_start_frame_ += framesToRemove;
+    total_input_frames_ += input_frames;
+    if (end_of_input) {
+        finished_ = true;
+        if (trailing_zeros > 0) {
+            input_buffer_.insert(input_buffer_.end(), trailing_zeros, 0.0f);
+        }
     }
+
+    uint64_t output_limit = next_output_frame_;
+    if (end_of_input) {
+        output_limit = ceil_mul_div_u64(total_input_frames_, uL, uM);
+    } else if (total_input_frames_ > 32) {
+        output_limit = ceil_mul_div_u64(total_input_frames_ - 32, uL, uM);
+    }
+
+    const uint64_t out_frames_u64 =
+        output_limit > next_output_frame_ ? (output_limit - next_output_frame_) : 0;
+    if (out_frames_u64 == 0) {
+        return {};
+    }
+    if (out_frames_u64 > std::numeric_limits<size_t>::max() / channel_count_) {
+        throw std::length_error("Streaming resampler output exceeds limits");
+    }
+    const size_t out_frames = static_cast<size_t>(out_frames_u64);
+    std::vector<float> output(out_frames * channel_count_);
+
+    if (channel_count_ == 1) {
+#if defined(AUDIO_IO_HAS_AVX2)
+        if (use_avx2_) {
+            resampler_process_mono_avx2(
+                input_buffer_.data(), polyphase_table_->data, out_frames,
+                upsample_factor_, downsample_factor_, next_output_frame_,
+                physical_origin_, output.data());
+        } else
+#endif
+        {
+            resampler_process_mono_scalar(
+                input_buffer_.data(), polyphase_table_->data, out_frames,
+                upsample_factor_, downsample_factor_, next_output_frame_,
+                physical_origin_, output.data());
+        }
+    } else if (channel_count_ == 2) {
+#if defined(AUDIO_IO_HAS_AVX2)
+        if (use_avx2_) {
+            resampler_process_stereo_avx2(
+                input_buffer_.data(), polyphase_table_->data_stereo, out_frames,
+                upsample_factor_, downsample_factor_, next_output_frame_,
+                physical_origin_, output.data());
+        } else
+#endif
+        {
+            resampler_process_stereo_scalar(
+                input_buffer_.data(), polyphase_table_->data, out_frames,
+                upsample_factor_, downsample_factor_, next_output_frame_,
+                physical_origin_, output.data());
+        }
+    } else {
+        resampler_process_multi_scalar(
+            input_buffer_.data(), polyphase_table_->data, out_frames,
+            channel_count_, upsample_factor_, downsample_factor_,
+            next_output_frame_, physical_origin_, output.data());
+    }
+
+    next_output_frame_ += out_frames;
+
+    if (!end_of_input) {
+        const uint64_t qn = next_output_frame_ / uL;
+        const uint64_t rn = next_output_frame_ % uL;
+        const uint64_t nextCenter = qn * uM + (rn * uM) / uL;
+        if (nextCenter > physical_origin_) {
+            const size_t buffered_frames = input_buffer_.size() / channel_count_;
+            const size_t framesToRemove = static_cast<size_t>(
+                std::min<uint64_t>(nextCenter - physical_origin_, buffered_frames));
+            const size_t remain_frames = buffered_frames - framesToRemove;
+            if (remain_frames > 0 && framesToRemove > 0) {
+                std::memmove(
+                    input_buffer_.data(),
+                    input_buffer_.data() + framesToRemove * channel_count_,
+                    remain_frames * channel_count_ * sizeof(float));
+            }
+            input_buffer_.resize(remain_frames * channel_count_);
+            physical_origin_ += framesToRemove;
+        }
+    } else {
+        input_buffer_.clear();
+    }
+
     return output;
 }
 
 void StreamingSincResampler::reset() {
     total_input_frames_ = 0;
     next_output_frame_ = 0;
-    buffer_start_frame_ = 0;
+    physical_origin_ = 0;
     finished_ = false;
-    input_buffer_.clear();
+    input_buffer_.assign(31 * channel_count_, 0.0f);
 }
 
 // ============================================================================
@@ -515,8 +839,9 @@ std::vector<float> stereo_to_mono(const float* input, size_t input_frames) {
     if (input_frames > sizeLimit.max_size()) return {};
 
     std::vector<float> mono(input_frames);
+    float* __restrict dst = mono.data();
     for (size_t i = 0; i < input_frames; ++i) {
-        mono[i] = (input[i * 2] + input[i * 2 + 1]) * 0.5f;
+        dst[i] = (input[i * 2] + input[i * 2 + 1]) * 0.5f;
     }
     return mono;
 }
@@ -527,9 +852,11 @@ std::vector<float> mono_to_stereo(const float* input, size_t input_frames) {
     if (input_frames > sizeLimit.max_size() / 2) return {};
 
     std::vector<float> stereo(input_frames * 2);
+    float* __restrict dst = stereo.data();
     for (size_t i = 0; i < input_frames; ++i) {
-        stereo[i * 2]     = input[i];
-        stereo[i * 2 + 1] = input[i];
+        const float v = input[i];
+        dst[i * 2]     = v;
+        dst[i * 2 + 1] = v;
     }
     return stereo;
 }

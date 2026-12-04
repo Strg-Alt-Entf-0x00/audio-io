@@ -21,18 +21,72 @@
 #include <thread>
 #include <utility>
 
+#include "flac/flac_simd_avx2.h"
+
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <intrin.h>
 #else
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && defined(AUDIO_IO_HAS_AVX2_FMA)
+#include <cpuid.h>
 #endif
+#endif
+
+namespace audio_io::flac::simd {
+
+bool hasAvx2Fma() noexcept {
+#if defined(AUDIO_IO_HAS_AVX2_FMA) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+    static const bool supported = []() noexcept -> bool {
+        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+#if defined(_MSC_VER)
+        int regs[4]{};
+        __cpuid(regs, 0);
+        if (regs[0] < 7) return false;
+        __cpuid(regs, 1);
+        eax = static_cast<uint32_t>(regs[0]);
+        ebx = static_cast<uint32_t>(regs[1]);
+        ecx = static_cast<uint32_t>(regs[2]);
+        edx = static_cast<uint32_t>(regs[3]);
+        const bool hasOsxsave = (ecx & (1u << 27)) != 0;
+        const bool hasAvx = (ecx & (1u << 28)) != 0;
+        const bool hasFma = (ecx & (1u << 12)) != 0;
+        if (!hasOsxsave || !hasAvx || !hasFma) return false;
+        const uint64_t xcr0 = _xgetbv(0);
+        if ((xcr0 & 0x6u) != 0x6u) return false;
+        __cpuidex(regs, 7, 0);
+        ebx = static_cast<uint32_t>(regs[1]);
+        (void)eax; (void)edx;
+        return (ebx & (1u << 5)) != 0;
+#else
+        if (__get_cpuid_max(0, nullptr) < 7) return false;
+        __cpuid(1, eax, ebx, ecx, edx);
+        const bool hasOsxsave = (ecx & (1u << 27)) != 0;
+        const bool hasAvx = (ecx & (1u << 28)) != 0;
+        const bool hasFma = (ecx & (1u << 12)) != 0;
+        if (!hasOsxsave || !hasAvx || !hasFma) return false;
+        uint32_t xcrLo = 0, xcrHi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xcrLo), "=d"(xcrHi) : "c"(0));
+        if ((xcrLo & 0x6u) != 0x6u) return false;
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        (void)eax; (void)ecx; (void)edx;
+        return (ebx & (1u << 5)) != 0;
+#endif
+    }();
+    return supported;
+#else
+    return false;
+#endif
+}
+
+} // namespace audio_io::flac::simd
 
 namespace audio_io::flac {
 namespace {
@@ -43,8 +97,8 @@ constexpr size_t kMaxPreservedMetadataBytes = 64 * 1024 * 1024;
 constexpr size_t kMaxPreservedMetadataBlocks = 4096;
 constexpr size_t kMaxOggPacketLength = 64 * 1024 * 1024;
 constexpr unsigned kMaxEncodeThreads = 32;
-constexpr uint64_t kAutoParallelFrameThreshold = 32;
-constexpr uint64_t kInitialDecodeReserveFrames = 65536;
+constexpr uint64_t kAutoParallelFrameThreshold = 16;
+constexpr uint64_t kInitialDecodeReserveFrames = 4 * 1024 * 1024;
 static_assert(kFlacMaximumBlockSize == std::numeric_limits<uint16_t>::max());
 
 struct StreamInfo {
@@ -206,16 +260,25 @@ class Md5Context {
 public:
     void update(const uint8_t* data, size_t size) {
         byteCount_ += size;
-        while (size != 0) {
-            const size_t count = std::min(size, buffer_.size() - buffered_);
-            std::copy_n(data, count, buffer_.begin() + buffered_);
-            buffered_ += count;
-            data += count;
-            size -= count;
-            if (buffered_ == buffer_.size()) {
+        if (buffered_ != 0) {
+            const size_t take = std::min(size, 64 - buffered_);
+            std::memcpy(buffer_.data() + buffered_, data, take);
+            buffered_ += take;
+            data += take;
+            size -= take;
+            if (buffered_ == 64) {
                 processBlock(buffer_.data());
                 buffered_ = 0;
             }
+        }
+        while (size >= 64) {
+            processBlock(data);
+            data += 64;
+            size -= 64;
+        }
+        if (size != 0) {
+            std::memcpy(buffer_.data(), data, size);
+            buffered_ = size;
         }
     }
 
@@ -234,76 +297,89 @@ public:
 
         std::array<uint8_t, 16> digest{};
         for (size_t word = 0; word < state_.size(); ++word) {
-            for (size_t byte = 0; byte < 4; ++byte) {
-                digest[word * 4 + byte] =
-                    static_cast<uint8_t>(state_[word] >> (byte * 8));
-            }
+            digest[word * 4 + 0] = static_cast<uint8_t>(state_[word]);
+            digest[word * 4 + 1] = static_cast<uint8_t>(state_[word] >> 8);
+            digest[word * 4 + 2] = static_cast<uint8_t>(state_[word] >> 16);
+            digest[word * 4 + 3] = static_cast<uint8_t>(state_[word] >> 24);
         }
         return digest;
     }
 
 private:
-    static uint32_t rotateLeft(uint32_t value, unsigned shift) {
-        return (value << shift) | (value >> (32 - shift));
+    static inline uint32_t rotl(uint32_t v, unsigned s) noexcept {
+        return (v << s) | (v >> (32u - s));
     }
 
-    void processBlock(const uint8_t* data) {
-        static const std::array<uint32_t, 64> constants = [] {
-            std::array<uint32_t, 64> values{};
-            for (size_t i = 0; i < values.size(); ++i) {
-                values[i] = static_cast<uint32_t>(
-                    std::floor(std::abs(std::sin(static_cast<double>(i + 1)))
-                               * 4294967296.0));
-            }
-            return values;
-        }();
-        constexpr std::array<std::array<unsigned, 16>, 4> shifts{{
-            {{7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22}},
-            {{5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20}},
-            {{4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23}},
-            {{6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21}}
-        }};
-
-        std::array<uint32_t, 16> words{};
-        for (size_t i = 0; i < words.size(); ++i) {
-            words[i] = static_cast<uint32_t>(data[i * 4])
+    void processBlock(const uint8_t* data) noexcept {
+        uint32_t m[16];
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+        std::memcpy(m, data, 64);
+#else
+        for (size_t i = 0; i < 16; ++i) {
+            m[i] = static_cast<uint32_t>(data[i * 4])
                 | (static_cast<uint32_t>(data[i * 4 + 1]) << 8)
                 | (static_cast<uint32_t>(data[i * 4 + 2]) << 16)
                 | (static_cast<uint32_t>(data[i * 4 + 3]) << 24);
         }
-
+#endif
         uint32_t a = state_[0];
         uint32_t b = state_[1];
         uint32_t c = state_[2];
         uint32_t d = state_[3];
-        for (unsigned i = 0; i < 64; ++i) {
-            uint32_t function = 0;
-            unsigned wordIndex = 0;
-            unsigned round = 0;
-            if (i < 16) {
-                function = (b & c) | (~b & d);
-                wordIndex = i;
-                round = 0;
-            } else if (i < 32) {
-                function = (d & b) | (~d & c);
-                wordIndex = (5 * i + 1) & 15;
-                round = 1;
-            } else if (i < 48) {
-                function = b ^ c ^ d;
-                wordIndex = (3 * i + 5) & 15;
-                round = 2;
-            } else {
-                function = c ^ (b | ~d);
-                wordIndex = (7 * i) & 15;
-                round = 3;
-            }
-            const uint32_t previousD = d;
-            d = c;
-            c = b;
-            b += rotateLeft(a + function + constants[i] + words[wordIndex],
-                            shifts[round][i & 15]);
-            a = previousD;
-        }
+
+        auto r1 = [](uint32_t& a, uint32_t b, uint32_t c, uint32_t d,
+                     uint32_t x, unsigned s, uint32_t t) noexcept {
+            a = b + rotl(a + ((b & c) | (~b & d)) + x + t, s);
+        };
+        auto r2 = [](uint32_t& a, uint32_t b, uint32_t c, uint32_t d,
+                     uint32_t x, unsigned s, uint32_t t) noexcept {
+            a = b + rotl(a + ((d & b) | (~d & c)) + x + t, s);
+        };
+        auto r3 = [](uint32_t& a, uint32_t b, uint32_t c, uint32_t d,
+                     uint32_t x, unsigned s, uint32_t t) noexcept {
+            a = b + rotl(a + (b ^ c ^ d) + x + t, s);
+        };
+        auto r4 = [](uint32_t& a, uint32_t b, uint32_t c, uint32_t d,
+                     uint32_t x, unsigned s, uint32_t t) noexcept {
+            a = b + rotl(a + (c ^ (b | ~d)) + x + t, s);
+        };
+
+        r1(a, b, c, d, m[ 0],  7, 0xD76AA478u); r1(d, a, b, c, m[ 1], 12, 0xE8C7B756u);
+        r1(c, d, a, b, m[ 2], 17, 0x242070DBu); r1(b, c, d, a, m[ 3], 22, 0xC1BDCEEEu);
+        r1(a, b, c, d, m[ 4],  7, 0xF57C0FAFu); r1(d, a, b, c, m[ 5], 12, 0x4787C62Au);
+        r1(c, d, a, b, m[ 6], 17, 0xA8304613u); r1(b, c, d, a, m[ 7], 22, 0xFD469501u);
+        r1(a, b, c, d, m[ 8],  7, 0x698098D8u); r1(d, a, b, c, m[ 9], 12, 0x8B44F7AFu);
+        r1(c, d, a, b, m[10], 17, 0xFFFF5BB1u); r1(b, c, d, a, m[11], 22, 0x895CD7BEu);
+        r1(a, b, c, d, m[12],  7, 0x6B901122u); r1(d, a, b, c, m[13], 12, 0xFD987193u);
+        r1(c, d, a, b, m[14], 17, 0xA679438Eu); r1(b, c, d, a, m[15], 22, 0x49B40821u);
+
+        r2(a, b, c, d, m[ 1],  5, 0xF61E2562u); r2(d, a, b, c, m[ 6],  9, 0xC040B340u);
+        r2(c, d, a, b, m[11], 14, 0x265E5A51u); r2(b, c, d, a, m[ 0], 20, 0xE9B6C7AAu);
+        r2(a, b, c, d, m[ 5],  5, 0xD62F105Du); r2(d, a, b, c, m[10],  9, 0x02441453u);
+        r2(c, d, a, b, m[15], 14, 0xD8A1E681u); r2(b, c, d, a, m[ 4], 20, 0xE7D3FBC8u);
+        r2(a, b, c, d, m[ 9],  5, 0x21E1CDE6u); r2(d, a, b, c, m[14],  9, 0xC33707D6u);
+        r2(c, d, a, b, m[ 3], 14, 0xF4D50D87u); r2(b, c, d, a, m[ 8], 20, 0x455A14EDu);
+        r2(a, b, c, d, m[13],  5, 0xA9E3E905u); r2(d, a, b, c, m[ 2],  9, 0xFCEFA3F8u);
+        r2(c, d, a, b, m[ 7], 14, 0x676F02D9u); r2(b, c, d, a, m[12], 20, 0x8D2A4C8Au);
+
+        r3(a, b, c, d, m[ 5],  4, 0xFFFA3942u); r3(d, a, b, c, m[ 8], 11, 0x8771F681u);
+        r3(c, d, a, b, m[11], 16, 0x6D9D6122u); r3(b, c, d, a, m[14], 23, 0xFDE5380Cu);
+        r3(a, b, c, d, m[ 1],  4, 0xA4BEEA44u); r3(d, a, b, c, m[ 4], 11, 0x4BDECFA9u);
+        r3(c, d, a, b, m[ 7], 16, 0xF6BB4B60u); r3(b, c, d, a, m[10], 23, 0xBEBFBC70u);
+        r3(a, b, c, d, m[13],  4, 0x289B7EC6u); r3(d, a, b, c, m[ 0], 11, 0xEAA127FAu);
+        r3(c, d, a, b, m[ 3], 16, 0xD4EF3085u); r3(b, c, d, a, m[ 6], 23, 0x04881D05u);
+        r3(a, b, c, d, m[ 9],  4, 0xD9D4D039u); r3(d, a, b, c, m[12], 11, 0xE6DB99E5u);
+        r3(c, d, a, b, m[15], 16, 0x1FA27CF8u); r3(b, c, d, a, m[ 2], 23, 0xC4AC5665u);
+
+        r4(a, b, c, d, m[ 0],  6, 0xF4292244u); r4(d, a, b, c, m[ 7], 10, 0x432AFF97u);
+        r4(c, d, a, b, m[14], 15, 0xAB9423A7u); r4(b, c, d, a, m[ 5], 21, 0xFC93A039u);
+        r4(a, b, c, d, m[12],  6, 0x655B59C3u); r4(d, a, b, c, m[ 3], 10, 0x8F0CCC92u);
+        r4(c, d, a, b, m[10], 15, 0xFFEFF47Du); r4(b, c, d, a, m[ 1], 21, 0x85845DD1u);
+        r4(a, b, c, d, m[ 8],  6, 0x6FA87E4Fu); r4(d, a, b, c, m[15], 10, 0xFE2CE6E0u);
+        r4(c, d, a, b, m[ 6], 15, 0xA3014314u); r4(b, c, d, a, m[13], 21, 0x4E0811A1u);
+        r4(a, b, c, d, m[ 4],  6, 0xF7537E82u); r4(d, a, b, c, m[11], 10, 0xBD3AF235u);
+        r4(c, d, a, b, m[ 2], 15, 0x2AD7D2BBu); r4(b, c, d, a, m[ 9], 21, 0xEB86D391u);
+
         state_[0] += a;
         state_[1] += b;
         state_[2] += c;
@@ -311,7 +387,7 @@ private:
     }
 
     std::array<uint32_t, 4> state_{
-        0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476
+        0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u
     };
     std::array<uint8_t, 64> buffer_{};
     size_t buffered_ = 0;
@@ -325,12 +401,80 @@ public:
 
     void append(int32_t sample) {
         const uint32_t value = static_cast<uint32_t>(sample);
-        for (unsigned byte = 0; byte < bytesPerSample_; ++byte) {
-            buffer_[buffered_++] = static_cast<uint8_t>(value >> (byte * 8));
-            if (buffered_ == buffer_.size()) {
-                digest_.update(buffer_.data(), buffered_);
-                buffered_ = 0;
+        if (buffered_ + bytesPerSample_ > buffer_.size()) {
+            digest_.update(buffer_.data(), buffered_);
+            buffered_ = 0;
+        }
+        uint8_t* dst = buffer_.data() + buffered_;
+        if (bytesPerSample_ == 2) {
+            dst[0] = static_cast<uint8_t>(value);
+            dst[1] = static_cast<uint8_t>(value >> 8);
+            buffered_ += 2;
+        } else if (bytesPerSample_ == 3) {
+            dst[0] = static_cast<uint8_t>(value);
+            dst[1] = static_cast<uint8_t>(value >> 8);
+            dst[2] = static_cast<uint8_t>(value >> 16);
+            buffered_ += 3;
+        } else if (bytesPerSample_ == 1) {
+            dst[0] = static_cast<uint8_t>(value);
+            buffered_ += 1;
+        } else {
+            dst[0] = static_cast<uint8_t>(value);
+            dst[1] = static_cast<uint8_t>(value >> 8);
+            dst[2] = static_cast<uint8_t>(value >> 16);
+            dst[3] = static_cast<uint8_t>(value >> 24);
+            buffered_ += 4;
+        }
+    }
+
+    void appendBatch(const int32_t* samples, size_t count) {
+        size_t i = 0;
+        if (bytesPerSample_ == 2) {
+            while (i < count) {
+                const size_t room = (buffer_.size() - buffered_) >> 1;
+                if (room == 0) {
+                    digest_.update(buffer_.data(), buffered_);
+                    buffered_ = 0;
+                    continue;
+                }
+                const size_t n = std::min(count - i, room);
+                uint8_t* dst = buffer_.data() + buffered_;
+                for (size_t k = 0; k < n; ++k) {
+                    const uint32_t v = static_cast<uint32_t>(samples[i + k]);
+                    dst[k * 2 + 0] = static_cast<uint8_t>(v);
+                    dst[k * 2 + 1] = static_cast<uint8_t>(v >> 8);
+                }
+                buffered_ += n * 2;
+                i += n;
             }
+        } else if (bytesPerSample_ == 3) {
+            while (i < count) {
+                const size_t room = (buffer_.size() - buffered_) / 3;
+                if (room == 0) {
+                    digest_.update(buffer_.data(), buffered_);
+                    buffered_ = 0;
+                    continue;
+                }
+                const size_t n = std::min(count - i, room);
+                uint8_t* dst = buffer_.data() + buffered_;
+                for (size_t k = 0; k < n; ++k) {
+                    const uint32_t v = static_cast<uint32_t>(samples[i + k]);
+                    dst[k * 3 + 0] = static_cast<uint8_t>(v);
+                    dst[k * 3 + 1] = static_cast<uint8_t>(v >> 8);
+                    dst[k * 3 + 2] = static_cast<uint8_t>(v >> 16);
+                }
+                buffered_ += n * 3;
+                i += n;
+            }
+        } else if (bytesPerSample_ == 4) {
+            flush();
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+            digest_.update(reinterpret_cast<const uint8_t*>(samples), count * 4);
+#else
+            for (size_t k = 0; k < count; ++k) append(samples[k]);
+#endif
+        } else {
+            for (size_t k = 0; k < count; ++k) append(samples[k]);
         }
     }
 
@@ -344,16 +488,14 @@ public:
 private:
     Md5Context& digest_;
     unsigned bytesPerSample_;
-    std::array<uint8_t, 4096> buffer_{};
+    std::array<uint8_t, 8192> buffer_{};
     size_t buffered_ = 0;
 };
 
 void updatePcmMd5(Md5Context& digest, const std::vector<int32_t>& samples,
                   unsigned bitDepth) {
     PcmMd5Writer writer(digest, bitDepth);
-    for (int32_t sample : samples) {
-        writer.append(sample);
-    }
+    writer.appendBatch(samples.data(), samples.size());
     writer.flush();
 }
 
@@ -482,202 +624,392 @@ void appendBe16(std::vector<uint8_t>& output, uint16_t value) {
     output.push_back(static_cast<uint8_t>(value));
 }
 
-uint8_t crc8(const uint8_t* data, size_t size) {
-    uint8_t crc = 0;
-    for (size_t i = 0; i < size; ++i) {
-        crc ^= data[i];
+constexpr std::array<uint8_t, 256> makeCrc8Table() {
+    std::array<uint8_t, 256> table{};
+    for (size_t i = 0; i < 256; ++i) {
+        uint8_t crc = static_cast<uint8_t>(i);
         for (int bit = 0; bit < 8; ++bit) {
             crc = (crc & 0x80) ? static_cast<uint8_t>((crc << 1) ^ 0x07)
                                : static_cast<uint8_t>(crc << 1);
-        }
-    }
-    return crc;
-}
-
-constexpr std::array<uint16_t, 256> makeCrc16Table() {
-    std::array<uint16_t, 256> table{};
-    for (size_t i = 0; i < table.size(); ++i) {
-        uint16_t crc = static_cast<uint16_t>(i << 8);
-        for (int bit = 0; bit < 8; ++bit) {
-            crc = (crc & 0x8000) ? static_cast<uint16_t>((crc << 1) ^ 0x8005)
-                                 : static_cast<uint16_t>(crc << 1);
         }
         table[i] = crc;
     }
     return table;
 }
 
-uint16_t crc16(const uint8_t* data, size_t size) {
-    static constexpr auto table = makeCrc16Table();
-    uint16_t crc = 0;
+uint8_t crc8(const uint8_t* data, size_t size) noexcept {
+    static constexpr auto table = makeCrc8Table();
+    uint8_t crc = 0;
     for (size_t i = 0; i < size; ++i) {
-        const uint8_t index = static_cast<uint8_t>((crc >> 8) ^ data[i]);
-        crc = static_cast<uint16_t>((crc << 8) ^ table[index]);
+        crc = table[crc ^ data[i]];
+    }
+    return crc;
+}
+
+constexpr std::array<std::array<uint16_t, 256>, 8> makeCrc16Slice8Tables() {
+    std::array<std::array<uint16_t, 256>, 8> tables{};
+    for (size_t i = 0; i < 256; ++i) {
+        uint16_t crc = static_cast<uint16_t>(i << 8);
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x8000) ? static_cast<uint16_t>((crc << 1) ^ 0x8005)
+                                 : static_cast<uint16_t>(crc << 1);
+        }
+        tables[0][i] = crc;
+    }
+    for (size_t s = 1; s < 8; ++s) {
+        for (size_t i = 0; i < 256; ++i) {
+            const uint16_t prev = tables[s - 1][i];
+            tables[s][i] = static_cast<uint16_t>(
+                (prev << 8) ^ tables[0][prev >> 8]);
+        }
+    }
+    return tables;
+}
+
+uint16_t crc16(const uint8_t* data, size_t size) noexcept {
+    static constexpr auto tables = makeCrc16Slice8Tables();
+    uint16_t crc = 0;
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        const uint8_t b0 = static_cast<uint8_t>((crc >> 8) ^ data[i]);
+        const uint8_t b1 = static_cast<uint8_t>((crc & 0xFF) ^ data[i + 1]);
+        crc = static_cast<uint16_t>(
+            tables[7][b0] ^ tables[6][b1] ^ tables[5][data[i + 2]] ^ tables[4][data[i + 3]]
+            ^ tables[3][data[i + 4]] ^ tables[2][data[i + 5]] ^ tables[1][data[i + 6]] ^ tables[0][data[i + 7]]);
+    }
+    for (; i < size; ++i) {
+        crc = static_cast<uint16_t>(
+            (crc << 8) ^ tables[0][static_cast<uint8_t>((crc >> 8) ^ data[i])]);
     }
     return crc;
 }
 
 class BitWriter {
 public:
-    void write(uint64_t value, unsigned count) {
-        while (count != 0) {
-            const unsigned take = std::min(count, 8 - used_);
-            const unsigned shift = count - take;
-            const uint8_t mask = static_cast<uint8_t>((1u << take) - 1);
-            const uint8_t chunk = static_cast<uint8_t>((value >> shift) & mask);
-            current_ = static_cast<uint8_t>((current_ << take) | chunk);
-            used_ += take;
-            count -= take;
-            if (used_ == 8) {
-                bytes_.push_back(current_);
-                current_ = 0;
-                used_ = 0;
-            }
+    void reserveBytes(size_t n) { bytes_.reserve(n); }
+    void clear() { bytes_.clear(); acc_ = 0; used_ = 0; }
+
+    inline void write(uint64_t value, unsigned count) {
+        if (count == 0) return;
+        if (count < 64) {
+            value &= (uint64_t{1} << count) - 1;
         }
+        if (used_ + count <= 64) {
+            acc_ = (count == 64) ? value : ((acc_ << count) | value);
+            used_ += count;
+            while (used_ >= 32) flush32();
+            return;
+        }
+        const unsigned room = 64 - used_;
+        acc_ = (acc_ << room) | (value >> (count - room));
+        flush64();
+        const unsigned rem = count - room;
+        acc_ = value & ((uint64_t{1} << rem) - 1);
+        used_ = rem;
+        while (used_ >= 32) flush32();
     }
 
-    void writeZeros(uint64_t count) {
-        while (count != 0) {
-            const unsigned take = static_cast<unsigned>(
-                std::min<uint64_t>(count, 8 - used_));
-            current_ = static_cast<uint8_t>(current_ << take);
-            used_ += take;
-            count -= take;
-            if (used_ == 8) {
-                bytes_.push_back(current_);
-                current_ = 0;
-                used_ = 0;
-            }
+    inline void writeZeros(uint64_t count) {
+        while (count >= 32) {
+            write(0, 32);
+            count -= 32;
+        }
+        if (count != 0) write(0, static_cast<unsigned>(count));
+    }
+
+    inline void writeRice(uint64_t folded, unsigned param, uint64_t mask) {
+        const uint64_t q = folded >> param;
+        const uint64_t rem = folded & mask;
+        if (q + 1 + param <= 32) {
+            const uint64_t code = (uint64_t{1} << param) | rem;
+            const unsigned total = static_cast<unsigned>(q) + 1 + param;
+            acc_ = (acc_ << total) | code;
+            used_ += total;
+            while (used_ >= 32) flush32();
+        } else {
+            writeZeros(q);
+            write((uint64_t{1} << param) | rem, 1 + param);
         }
     }
 
     void align() {
+        while (used_ >= 8) {
+            used_ -= 8;
+            bytes_.push_back(static_cast<uint8_t>(acc_ >> used_));
+        }
         if (used_ != 0) {
-            current_ = static_cast<uint8_t>(current_ << (8 - used_));
-            bytes_.push_back(current_);
-            current_ = 0;
+            bytes_.push_back(static_cast<uint8_t>(acc_ << (8 - used_)));
             used_ = 0;
         }
+        acc_ = 0;
     }
 
     std::vector<uint8_t>& bytes() { return bytes_; }
+    const std::vector<uint8_t>& bytes() const { return bytes_; }
     size_t bitCount() const { return bytes_.size() * 8 + used_; }
 
-    void append(const BitWriter& other) {
-        const size_t count = other.bitCount();
-        const size_t fullByteBits = other.bytes_.size() * 8;
-        size_t offset = 0;
-        while (offset < count) {
-            const unsigned destinationRoom = 8 - used_;
-            size_t sourceRoom = 0;
-            uint8_t sourceByte = 0;
-            unsigned sourceShift = 0;
-            if (offset < fullByteBits) {
-                const size_t bitInByte = offset & 7;
-                sourceByte = other.bytes_[offset >> 3];
-                sourceRoom = 8 - bitInByte;
-                sourceShift = static_cast<unsigned>(8 - bitInByte);
-            } else {
-                const size_t partialOffset = offset - fullByteBits;
-                sourceByte = other.current_;
-                sourceRoom = other.used_ - partialOffset;
-                sourceShift = other.used_ - static_cast<unsigned>(partialOffset);
-            }
-
-            const unsigned take = static_cast<unsigned>(std::min<size_t>(
-                std::min<size_t>(count - offset, sourceRoom), destinationRoom));
-            const unsigned shift = sourceShift - take;
-            const uint8_t mask = static_cast<uint8_t>((1u << take) - 1);
-            write((sourceByte >> shift) & mask, take);
-            offset += take;
-        }
+private:
+    inline void flush32() {
+        used_ -= 32;
+        const uint32_t w = static_cast<uint32_t>(acc_ >> used_);
+        const size_t sz = bytes_.size();
+        bytes_.resize(sz + 4);
+        bytes_[sz + 0] = static_cast<uint8_t>(w >> 24);
+        bytes_[sz + 1] = static_cast<uint8_t>(w >> 16);
+        bytes_[sz + 2] = static_cast<uint8_t>(w >> 8);
+        bytes_[sz + 3] = static_cast<uint8_t>(w);
     }
 
-private:
+    inline void flush64() {
+        const size_t sz = bytes_.size();
+        bytes_.resize(sz + 8);
+        bytes_[sz + 0] = static_cast<uint8_t>(acc_ >> 56);
+        bytes_[sz + 1] = static_cast<uint8_t>(acc_ >> 48);
+        bytes_[sz + 2] = static_cast<uint8_t>(acc_ >> 40);
+        bytes_[sz + 3] = static_cast<uint8_t>(acc_ >> 32);
+        bytes_[sz + 4] = static_cast<uint8_t>(acc_ >> 24);
+        bytes_[sz + 5] = static_cast<uint8_t>(acc_ >> 16);
+        bytes_[sz + 6] = static_cast<uint8_t>(acc_ >> 8);
+        bytes_[sz + 7] = static_cast<uint8_t>(acc_);
+        used_ = 0;
+    }
+
     std::vector<uint8_t> bytes_;
-    uint8_t current_ = 0;
+    uint64_t acc_ = 0;
     unsigned used_ = 0;
 };
 
 class BitReader {
 public:
     BitReader(const uint8_t* data, size_t size, size_t bitOffset = 0)
-        : data_(data), size_(size), bitOffset_(bitOffset) {}
-
-    bool read(unsigned count, uint64_t& value) {
-        if (count > 64 || bitOffset_ > size_ * 8 || count > size_ * 8 - bitOffset_) {
-            return false;
+        : data_(data), size_(size) {
+        const size_t startByte = bitOffset >> 3;
+        const unsigned skipBits = static_cast<unsigned>(bitOffset & 7);
+        if (startByte < size_) {
+            bytePos_ = startByte;
+            refill();
+            if (skipBits != 0) {
+                cache_ <<= skipBits;
+                avail_ -= skipBits;
+            }
+        } else {
+            bytePos_ = size_;
+            avail_ = 0;
         }
-        value = 0;
-        if (count == 0) return true;
-        const unsigned bitInByte = static_cast<unsigned>(bitOffset_ & 7);
-        if (count <= 8 - bitInByte) {
-            const unsigned shift = 8 - bitInByte - count;
-            const uint64_t mask = (uint64_t{1} << count) - 1;
-            value = (data_[bitOffset_ >> 3] >> shift) & mask;
-            bitOffset_ += count;
-            return true;
-        }
-        while (count != 0) {
-            const size_t byte = bitOffset_ >> 3;
-            const unsigned available = 8 - static_cast<unsigned>(bitOffset_ & 7);
-            const unsigned take = std::min(count, available);
-            const unsigned shift = available - take;
-            const uint64_t mask = (uint64_t{1} << take) - 1;
-            value = (value << take) | ((data_[byte] >> shift) & mask);
-            bitOffset_ += take;
-            count -= take;
-        }
-        return true;
     }
 
-    bool readUnary(uint64_t maximumZeros, uint64_t& zeroCount) {
-        zeroCount = 0;
-        while (bitOffset_ < size_ * 8) {
-            const size_t byte = bitOffset_ >> 3;
-            const unsigned bitInByte = static_cast<unsigned>(bitOffset_ & 7);
-            const unsigned available = 8 - bitInByte;
-            const uint8_t remaining = static_cast<uint8_t>(
-                data_[byte] << bitInByte);
-            const unsigned zeros = std::min<unsigned>(
-                std::countl_zero(remaining), available);
-            if (zeros > maximumZeros - zeroCount) return false;
-            zeroCount += zeros;
-            bitOffset_ += zeros;
-            if (zeros < available) {
-                ++bitOffset_;
-                return true;
+    static inline uint32_t loadBe32Unaligned(const uint8_t* p) noexcept {
+        uint32_t w = 0;
+        std::memcpy(&w, p, 4);
+#if defined(_MSC_VER)
+        return _byteswap_ulong(w);
+#elif defined(__GNUC__) || defined(__clang__)
+        return __builtin_bswap32(w);
+#else
+        return (static_cast<uint32_t>(p[0]) << 24)
+            | (static_cast<uint32_t>(p[1]) << 16)
+            | (static_cast<uint32_t>(p[2]) << 8)
+            | static_cast<uint32_t>(p[3]);
+#endif
+    }
+
+    inline void refill() noexcept {
+        if (avail_ <= 32 && bytePos_ + 4 <= size_) {
+            const uint32_t w = loadBe32Unaligned(data_ + bytePos_);
+            cache_ |= static_cast<uint64_t>(w) << (32 - avail_);
+            avail_ += 32;
+            bytePos_ += 4;
+            return;
+        }
+        while (avail_ <= 56 && bytePos_ < size_) {
+            cache_ |= static_cast<uint64_t>(data_[bytePos_++]) << (56 - avail_);
+            avail_ += 8;
+        }
+    }
+
+    inline bool read(unsigned count, uint64_t& value) noexcept {
+        if (count == 0) { value = 0; return true; }
+        if (count > 64) return false;
+        if (avail_ < count) {
+            refill();
+            if (avail_ < count && avail_ <= 56 && bytePos_ < size_) {
+                while (avail_ <= 56 && bytePos_ < size_) {
+                    cache_ |= static_cast<uint64_t>(data_[bytePos_++]) << (56 - avail_);
+                    avail_ += 8;
+                }
             }
+        }
+        if (count <= avail_) {
+            value = (count == 64) ? cache_ : (cache_ >> (64 - count));
+            cache_ = (count == 64) ? 0 : (cache_ << count);
+            avail_ -= count;
+            return true;
+        }
+        /* Split read > 56 bits spanning refill boundary */
+        if (count > 56 && avail_ + (size_ - bytePos_) * 8 >= count) {
+            const unsigned hiCount = avail_;
+            const unsigned loCount = count - hiCount;
+            const uint64_t hi = (hiCount == 0) ? 0 : (cache_ >> (64 - hiCount));
+            cache_ = 0;
+            avail_ = 0;
+            refill();
+            while (avail_ < loCount && avail_ <= 56 && bytePos_ < size_) {
+                cache_ |= static_cast<uint64_t>(data_[bytePos_++]) << (56 - avail_);
+                avail_ += 8;
+            }
+            if (avail_ < loCount) return false;
+            const uint64_t lo = cache_ >> (64 - loCount);
+            cache_ <<= loCount;
+            avail_ -= loCount;
+            value = (hi << loCount) | lo;
+            return true;
         }
         return false;
     }
 
-    bool readSigned(unsigned count, int64_t& value) {
-        uint64_t raw = 0;
-        if (count == 0 || count > 33 || !read(count, raw)) {
-            return false;
+    inline bool readUnary(uint64_t maximumZeros, uint64_t& zeroCount) noexcept {
+        zeroCount = 0;
+        for (;;) {
+            if (avail_ == 0) {
+                refill();
+                if (avail_ == 0) return false;
+            }
+            const unsigned lz = static_cast<unsigned>(std::countl_zero(cache_));
+            if (lz < avail_) {
+                if (lz > maximumZeros - zeroCount) return false;
+                zeroCount += lz;
+                const unsigned consume = lz + 1;
+                cache_ = (consume == 64) ? 0 : (cache_ << consume);
+                avail_ -= consume;
+                return true;
+            }
+            if (avail_ > maximumZeros - zeroCount) return false;
+            zeroCount += avail_;
+            cache_ = 0;
+            avail_ = 0;
         }
-        const uint64_t sign = uint64_t{1} << (count - 1);
-        value = (raw & sign) ? static_cast<int64_t>(raw) - (int64_t{1} << count)
-                             : static_cast<int64_t>(raw);
+    }
+
+    inline bool readSigned(unsigned count, int64_t& value) noexcept {
+        if (count == 0 || count > 33) return false;
+        if (avail_ < count) {
+            refill();
+            while (avail_ < count && avail_ <= 56 && bytePos_ < size_) {
+                cache_ |= static_cast<uint64_t>(data_[bytePos_++]) << (56 - avail_);
+                avail_ += 8;
+            }
+        }
+        if (avail_ < count) return false;
+        value = static_cast<int64_t>(cache_) >> (64 - count);
+        cache_ <<= count;
+        avail_ -= count;
         return true;
     }
 
-    bool alignZero() {
-        while ((bitOffset_ & 7) != 0) {
-            uint64_t bit = 0;
-            if (!read(1, bit) || bit != 0) return false;
+    /* Fast path for decoding an entire Rice partition into out[0..count).
+     * Returns 0 on success, 1 on invalid unary, 2 on overflow/truncated,
+     * 3 on residual exceeding signed 32-bit range. */
+    inline int readRicePartition(int64_t* __restrict out, size_t count,
+                                 unsigned param) noexcept {
+        const uint8_t* const data = data_;
+        const size_t size = size_;
+        uint64_t cache = cache_;
+        unsigned avail = avail_;
+        size_t bytePos = bytePos_;
+
+        auto refillLocal = [&]() noexcept {
+            if (bytePos + 4 <= size) {
+                const uint32_t w = loadBe32Unaligned(data + bytePos);
+                cache |= static_cast<uint64_t>(w) << (32 - avail);
+                avail += 32;
+                bytePos += 4;
+            } else {
+                while (avail <= 56 && bytePos < size) {
+                    cache |= static_cast<uint64_t>(data[bytePos++]) << (56 - avail);
+                    avail += 8;
+                }
+            }
+        };
+
+        if (param == 0) {
+            for (size_t i = 0; i < count; ++i) {
+                if (avail <= 32) refillLocal();
+                const unsigned lz = static_cast<unsigned>(std::countl_zero(cache));
+                if (lz < avail) {
+                    const unsigned c1 = lz + 1;
+                    cache = (c1 == 64) ? 0 : (cache << c1);
+                    avail -= c1;
+                    const uint64_t folded = lz;
+                    out[i] = static_cast<int64_t>(folded >> 1)
+                        ^ -static_cast<int64_t>(folded & 1);
+                } else {
+                    cache_ = cache; avail_ = avail; bytePos_ = bytePos;
+                    uint64_t q = 0;
+                    if (!readUnary(uint64_t{1} << 40, q)) return 1;
+                    if (q > 0xFFFFFFFFULL) return 3;
+                    out[i] = static_cast<int64_t>(q >> 1)
+                        ^ -static_cast<int64_t>(q & 1);
+                    cache = cache_; avail = avail_; bytePos = bytePos_;
+                }
+            }
+        } else {
+            const unsigned shiftRem = 64 - param;
+            for (size_t i = 0; i < count; ++i) {
+                if (avail <= 32) refillLocal();
+                const unsigned lz = static_cast<unsigned>(std::countl_zero(cache));
+                const unsigned need = lz + 1 + param;
+                if (lz < avail && need <= avail) {
+                    const uint64_t q = lz;
+                    cache <<= (lz + 1);
+                    const uint64_t rem = cache >> shiftRem;
+                    cache <<= param;
+                    avail -= need;
+                    const uint64_t folded = (q << param) | rem;
+                    if (folded > 0xFFFFFFFFULL) return 3;
+                    out[i] = static_cast<int64_t>(folded >> 1)
+                        ^ -static_cast<int64_t>(folded & 1);
+                } else {
+                    cache_ = cache; avail_ = avail; bytePos_ = bytePos;
+                    uint64_t q = 0, rem = 0;
+                    if (!readUnary(uint64_t{1} << 40, q)) return 1;
+                    if (!read(param, rem)
+                        || q > (std::numeric_limits<uint64_t>::max() >> param)) {
+                        return 2;
+                    }
+                    const uint64_t base = q << param;
+                    if (rem > std::numeric_limits<uint64_t>::max() - base) return 2;
+                    const uint64_t folded = base | rem;
+                    if (folded > 0xFFFFFFFFULL) return 3;
+                    out[i] = static_cast<int64_t>(folded >> 1)
+                        ^ -static_cast<int64_t>(folded & 1);
+                    cache = cache_; avail = avail_; bytePos = bytePos_;
+                }
+            }
         }
-        return true;
+
+        cache_ = cache;
+        avail_ = avail;
+        bytePos_ = bytePos;
+        return 0;
     }
 
-    size_t byteOffset() const { return (bitOffset_ + 7) >> 3; }
-    size_t bitOffset() const { return bitOffset_; }
+    bool alignZero() noexcept {
+        const unsigned rem = static_cast<unsigned>(bitOffset() & 7);
+        if (rem == 0) return true;
+        const unsigned pad = 8 - rem;
+        uint64_t bits = 0;
+        return read(pad, bits) && bits == 0;
+    }
+
+    size_t bitOffset() const noexcept { return bytePos_ * 8 - avail_; }
+    size_t byteOffset() const noexcept { return (bitOffset() + 7) >> 3; }
 
 private:
     const uint8_t* data_;
     size_t size_;
-    size_t bitOffset_;
+    size_t bytePos_ = 0;
+    uint64_t cache_ = 0;
+    unsigned avail_ = 0;
 };
 
 void appendUtf8Integer(std::vector<uint8_t>& output, uint64_t value) {
@@ -1822,8 +2154,85 @@ Expected<std::vector<uint8_t>, FlacError> muxOggFlac(
     return oggBytes;
 }
 
-Expected<std::vector<int64_t>, FlacError> decodeSubframe(
-    BitReader& bits, size_t blockSize, unsigned sampleBits) {
+template <unsigned Order>
+inline bool restoreLpcOrder(
+    int64_t* __restrict s, size_t blockSize,
+    const int64_t* __restrict c, int shift,
+    int64_t minVal, uint64_t range) noexcept {
+    uint64_t sumAbsCoef = 0;
+    for (unsigned k = 0; k < Order; ++k) {
+        sumAbsCoef += static_cast<uint64_t>(c[k] < 0 ? -c[k] : c[k]);
+    }
+    const uint64_t maxAbsSample = static_cast<uint64_t>(-minVal);
+
+    if (maxAbsSample <= 65536ULL && sumAbsCoef * maxAbsSample < 0x7FFF0000ULL) {
+        int32_t c32[Order];
+        for (unsigned k = 0; k < Order; ++k) c32[k] = static_cast<int32_t>(c[k]);
+        size_t i = Order;
+        for (; i + 1 < blockSize; i += 2) {
+            int32_t sum0 = c32[Order - 1] * static_cast<int32_t>(s[i - Order]);
+            int32_t sum1 = 0;
+            for (unsigned k = 0; k + 1 < Order; ++k) {
+                const int32_t h = static_cast<int32_t>(s[i - 1 - k]);
+                sum0 += c32[k] * h;
+                sum1 += c32[k + 1] * h;
+            }
+            const int64_t v0 = static_cast<int64_t>(sum0 >> shift) + s[i];
+            if (static_cast<uint64_t>(v0 - minVal) > range) return false;
+            s[i] = v0;
+
+            sum1 += c32[0] * static_cast<int32_t>(v0);
+            const int64_t v1 = static_cast<int64_t>(sum1 >> shift) + s[i + 1];
+            if (static_cast<uint64_t>(v1 - minVal) > range) return false;
+            s[i + 1] = v1;
+        }
+        if (i < blockSize) {
+            int32_t sum = 0;
+            for (unsigned k = 0; k < Order; ++k) {
+                sum += c32[k] * static_cast<int32_t>(s[i - 1 - k]);
+            }
+            const int64_t v = static_cast<int64_t>(sum >> shift) + s[i];
+            if (static_cast<uint64_t>(v - minVal) > range) return false;
+            s[i] = v;
+        }
+        return true;
+    }
+
+    int64_t coef[Order];
+    for (unsigned k = 0; k < Order; ++k) coef[k] = c[k];
+    size_t i = Order;
+    for (; i + 1 < blockSize; i += 2) {
+        int64_t sum0 = coef[Order - 1] * s[i - Order];
+        int64_t sum1 = 0;
+        for (unsigned k = 0; k + 1 < Order; ++k) {
+            const int64_t h = s[i - 1 - k];
+            sum0 += coef[k] * h;
+            sum1 += coef[k + 1] * h;
+        }
+        const int64_t v0 = (sum0 >> shift) + s[i];
+        if (static_cast<uint64_t>(v0 - minVal) > range) return false;
+        s[i] = v0;
+
+        sum1 += coef[0] * v0;
+        const int64_t v1 = (sum1 >> shift) + s[i + 1];
+        if (static_cast<uint64_t>(v1 - minVal) > range) return false;
+        s[i + 1] = v1;
+    }
+    if (i < blockSize) {
+        int64_t sum = 0;
+        for (unsigned k = 0; k < Order; ++k) {
+            sum += coef[k] * s[i - 1 - k];
+        }
+        const int64_t v = (sum >> shift) + s[i];
+        if (static_cast<uint64_t>(v - minVal) > range) return false;
+        s[i] = v;
+    }
+    return true;
+}
+
+Expected<bool, FlacError> decodeSubframe(
+    BitReader& bits, size_t blockSize, unsigned sampleBits,
+    std::vector<int64_t>& samples) {
     uint64_t header = 0;
     if (!bits.read(8, header)) {
         return makeUnexpected(error("Truncated FLAC subframe header"));
@@ -1858,422 +2267,585 @@ Expected<std::vector<int64_t>, FlacError> decodeSubframe(
     }
     const int64_t effectiveMinimum = -(int64_t{1} << (effectiveBits - 1));
     const int64_t effectiveMaximum = (int64_t{1} << (effectiveBits - 1)) - 1;
-    std::vector<int64_t> samples(blockSize);
+    const uint64_t effectiveRange =
+        static_cast<uint64_t>(effectiveMaximum - effectiveMinimum);
+    samples.resize(blockSize);
+    int64_t* __restrict s = samples.data();
 
     if (type == 0) {
         int64_t value = 0;
         if (!bits.readSigned(effectiveBits, value)) {
             return makeUnexpected(error("Truncated FLAC constant subframe"));
         }
-        std::fill(samples.begin(), samples.end(), value);
+        if (static_cast<uint64_t>(value - effectiveMinimum) > effectiveRange) {
+            return makeUnexpected(error("Decoded FLAC sample exceeds subframe bit depth"));
+        }
+        if (wastedBits != 0) value *= int64_t{1} << wastedBits;
+        std::fill_n(s, blockSize, value);
+        return true;
     } else if (type == 1) {
-        for (int64_t& sample : samples) {
-            if (!bits.readSigned(effectiveBits, sample)) {
+        for (size_t i = 0; i < blockSize; ++i) {
+            int64_t v = 0;
+            if (!bits.readSigned(effectiveBits, v)) {
                 return makeUnexpected(error("Truncated FLAC verbatim subframe"));
+            }
+            if (static_cast<uint64_t>(v - effectiveMinimum) > effectiveRange) {
+                return makeUnexpected(error("Decoded FLAC sample exceeds subframe bit depth"));
+            }
+            s[i] = wastedBits != 0 ? (v * (int64_t{1} << wastedBits)) : v;
+        }
+        return true;
+    }
+
+    const bool fixed = type >= 8 && type <= 12;
+    const bool lpc = type >= 32;
+    if (!fixed && !lpc) {
+        return makeUnexpected(error("Reserved FLAC subframe type"));
+    }
+    const unsigned order = fixed ? type - 8 : type - 31;
+    if (order > blockSize) {
+        return makeUnexpected(error("FLAC predictor order exceeds block size"));
+    }
+    for (unsigned i = 0; i < order; ++i) {
+        if (!bits.readSigned(effectiveBits, s[i])) {
+            return makeUnexpected(error("Truncated FLAC predictor warm-up"));
+        }
+        if (static_cast<uint64_t>(s[i] - effectiveMinimum) > effectiveRange) {
+            return makeUnexpected(error("Decoded FLAC sample exceeds subframe bit depth"));
+        }
+    }
+
+    unsigned precision = 0;
+    int shift = 0;
+    int64_t coefficients[32]{};
+    if (lpc) {
+        uint64_t rawPrecision = 0;
+        int64_t rawShift = 0;
+        if (!bits.read(4, rawPrecision) || rawPrecision == 15
+            || !bits.readSigned(5, rawShift) || rawShift < 0) {
+            return makeUnexpected(error("Invalid FLAC LPC parameters"));
+        }
+        precision = static_cast<unsigned>(rawPrecision) + 1;
+        shift = static_cast<int>(rawShift);
+        for (unsigned k = 0; k < order; ++k) {
+            if (!bits.readSigned(precision, coefficients[k])) {
+                return makeUnexpected(error("Truncated FLAC LPC coefficients"));
+            }
+        }
+    }
+
+    uint64_t method = 0, partitionOrder = 0;
+    if (!bits.read(2, method) || method > 1 || !bits.read(4, partitionOrder)) {
+        return makeUnexpected(error("Invalid FLAC residual coding method"));
+    }
+    const uint64_t partitionCount = uint64_t{1} << partitionOrder;
+    if (partitionCount > blockSize || blockSize % partitionCount != 0) {
+        return makeUnexpected(error("Invalid FLAC residual partition order"));
+    }
+    const uint64_t partitionSize = blockSize / partitionCount;
+    if (partitionSize < order) {
+        return makeUnexpected(error("FLAC residual partition is smaller than predictor order"));
+    }
+    const unsigned riceBits = method == 0 ? 4 : 5;
+    const uint64_t escape = (uint64_t{1} << riceBits) - 1;
+    size_t writePos = order;
+    for (uint64_t partition = 0; partition < partitionCount; ++partition) {
+        const size_t residualCount = static_cast<size_t>(
+            partitionSize - (partition == 0 ? order : 0));
+        uint64_t parameter = 0;
+        if (!bits.read(riceBits, parameter)) {
+            return makeUnexpected(error("Truncated FLAC Rice parameter"));
+        }
+        if (parameter == escape) {
+            uint64_t width = 0;
+            if (!bits.read(5, width)) {
+                return makeUnexpected(error("Truncated FLAC escape width"));
+            }
+            const unsigned rawWidth = static_cast<unsigned>(width);
+            if (rawWidth == 0) {
+                std::fill_n(s + writePos, residualCount, int64_t{0});
+            } else {
+                for (size_t n = 0; n < residualCount; ++n) {
+                    if (!bits.readSigned(rawWidth, s[writePos + n])) {
+                        return makeUnexpected(error("Truncated FLAC escaped residual"));
+                    }
+                }
+            }
+        } else {
+            const int status = bits.readRicePartition(
+                s + writePos, residualCount, static_cast<unsigned>(parameter));
+            if (status != 0) {
+                if (status == 1) {
+                    return makeUnexpected(error("Invalid FLAC Rice unary code"));
+                }
+                if (status == 3) {
+                    return makeUnexpected(error("FLAC residual exceeds signed 32-bit range"));
+                }
+                return makeUnexpected(error("Invalid or overflowing FLAC Rice residual"));
+            }
+        }
+        writePos += residualCount;
+    }
+
+    bool ok = true;
+    if (fixed) {
+        if (order == 0) {
+            for (size_t i = 0; i < blockSize; ++i) {
+                if (static_cast<uint64_t>(s[i] - effectiveMinimum) > effectiveRange) {
+                    ok = false; break;
+                }
+            }
+        } else if (order == 1) {
+            int64_t s1 = s[0];
+            for (size_t i = 1; i < blockSize; ++i) {
+                s1 += s[i];
+                if (static_cast<uint64_t>(s1 - effectiveMinimum) > effectiveRange) {
+                    ok = false; break;
+                }
+                s[i] = s1;
+            }
+        } else if (order == 2) {
+            int64_t s2 = s[0], s1 = s[1];
+            for (size_t i = 2; i < blockSize; ++i) {
+                const int64_t v = (s1 << 1) - s2 + s[i];
+                if (static_cast<uint64_t>(v - effectiveMinimum) > effectiveRange) {
+                    ok = false; break;
+                }
+                s[i] = v; s2 = s1; s1 = v;
+            }
+        } else if (order == 3) {
+            int64_t s3 = s[0], s2 = s[1], s1 = s[2];
+            for (size_t i = 3; i < blockSize; ++i) {
+                const int64_t v = 3 * (s1 - s2) + s3 + s[i];
+                if (static_cast<uint64_t>(v - effectiveMinimum) > effectiveRange) {
+                    ok = false; break;
+                }
+                s[i] = v; s3 = s2; s2 = s1; s1 = v;
+            }
+        } else if (order == 4) {
+            int64_t s4 = s[0], s3 = s[1], s2 = s[2], s1 = s[3];
+            for (size_t i = 4; i < blockSize; ++i) {
+                const int64_t v = 4 * (s1 + s3) - 6 * s2 - s4 + s[i];
+                if (static_cast<uint64_t>(v - effectiveMinimum) > effectiveRange) {
+                    ok = false; break;
+                }
+                s[i] = v; s4 = s3; s3 = s2; s2 = s1; s1 = v;
             }
         }
     } else {
-        const bool fixed = type >= 8 && type <= 12;
-        const bool lpc = type >= 32;
-        if (!fixed && !lpc) {
-            return makeUnexpected(error("Reserved FLAC subframe type"));
-        }
-        const unsigned order = fixed ? type - 8 : type - 31;
-        if (order > blockSize) {
-            return makeUnexpected(error("FLAC predictor order exceeds block size"));
-        }
-        for (unsigned i = 0; i < order; ++i) {
-            if (!bits.readSigned(effectiveBits, samples[i])) {
-                return makeUnexpected(error("Truncated FLAC predictor warm-up"));
-            }
-        }
-
-        unsigned precision = 0;
-        int shift = 0;
-        std::vector<int64_t> coefficients;
-        if (lpc) {
-            uint64_t rawPrecision = 0;
-            int64_t rawShift = 0;
-            if (!bits.read(4, rawPrecision) || rawPrecision == 15
-                || !bits.readSigned(5, rawShift) || rawShift < 0) {
-                return makeUnexpected(error("Invalid FLAC LPC parameters"));
-            }
-            precision = static_cast<unsigned>(rawPrecision) + 1;
-            shift = static_cast<int>(rawShift);
-            coefficients.resize(order);
-            for (int64_t& coefficient : coefficients) {
-                if (!bits.readSigned(precision, coefficient)) {
-                    return makeUnexpected(error("Truncated FLAC LPC coefficients"));
+        switch (order) {
+        case 1:  ok = restoreLpcOrder<1>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 2:  ok = restoreLpcOrder<2>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 3:  ok = restoreLpcOrder<3>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 4:  ok = restoreLpcOrder<4>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 5:  ok = restoreLpcOrder<5>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 6:  ok = restoreLpcOrder<6>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 7:  ok = restoreLpcOrder<7>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 8:  ok = restoreLpcOrder<8>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 9:  ok = restoreLpcOrder<9>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 10: ok = restoreLpcOrder<10>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 11: ok = restoreLpcOrder<11>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 12: ok = restoreLpcOrder<12>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 13: ok = restoreLpcOrder<13>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 14: ok = restoreLpcOrder<14>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 15: ok = restoreLpcOrder<15>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        case 16: ok = restoreLpcOrder<16>(s, blockSize, coefficients, shift, effectiveMinimum, effectiveRange); break;
+        default: {
+            for (size_t i = order; i < blockSize; ++i) {
+                int64_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+                unsigned k = 0;
+                for (; k + 3 < order; k += 4) {
+                    p0 += coefficients[k]     * s[i - 1 - k];
+                    p1 += coefficients[k + 1] * s[i - 2 - k];
+                    p2 += coefficients[k + 2] * s[i - 3 - k];
+                    p3 += coefficients[k + 3] * s[i - 4 - k];
                 }
-            }
-        }
-
-        uint64_t method = 0, partitionOrder = 0;
-        if (!bits.read(2, method) || method > 1 || !bits.read(4, partitionOrder)) {
-            return makeUnexpected(error("Invalid FLAC residual coding method"));
-        }
-        const uint64_t partitionCount = uint64_t{1} << partitionOrder;
-        if (partitionCount > blockSize || blockSize % partitionCount != 0) {
-            return makeUnexpected(error("Invalid FLAC residual partition order"));
-        }
-        const uint64_t partitionSize = blockSize / partitionCount;
-        if (partitionSize < order) {
-            return makeUnexpected(error("FLAC residual partition is smaller than predictor order"));
-        }
-        const unsigned riceBits = method == 0 ? 4 : 5;
-        for (uint64_t partition = 0; partition < partitionCount; ++partition) {
-            const uint64_t residualCount = partitionSize
-                - (partition == 0 ? order : 0);
-            uint64_t parameter = 0;
-            if (!bits.read(riceBits, parameter)) {
-                return makeUnexpected(error("Truncated FLAC Rice parameter"));
-            }
-            const uint64_t escape = (uint64_t{1} << riceBits) - 1;
-            unsigned rawWidth = 0;
-            if (parameter == escape) {
-                uint64_t width = 0;
-                if (!bits.read(5, width)) {
-                    return makeUnexpected(error("Truncated FLAC escape width"));
+                for (; k < order; ++k) {
+                    p0 += coefficients[k] * s[i - 1 - k];
                 }
-                rawWidth = static_cast<unsigned>(width);
+                const int64_t v = ((p0 + p1 + p2 + p3) >> shift) + s[i];
+                if (static_cast<uint64_t>(v - effectiveMinimum) > effectiveRange) {
+                    ok = false; break;
+                }
+                s[i] = v;
             }
-
-            for (uint64_t n = 0; n < residualCount; ++n) {
-                int64_t residual = 0;
-                if (parameter == escape) {
-                    if (rawWidth != 0 && !bits.readSigned(rawWidth, residual)) {
-                        return makeUnexpected(error("Truncated FLAC escaped residual"));
-                    }
-                } else {
-                    uint64_t quotient = 0, remainder = 0;
-                    if (!bits.readUnary(uint64_t{1} << 40, quotient)) {
-                        return makeUnexpected(error("Invalid FLAC Rice unary code"));
-                    }
-                    if (!bits.read(static_cast<unsigned>(parameter), remainder)
-                        || quotient > (std::numeric_limits<uint64_t>::max() >> parameter)) {
-                        return makeUnexpected(error("Invalid or overflowing FLAC Rice residual"));
-                    }
-                    const uint64_t base = quotient << parameter;
-                    if (remainder > std::numeric_limits<uint64_t>::max() - base) {
-                        return makeUnexpected(error("FLAC Rice residual overflows"));
-                    }
-                    const uint64_t folded = base | remainder;
-                    if (folded > 0xFFFFFFFFULL) {
-                        return makeUnexpected(error("FLAC residual exceeds signed 32-bit range"));
-                    }
-                    residual = (folded & 1)
-                        ? -static_cast<int64_t>((folded >> 1) + 1)
-                        : static_cast<int64_t>(folded >> 1);
-                }
-
-                const size_t index = static_cast<size_t>(
-                    partition * partitionSize + (partition == 0 ? order : 0) + n);
-                int64_t prediction = 0;
-                if (fixed) {
-                    if (order == 1) prediction = samples[index - 1];
-                    else if (order == 2) {
-                        prediction = 2 * samples[index - 1] - samples[index - 2];
-                    } else if (order == 3) {
-                        prediction = 3 * samples[index - 1] - 3 * samples[index - 2]
-                            + samples[index - 3];
-                    } else if (order == 4) {
-                        prediction = 4 * samples[index - 1] - 6 * samples[index - 2]
-                            + 4 * samples[index - 3] - samples[index - 4];
-                    }
-                } else if (lpc) {
-                    int64_t partial0 = 0, partial1 = 0;
-                    int64_t partial2 = 0, partial3 = 0;
-                    unsigned coefficient = 0;
-                    for (; coefficient + 3 < order; coefficient += 4) {
-                        partial0 += coefficients[coefficient]
-                            * samples[index - 1 - coefficient];
-                        partial1 += coefficients[coefficient + 1]
-                            * samples[index - 2 - coefficient];
-                        partial2 += coefficients[coefficient + 2]
-                            * samples[index - 3 - coefficient];
-                        partial3 += coefficients[coefficient + 3]
-                            * samples[index - 4 - coefficient];
-                    }
-                    for (; coefficient < order; ++coefficient) {
-                        partial0 += coefficients[coefficient]
-                            * samples[index - 1 - coefficient];
-                    }
-                    prediction = partial0 + partial1 + partial2 + partial3;
-                    prediction >>= shift;
-                }
-                const int64_t reconstructed = prediction + residual;
-                if (reconstructed < effectiveMinimum
-                    || reconstructed > effectiveMaximum) {
-                    return makeUnexpected(
-                        error("Decoded FLAC sample exceeds subframe bit depth"));
-                }
-                samples[index] = reconstructed;
-            }
+            break;
+        }
         }
     }
 
-    for (int64_t& sample : samples) {
-        if (sample < effectiveMinimum || sample > effectiveMaximum) {
-            return makeUnexpected(error("Decoded FLAC sample exceeds subframe bit depth"));
-        }
-        if (wastedBits != 0) sample *= int64_t{1} << wastedBits;
+    if (!ok) {
+        return makeUnexpected(error("Decoded FLAC sample exceeds subframe bit depth"));
     }
-    return samples;
+
+    if (wastedBits != 0) {
+        const int64_t scale = int64_t{1} << wastedBits;
+        for (size_t i = 0; i < blockSize; ++i) {
+            s[i] *= scale;
+        }
+    }
+    return true;
 }
 
-uint64_t foldSigned(int64_t value) {
-    return value < 0
-        ? (static_cast<uint64_t>(-(value + 1)) << 1) | 1
-        : static_cast<uint64_t>(value) << 1;
+inline uint64_t foldSigned(int64_t value) noexcept {
+    return (static_cast<uint64_t>(value) << 1)
+        ^ static_cast<uint64_t>(value >> 63);
 }
 
-unsigned signedBitWidth(int64_t value) {
+inline unsigned signedBitWidth(int64_t value) noexcept {
     if (value == 0) return 0;
     const uint64_t magnitude = value < 0
         ? static_cast<uint64_t>(~value)
         : static_cast<uint64_t>(value);
-    return std::bit_width(magnitude) + 1;
+    return static_cast<unsigned>(std::bit_width(magnitude)) + 1;
 }
 
-struct RicePartition {
-    size_t start = 0;
-    size_t count = 0;
-    unsigned parameter = 0;
-    unsigned rawWidth = 0;
-};
+constexpr unsigned kMaxFastPartitionOrder = 6;
+constexpr size_t kMaxFastPartitions = size_t{1} << kMaxFastPartitionOrder;
 
-struct RiceEncoding {
+struct RicePlan {
     unsigned method = 0;
     unsigned partitionOrder = 0;
     uint64_t bitCost = std::numeric_limits<uint64_t>::max();
-    std::vector<RicePartition> partitions;
+    std::array<uint8_t, kMaxFastPartitions> params{};
+    std::array<uint8_t, kMaxFastPartitions> rawWidths{};
 };
 
-std::optional<RiceEncoding> chooseRiceEncoding(
-    const std::vector<int64_t>& residuals, size_t blockSize,
-    unsigned predictorOrder) {
-    constexpr unsigned kMaximumRiceParameter = 30;
-    constexpr uint64_t kMaximumFoldedResidual = 0xFFFFFFFFULL;
-    using Prefix = std::array<uint16_t, 32>;
+enum class SubframeKind : uint8_t {
+    Verbatim = 0,
+    Constant = 1,
+    Fixed = 2,
+    Lpc = 3
+};
 
-    bool riceValuesRepresentable = true;
-    for (int64_t residual : residuals) {
-        if (foldSigned(residual) > kMaximumFoldedResidual) {
-            riceValuesRepresentable = false;
+struct SubframePlan {
+    SubframeKind kind = SubframeKind::Verbatim;
+    unsigned order = 0;
+    unsigned wastedBits = 0;
+    unsigned effBitDepth = 0;
+    unsigned precision = 0;
+    int shift = 0;
+    int64_t constantSample = 0;
+    std::array<int64_t, 32> coeffs{};
+    RicePlan rice{};
+    uint64_t totalBits = std::numeric_limits<uint64_t>::max();
+    std::vector<int64_t> residuals;
+};
+
+struct FrameScratch {
+    std::array<std::vector<int64_t>, 8> channelSamples;
+    std::vector<int64_t> mid;
+    std::vector<int64_t> side;
+    std::vector<int64_t> shifted;
+    std::vector<int32_t> samples32;
+    std::vector<double> windowed;
+    std::vector<int64_t> residuals;
+    std::vector<uint64_t> folded;
+    std::array<SubframePlan, 4> stereoPlans;
+    std::array<bool, 4> stereoReady{};
+    std::array<SubframePlan, 8> multiPlans;
+    std::vector<uint8_t> frameBytes;
+    BitWriter writer;
+};
+
+inline uint64_t evalRicePartitionExact(
+    const uint64_t* __restrict folded, const int64_t* __restrict res,
+    size_t start, size_t count, uint64_t sum, uint64_t orAll,
+    unsigned maxK, unsigned hdrBits, unsigned escapeParam,
+    uint8_t& outParam, uint8_t& outRawWidth) noexcept {
+    if (count == 0) {
+        outParam = 0;
+        outRawWidth = 0;
+        return hdrBits;
+    }
+    const bool riceOk = (orAll <= 0xFFFFFFFFULL);
+    uint64_t bestCost = std::numeric_limits<uint64_t>::max();
+    unsigned bestParam = escapeParam;
+    unsigned bestRawWidth = 0;
+
+    if (riceOk) {
+        if (sum == 0) {
+            outParam = 0;
+            outRawWidth = 0;
+            return hdrBits + count;
+        }
+        /* Estimate optimal Rice k from mean folded value. */
+        const uint64_t mean = sum / count;
+        unsigned kEst = mean == 0 ? 0u : static_cast<unsigned>(std::bit_width(mean) - 1);
+        if (kEst > maxK) kEst = maxK;
+
+        const unsigned kLo = kEst > 0 ? kEst - 1 : 0;
+        const unsigned kHi = kEst < maxK ? kEst + 1 : maxK;
+
+        if (kLo + 2 == kHi) {
+            uint64_t q0 = 0, q1 = 0, q2 = 0;
+            const unsigned s0 = kLo, s1 = kLo + 1, s2 = kLo + 2;
+            for (size_t i = start; i < start + count; ++i) {
+                const uint64_t f = folded[i];
+                q0 += f >> s0;
+                q1 += f >> s1;
+                q2 += f >> s2;
+            }
+            const uint64_t c0 = hdrBits + q0 + count * (s0 + 1);
+            const uint64_t c1 = hdrBits + q1 + count * (s1 + 1);
+            const uint64_t c2 = hdrBits + q2 + count * (s2 + 1);
+            bestCost = c0; bestParam = s0;
+            if (c1 < bestCost) { bestCost = c1; bestParam = s1; }
+            if (c2 < bestCost) { bestCost = c2; bestParam = s2; }
+        } else {
+            for (unsigned k = kLo; k <= kHi; ++k) {
+                uint64_t q = 0;
+                for (size_t i = start; i < start + count; ++i) {
+                    q += folded[i] >> k;
+                }
+                const uint64_t c = hdrBits + q + count * (k + 1);
+                if (c < bestCost) {
+                    bestCost = c;
+                    bestParam = k;
+                }
+            }
         }
     }
 
-    const unsigned maximumPartitionOrder = std::min<unsigned>(
-        8, static_cast<unsigned>(std::bit_width(blockSize) - 1));
-    std::vector<Prefix> prefix;
-    std::vector<uint16_t> prefixIndex;
-    if (riceValuesRepresentable) {
-        std::vector<uint8_t> isPrefixBoundary(residuals.size() + 1, 0);
-        isPrefixBoundary[0] = 1;
-        for (unsigned partitionOrder = 0;
-             partitionOrder <= maximumPartitionOrder; ++partitionOrder) {
-            const size_t partitionCount = size_t{1} << partitionOrder;
-            const size_t partitionSize = blockSize / partitionCount;
-            if (blockSize % partitionCount != 0
-                || partitionSize < predictorOrder) {
+    /* Check raw escaped encoding if it could possibly beat Rice or if Rice isn't representable. */
+    const unsigned rawBound = orAll == 0 ? 0u : static_cast<unsigned>(std::bit_width(orAll));
+    if (!riceOk || (rawBound <= 31 && hdrBits + 5 + count * rawBound < bestCost + count)) {
+        unsigned rawWidth = 0;
+        for (size_t i = start; i < start + count; ++i) {
+            const unsigned w = signedBitWidth(res[i]);
+            if (w > rawWidth) rawWidth = w;
+        }
+        if (rawWidth <= 31) {
+            const uint64_t escCost = hdrBits + 5 + count * rawWidth;
+            if (escCost < bestCost) {
+                bestCost = escCost;
+                bestParam = escapeParam;
+                bestRawWidth = rawWidth;
+            }
+        }
+    }
+
+    outParam = static_cast<uint8_t>(bestParam);
+    outRawWidth = static_cast<uint8_t>(bestRawWidth);
+    return bestCost;
+}
+
+bool chooseRicePlanFast(
+    const int64_t* __restrict res, size_t blockSize, unsigned predictorOrder,
+    uint64_t maxAllowedBits, unsigned maxPartOrderCap, unsigned maxExactCands,
+    std::vector<uint64_t>& foldedBuf,
+    RicePlan& outPlan) noexcept {
+    const size_t residualCount = blockSize - predictorOrder;
+    foldedBuf.resize(residualCount);
+    uint64_t* __restrict folded = foldedBuf.data();
+
+    unsigned maxP = std::min<unsigned>(
+        std::min<unsigned>(kMaxFastPartitionOrder, maxPartOrderCap),
+        static_cast<unsigned>(std::countr_zero(blockSize)));
+    while (maxP > 0 && (blockSize >> maxP) < predictorOrder) {
+        --maxP;
+    }
+
+    const size_t leafCount = size_t{1} << maxP;
+    const size_t leafBlockSize = blockSize >> maxP;
+
+    std::array<uint64_t, kMaxFastPartitions> leafSum{};
+    std::array<uint64_t, kMaxFastPartitions> leafOr{};
+
+    /* Single pass: fold residuals and aggregate sum + OR per leaf partition. */
+    size_t pos = 0;
+    for (size_t leaf = 0; leaf < leafCount; ++leaf) {
+        const size_t cnt = leafBlockSize - (leaf == 0 ? predictorOrder : 0);
+        uint64_t sum = 0;
+        uint64_t orv = 0;
+        for (size_t i = 0; i < cnt; ++i) {
+            const uint64_t f = foldSigned(res[pos + i]);
+            folded[pos + i] = f;
+            sum += f;
+            orv |= f;
+        }
+        leafSum[leaf] = sum;
+        leafOr[leaf] = orv;
+        pos += cnt;
+    }
+
+    /* Bottom-up estimation across partition orders maxP..0 to select best (method, order). */
+    std::array<uint64_t, kMaxFastPartitions> curSum = leafSum;
+    std::array<uint64_t, kMaxFastPartitions> curOr = leafOr;
+
+    std::array<uint64_t, kMaxFastPartitionOrder + 1> estCost0{};
+    std::array<uint64_t, kMaxFastPartitionOrder + 1> estCost1{};
+    estCost0.fill(std::numeric_limits<uint64_t>::max());
+    estCost1.fill(std::numeric_limits<uint64_t>::max());
+
+    for (int p = static_cast<int>(maxP); p >= 0; --p) {
+        const size_t partCount = size_t{1} << p;
+        const size_t partBlock = blockSize >> p;
+        uint64_t c0 = 6, c1 = 6;
+        bool ok0 = true, ok1 = true;
+        for (size_t j = 0; j < partCount; ++j) {
+            const size_t cnt = partBlock - (j == 0 ? predictorOrder : 0);
+            const uint64_t sum = curSum[j];
+            const uint64_t orv = curOr[j];
+            if (cnt == 0) {
+                c0 += 4; c1 += 5;
                 continue;
             }
-            size_t residualStart = 0;
-            for (size_t partition = 0; partition < partitionCount; ++partition) {
-                residualStart += partitionSize
-                    - (partition == 0 ? predictorOrder : 0);
-                isPrefixBoundary[residualStart] = 1;
+            const bool riceOk = (orv <= 0xFFFFFFFFULL);
+            const unsigned rawEst = orv == 0 ? 0u : static_cast<unsigned>(std::bit_width(orv));
+            uint64_t best0 = std::numeric_limits<uint64_t>::max();
+            uint64_t best1 = std::numeric_limits<uint64_t>::max();
+            if (rawEst <= 31) {
+                best0 = 9 + cnt * rawEst;
+                best1 = 10 + cnt * rawEst;
             }
-        }
+            if (riceOk) {
+                if (sum == 0) {
+                    best0 = std::min<uint64_t>(best0, 4 + cnt);
+                    best1 = std::min<uint64_t>(best1, 5 + cnt);
+                } else {
+                    const uint64_t mean = sum / cnt;
+                    const unsigned k1 = std::min<unsigned>(
+                        30, mean == 0 ? 0u : static_cast<unsigned>(std::bit_width(mean) - 1));
+                    const unsigned k0 = std::min<unsigned>(14, k1);
 
-        prefixIndex.assign(residuals.size() + 1,
-                           std::numeric_limits<uint16_t>::max());
-        prefix.reserve(std::count(isPrefixBoundary.begin(),
-                                  isPrefixBoundary.end(), uint8_t{1}));
-        Prefix cumulative{};
-        prefixIndex[0] = 0;
-        prefix.push_back(cumulative);
-        for (size_t i = 0; i < residuals.size(); ++i) {
-            uint64_t value = foldSigned(residuals[i]);
-            while (value != 0) {
-                const unsigned bit = std::countr_zero(value);
-                ++cumulative[bit];
-                value &= value - 1;
+                    auto approxRice = [&](unsigned k, unsigned hdr) -> uint64_t {
+                        const uint64_t remHalf = (cnt * ((uint64_t{1} << k) - 1)) >> 1;
+                        const uint64_t qEst = sum > remHalf ? ((sum - remHalf) >> k) : 0;
+                        return hdr + cnt * (k + 1) + qEst;
+                    };
+                    best0 = std::min(best0, approxRice(k0, 4));
+                    best1 = std::min(best1, approxRice(k1, 5));
+                }
             }
-            if (isPrefixBoundary[i + 1]) {
-                prefixIndex[i + 1] = static_cast<uint16_t>(prefix.size());
-                prefix.push_back(cumulative);
+            if (best0 == std::numeric_limits<uint64_t>::max()) ok0 = false;
+            else c0 += best0;
+            if (best1 == std::numeric_limits<uint64_t>::max()) ok1 = false;
+            else c1 += best1;
+        }
+        if (ok0) estCost0[static_cast<size_t>(p)] = c0;
+        if (ok1) estCost1[static_cast<size_t>(p)] = c1;
+
+        if (p > 0) {
+            const size_t nextCount = partCount >> 1;
+            for (size_t j = 0; j < nextCount; ++j) {
+                curSum[j] = curSum[2 * j] + curSum[2 * j + 1];
+                curOr[j] = curOr[2 * j] | curOr[2 * j + 1];
             }
         }
     }
 
-    RiceEncoding best;
-    for (unsigned partitionOrder = 0;
-         partitionOrder <= maximumPartitionOrder; ++partitionOrder) {
-        const size_t partitionCount = size_t{1} << partitionOrder;
-        const size_t partitionSize = blockSize / partitionCount;
-        if (blockSize % partitionCount != 0 || partitionSize < predictorOrder) {
-            continue;
+    /* Pick the best estimated (method, p) and refine with exact cost (plus 2nd best if close). */
+    unsigned bestEstP = 0, bestEstM = 0;
+    uint64_t bestEstCost = std::numeric_limits<uint64_t>::max();
+    unsigned secondEstP = 0, secondEstM = 0;
+    uint64_t secondEstCost = std::numeric_limits<uint64_t>::max();
+
+    for (unsigned p = 0; p <= maxP; ++p) {
+        if (estCost0[p] < bestEstCost) {
+            secondEstCost = bestEstCost; secondEstP = bestEstP; secondEstM = bestEstM;
+            bestEstCost = estCost0[p]; bestEstP = p; bestEstM = 0;
+        } else if (estCost0[p] < secondEstCost) {
+            secondEstCost = estCost0[p]; secondEstP = p; secondEstM = 0;
         }
-
-        std::array<RiceEncoding, 2> candidates;
-        std::array<bool, 2> valid{true, true};
-        for (unsigned method = 0; method < candidates.size(); ++method) {
-            candidates[method].method = method;
-            candidates[method].partitionOrder = partitionOrder;
-            candidates[method].bitCost = 6;
-            candidates[method].partitions.reserve(partitionCount);
+        if (estCost1[p] < bestEstCost) {
+            secondEstCost = bestEstCost; secondEstP = bestEstP; secondEstM = bestEstM;
+            bestEstCost = estCost1[p]; bestEstP = p; bestEstM = 1;
+        } else if (estCost1[p] < secondEstCost) {
+            secondEstCost = estCost1[p]; secondEstP = p; secondEstM = 1;
         }
+    }
+    if (bestEstCost == std::numeric_limits<uint64_t>::max()) return false;
+    /* Fast rejection if even estimated cost is far above budget. */
+    if (bestEstCost > maxAllowedBits + (residualCount >> 2) + 256) return false;
 
-        size_t residualStart = 0;
-        for (size_t partition = 0; partition < partitionCount; ++partition) {
-            const size_t residualCount = partitionSize
-                - (partition == 0 ? predictorOrder : 0);
-            const size_t residualEnd = residualStart + residualCount;
-            unsigned rawWidth = 0;
-            for (size_t i = residualStart; i < residualEnd; ++i) {
-                rawWidth = std::max(rawWidth, signedBitWidth(residuals[i]));
-            }
+    auto evaluateExact = [&](unsigned p, unsigned method, RicePlan& plan) -> bool {
+        const size_t partCount = size_t{1} << p;
+        const size_t partBlock = blockSize >> p;
+        const size_t leavesPerPart = leafCount >> p;
+        const unsigned maxK = method == 0 ? 14u : 30u;
+        const unsigned hdrBits = method == 0 ? 4u : 5u;
+        const unsigned escapeParam = method == 0 ? 15u : 31u;
 
-            std::array<uint64_t, kMaximumRiceParameter + 1> quotientSums{};
-            if (riceValuesRepresentable) {
-                const Prefix& startPrefix = prefix[prefixIndex[residualStart]];
-                const Prefix& endPrefix = prefix[prefixIndex[residualEnd]];
-                uint64_t quotientSum = 0;
-                for (int bit = 31; bit >= 0; --bit) {
-                    const uint64_t bitCount =
-                        endPrefix[static_cast<size_t>(bit)]
-                        - startPrefix[static_cast<size_t>(bit)];
-                    quotientSum = bitCount + 2 * quotientSum;
-                    if (bit <= static_cast<int>(kMaximumRiceParameter)) {
-                        quotientSums[static_cast<size_t>(bit)] = quotientSum;
-                    }
-                }
+        plan.method = method;
+        plan.partitionOrder = p;
+        uint64_t total = 6;
+        size_t start = 0;
+        for (size_t j = 0; j < partCount; ++j) {
+            const size_t cnt = partBlock - (j == 0 ? predictorOrder : 0);
+            uint64_t pSum = 0, pOr = 0;
+            const size_t lBase = j * leavesPerPart;
+            for (size_t l = 0; l < leavesPerPart; ++l) {
+                pSum += leafSum[lBase + l];
+                pOr |= leafOr[lBase + l];
             }
-
-            std::array<uint64_t, 2> bestPartitionCosts{
-                std::numeric_limits<uint64_t>::max(),
-                std::numeric_limits<uint64_t>::max()
-            };
-            std::array<unsigned, 2> bestParameters{15, 31};
-            if (rawWidth <= 31) {
-                bestPartitionCosts[0] = 4 + 5
-                    + static_cast<uint64_t>(residualCount) * rawWidth;
-                bestPartitionCosts[1] = 5 + 5
-                    + static_cast<uint64_t>(residualCount) * rawWidth;
-            }
-            if (riceValuesRepresentable) {
-                for (unsigned parameter = 0;
-                     parameter <= kMaximumRiceParameter; ++parameter) {
-                    const uint64_t quotientCost = quotientSums[parameter]
-                        + static_cast<uint64_t>(residualCount) * (parameter + 1);
-                    if (parameter <= 14 && quotientCost + 4 < bestPartitionCosts[0]) {
-                        bestPartitionCosts[0] = quotientCost + 4;
-                        bestParameters[0] = parameter;
-                    }
-                    if (quotientCost + 5 < bestPartitionCosts[1]) {
-                        bestPartitionCosts[1] = quotientCost + 5;
-                        bestParameters[1] = parameter;
-                    }
-                }
-            }
-            for (unsigned method = 0; method < candidates.size(); ++method) {
-                if (bestPartitionCosts[method]
-                    == std::numeric_limits<uint64_t>::max()) {
-                    valid[method] = false;
-                    continue;
-                }
-                const unsigned escapeParameter = method == 0 ? 15 : 31;
-                candidates[method].bitCost += bestPartitionCosts[method];
-                candidates[method].partitions.push_back(
-                    {residualStart, residualCount, bestParameters[method],
-                     bestParameters[method] == escapeParameter ? rawWidth : 0});
-            }
-            residualStart = residualEnd;
-
-            const bool method0CannotWin = !valid[0]
-                || candidates[0].bitCost >= best.bitCost;
-            const bool method1CannotWin = !valid[1]
-                || candidates[1].bitCost >= best.bitCost;
-            if (method0CannotWin && method1CannotWin) {
-                valid = {false, false};
-                break;
-            }
+            const uint64_t c = evalRicePartitionExact(
+                folded, res, start, cnt, pSum, pOr, maxK, hdrBits, escapeParam,
+                plan.params[j], plan.rawWidths[j]);
+            if (c == std::numeric_limits<uint64_t>::max()) return false;
+            total += c;
+            if (total >= maxAllowedBits) return false;
+            start += cnt;
         }
-        if (residualStart == residuals.size()) {
-            for (unsigned method = 0; method < candidates.size(); ++method) {
-                if (valid[method] && candidates[method].partitions.size() == partitionCount
-                    && candidates[method].bitCost < best.bitCost) {
-                    best = std::move(candidates[method]);
-                }
+        plan.bitCost = total;
+        return true;
+    };
+
+    RicePlan cand0{};
+    bool hasWinner = false;
+    if (evaluateExact(bestEstP, bestEstM, cand0)) {
+        outPlan = cand0;
+        hasWinner = true;
+        maxAllowedBits = std::min(maxAllowedBits, outPlan.bitCost);
+    }
+    if (maxExactCands >= 2 && secondEstCost < std::numeric_limits<uint64_t>::max()
+        && secondEstCost <= bestEstCost + 16) {
+        RicePlan cand1{};
+        if (evaluateExact(secondEstP, secondEstM, cand1)) {
+            if (!hasWinner || cand1.bitCost < outPlan.bitCost) {
+                outPlan = cand1;
+                hasWinner = true;
             }
         }
     }
-    if (best.bitCost == std::numeric_limits<uint64_t>::max()) return std::nullopt;
-    return best;
+    return hasWinner;
 }
 
-void writeRiceEncoding(BitWriter& writer, const std::vector<int64_t>& residuals,
-                       const RiceEncoding& encoding) {
-    const unsigned parameterBits = encoding.method == 0 ? 4 : 5;
+void writeRicePlan(BitWriter& writer, const int64_t* __restrict res,
+                   size_t blockSize, unsigned predictorOrder,
+                   const RicePlan& plan) {
+    const unsigned parameterBits = plan.method == 0 ? 4 : 5;
     const unsigned escapeParameter = (1u << parameterBits) - 1;
-    writer.write(encoding.method, 2);
-    writer.write(encoding.partitionOrder, 4);
-    for (const RicePartition& partition : encoding.partitions) {
-        if (partition.parameter == escapeParameter) {
+    writer.write(plan.method, 2);
+    writer.write(plan.partitionOrder, 4);
+    const size_t partCount = size_t{1} << plan.partitionOrder;
+    const size_t partBlock = blockSize >> plan.partitionOrder;
+    size_t start = 0;
+    for (size_t j = 0; j < partCount; ++j) {
+        const size_t cnt = partBlock - (j == 0 ? predictorOrder : 0);
+        const unsigned param = plan.params[j];
+        if (param == escapeParameter) {
+            const unsigned rw = plan.rawWidths[j];
             writer.write(escapeParameter, parameterBits);
-            writer.write(partition.rawWidth, 5);
-            for (size_t i = partition.start;
-                 i < partition.start + partition.count; ++i) {
-                writer.write(static_cast<uint64_t>(residuals[i]), partition.rawWidth);
+            writer.write(rw, 5);
+            if (rw != 0) {
+                for (size_t i = start; i < start + cnt; ++i) {
+                    writer.write(static_cast<uint64_t>(res[i]), rw);
+                }
             }
-            continue;
+        } else {
+            writer.write(param, parameterBits);
+            const uint64_t mask = param == 0 ? 0 : (uint64_t{1} << param) - 1;
+            for (size_t i = start; i < start + cnt; ++i) {
+                writer.writeRice(foldSigned(res[i]), param, mask);
+            }
         }
-        writer.write(partition.parameter, parameterBits);
-        const uint64_t mask = partition.parameter == 0
-            ? 0 : (uint64_t{1} << partition.parameter) - 1;
-        for (size_t i = partition.start;
-             i < partition.start + partition.count; ++i) {
-            const uint64_t value = foldSigned(residuals[i]);
-            const uint64_t quotient = value >> partition.parameter;
-            writer.writeZeros(quotient);
-            writer.write(1, 1);
-            writer.write(value & mask, partition.parameter);
-        }
+        start += cnt;
     }
-}
-
-int64_t fixedPrediction(const std::vector<int64_t>& samples, size_t index,
-                        unsigned order) {
-    if (order == 0) return 0;
-    if (order == 1) return samples[index - 1];
-    if (order == 2) return 2 * samples[index - 1] - samples[index - 2];
-    if (order == 3) {
-        return 3 * samples[index - 1] - 3 * samples[index - 2] + samples[index - 3];
-    }
-    return 4 * samples[index - 1] - 6 * samples[index - 2]
-        + 4 * samples[index - 3] - samples[index - 4];
-}
-
-BitWriter makeVerbatimSubframe(const std::vector<int64_t>& samples,
-                               unsigned bitDepth) {
-    BitWriter writer;
-    writer.write(0x02, 8);
-    for (int64_t sample : samples) {
-        writer.write(static_cast<uint64_t>(sample), bitDepth);
-    }
-    return writer;
-}
-
-BitWriter makeConstantSubframe(int64_t sample, unsigned bitDepth) {
-    BitWriter writer;
-    writer.write(0x00, 8);
-    writer.write(static_cast<uint64_t>(sample), bitDepth);
-    return writer;
 }
 
 bool calculateVerbatimSubframeBits(
-    size_t sampleCount, unsigned bitDepth, uint64_t& bitCount) {
+    size_t sampleCount, unsigned bitDepth, uint64_t& bitCount) noexcept {
     if (bitDepth == 0) return false;
     const uint64_t count = static_cast<uint64_t>(sampleCount);
     const uint64_t maximum = std::numeric_limits<uint64_t>::max();
@@ -2282,71 +2854,255 @@ bool calculateVerbatimSubframeBits(
     return true;
 }
 
-std::optional<BitWriter> makeFixedSubframe(const std::vector<int64_t>& samples,
-                                           unsigned bitDepth, unsigned order) {
-    if (order > samples.size()) return std::nullopt;
-    uint64_t verbatimBits = 0;
-    if (!calculateVerbatimSubframeBits(
-            samples.size(), bitDepth, verbatimBits)) {
-        return std::nullopt;
+/* Single-pass Fixed 0..4 L1 estimator: returns estimated best bit cost AND best fixed order. */
+uint64_t estimateFixedOrdersFast(
+    const int64_t* __restrict samples, size_t n, unsigned bitDepth,
+    unsigned& bestFixedOrder) noexcept {
+    bestFixedOrder = 0;
+    if (n == 0) return 8;
+    const int64_t first = samples[0];
+    bool isConst = true;
+    uint64_t orAll = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (samples[i] != first) isConst = false;
+        orAll |= static_cast<uint64_t>(samples[i]);
+    }
+    if (isConst) return 8 + bitDepth;
+
+    unsigned wasted = 0;
+    if (orAll != 0) {
+        wasted = static_cast<unsigned>(std::countr_zero(orAll));
+        if (wasted >= bitDepth) wasted = bitDepth - 1;
+    }
+    const unsigned effBits = bitDepth - wasted;
+    uint64_t best = 8 + wasted + static_cast<uint64_t>(n) * effBits;
+
+    std::array<uint64_t, 5> sumAbs{};
+    int64_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const int64_t d0 = samples[i] >> wasted;
+        sumAbs[0] += static_cast<uint64_t>(d0 < 0 ? -d0 : d0);
+        if (i >= 1) {
+            const int64_t d1 = d0 - p0;
+            sumAbs[1] += static_cast<uint64_t>(d1 < 0 ? -d1 : d1);
+            if (i >= 2) {
+                const int64_t d2 = d1 - p1;
+                sumAbs[2] += static_cast<uint64_t>(d2 < 0 ? -d2 : d2);
+                if (i >= 3) {
+                    const int64_t d3 = d2 - p2;
+                    sumAbs[3] += static_cast<uint64_t>(d3 < 0 ? -d3 : d3);
+                    if (i >= 4) {
+                        const int64_t d4 = d3 - p3;
+                        sumAbs[4] += static_cast<uint64_t>(d4 < 0 ? -d4 : d4);
+                    }
+                    p3 = d3;
+                }
+                p2 = d2;
+            }
+            p1 = d1;
+        }
+        p0 = d0;
     }
 
-    std::vector<int64_t> residuals;
-    residuals.reserve(samples.size() - order);
-    for (size_t i = order; i < samples.size(); ++i) {
-        residuals.push_back(samples[i] - fixedPrediction(samples, i, order));
+    uint64_t bestOrderBits = std::numeric_limits<uint64_t>::max();
+    for (unsigned order = 0; order <= 4 && order <= n; ++order) {
+        const size_t cnt = n - order;
+        uint64_t est = 8 + wasted + static_cast<uint64_t>(order) * effBits + 10;
+        if (cnt > 0 && sumAbs[order] > 0) {
+            const uint64_t sFolded = sumAbs[order] * 2;
+            const uint64_t mean = sFolded / cnt;
+            const unsigned k = mean == 0 ? 0u : static_cast<unsigned>(std::bit_width(mean) - 1);
+            const uint64_t remHalf = (cnt * ((uint64_t{1} << std::min(k, 30u)) - 1)) >> 1;
+            const uint64_t qEst = sFolded > remHalf ? ((sFolded - remHalf) >> std::min(k, 30u)) : 0;
+            est += cnt * (k + 1) + qEst;
+        } else {
+            est += cnt;
+        }
+        if (est < bestOrderBits) {
+            bestOrderBits = est;
+            bestFixedOrder = order;
+        }
+        if (est < best) best = est;
     }
-    auto rice = chooseRiceEncoding(residuals, samples.size(), order);
-    const uint64_t fixedBits =
-        8 + static_cast<uint64_t>(order) * bitDepth;
-    if (!rice || rice->bitCost > verbatimBits ||
-        fixedBits > verbatimBits - rice->bitCost) {
-        return std::nullopt;
-    }
-
-    BitWriter writer;
-    writer.write((uint64_t{8} + order) << 1, 8);
-    for (unsigned i = 0; i < order; ++i) writer.write(
-        static_cast<uint64_t>(samples[i]), bitDepth);
-    writeRiceEncoding(writer, residuals, *rice);
-    return writer;
+    return best;
 }
 
-void calculateAutocorrelation(
-    const std::vector<int64_t>& samples, unsigned maximumOrder,
-    const std::vector<double>* window, std::vector<double>& windowedSamples,
-    std::vector<double>& autocorrelation) {
-    windowedSamples.resize(samples.size());
-    for (size_t i = 0; i < samples.size(); ++i) {
-        double sample = static_cast<double>(samples[i]);
-        if (window != nullptr) sample *= (*window)[i];
-        windowedSamples[i] = sample;
+void computeFixedResiduals(
+    const int64_t* __restrict s, size_t n, unsigned order,
+    std::vector<int64_t>& out) {
+    out.resize(n - order);
+    int64_t* __restrict r = out.data();
+    if (order == 0) {
+        std::memcpy(r, s, n * sizeof(int64_t));
+    } else if (order == 1) {
+        for (size_t i = 1; i < n; ++i) r[i - 1] = s[i] - s[i - 1];
+    } else if (order == 2) {
+        for (size_t i = 2; i < n; ++i) r[i - 2] = s[i] - 2 * s[i - 1] + s[i - 2];
+    } else if (order == 3) {
+        for (size_t i = 3; i < n; ++i) {
+            r[i - 3] = s[i] - 3 * (s[i - 1] - s[i - 2]) - s[i - 3];
+        }
+    } else {
+        for (size_t i = 4; i < n; ++i) {
+            r[i - 4] = s[i] - 4 * (s[i - 1] + s[i - 3]) + 6 * s[i - 2] + s[i - 4];
+        }
+    }
+}
+
+void computeLpcResiduals(
+    const int64_t* __restrict s, const int32_t* __restrict s32,
+    size_t n, unsigned effBitDepth,
+    const int64_t* __restrict q, unsigned order, int shift,
+    bool useAvx2,
+    std::vector<int64_t>& out) {
+    out.resize(n - order);
+    int64_t* __restrict r = out.data();
+#if defined(AUDIO_IO_HAS_AVX2_FMA)
+    if (useAvx2 && s32 != nullptr && order > 0) {
+        uint64_t sumAbsQ = 0;
+        for (unsigned c = 0; c < order; ++c) {
+            sumAbsQ += static_cast<uint64_t>(q[c] < 0 ? -q[c] : q[c]);
+        }
+        const uint64_t maxAbsSample = effBitDepth <= 31
+            ? (uint64_t{1} << (effBitDepth - 1)) : uint64_t{0x80000000ULL};
+        const bool safe32 = (effBitDepth <= 20)
+            && (sumAbsQ * maxAbsSample < 0x7FFF0000ULL);
+        simd::computeLpcResidualsAvx2(s, s32, n, q, order, shift, safe32, r);
+        return;
+    }
+#else
+    (void)s32;
+    (void)effBitDepth;
+    (void)useAvx2;
+#endif
+    size_t i = order;
+    for (; i + 3 < n; i += 4) {
+        int64_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+        for (unsigned c = 0; c < order; ++c) {
+            const int64_t qc = q[c];
+            p0 += qc * s[i - 1 - c];
+            p1 += qc * s[i     - c];
+            p2 += qc * s[i + 1 - c];
+            p3 += qc * s[i + 2 - c];
+        }
+        r[i - order + 0] = s[i + 0] - (p0 >> shift);
+        r[i - order + 1] = s[i + 1] - (p1 >> shift);
+        r[i - order + 2] = s[i + 2] - (p2 >> shift);
+        r[i - order + 3] = s[i + 3] - (p3 >> shift);
+    }
+    for (; i < n; ++i) {
+        int64_t p = 0;
+        for (unsigned c = 0; c < order; ++c) {
+            p += q[c] * s[i - 1 - c];
+        }
+        r[i - order] = s[i] - (p >> shift);
+    }
+}
+
+void calculateAutocorrelationFast(
+    const int64_t* __restrict samples, size_t n, unsigned maxOrder,
+    const std::vector<double>* window, bool useAvx2,
+    std::vector<double>& windowedSamples,
+    double* __restrict ac) noexcept {
+    windowedSamples.resize(n);
+    double* __restrict w = windowedSamples.data();
+#if defined(AUDIO_IO_HAS_AVX2_FMA)
+    if (useAvx2) {
+        simd::autocorrelationAvx2Fma(
+            samples, n, maxOrder,
+            window != nullptr ? window->data() : nullptr,
+            w, ac);
+        return;
+    }
+#else
+    (void)useAvx2;
+#endif
+    if (window != nullptr) {
+        const double* __restrict win = window->data();
+        for (size_t i = 0; i < n; ++i) {
+            w[i] = static_cast<double>(samples[i]) * win[i];
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            w[i] = static_cast<double>(samples[i]);
+        }
     }
 
-    autocorrelation.assign(maximumOrder + 1, 0.0);
-    for (unsigned lag = 0; lag <= maximumOrder; ++lag) {
-        double sum = 0;
-        for (size_t i = lag; i < windowedSamples.size(); ++i) {
-            sum += windowedSamples[i] * windowedSamples[i - lag];
+    unsigned lag = 0;
+    for (; lag + 3 <= maxOrder; lag += 4) {
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        const size_t start = lag + 3;
+        if (lag < n) s0 += w[lag] * w[0];
+        if (lag + 1 < n) {
+            s0 += w[lag + 1] * w[1];
+            s1 += w[lag + 1] * w[0];
         }
-        autocorrelation[lag] = sum;
+        if (lag + 2 < n) {
+            s0 += w[lag + 2] * w[2];
+            s1 += w[lag + 2] * w[1];
+            s2 += w[lag + 2] * w[0];
+        }
+        for (size_t i = start; i < n; ++i) {
+            const double x = w[i];
+            s0 += x * w[i - lag];
+            s1 += x * w[i - lag - 1];
+            s2 += x * w[i - lag - 2];
+            s3 += x * w[i - lag - 3];
+        }
+        ac[lag + 0] = s0;
+        ac[lag + 1] = s1;
+        ac[lag + 2] = s2;
+        ac[lag + 3] = s3;
+    }
+    for (; lag <= maxOrder; ++lag) {
+        double s = 0.0;
+        for (size_t i = lag; i < n; ++i) {
+            s += w[i] * w[i - lag];
+        }
+        ac[lag] = s;
     }
 }
 
 constexpr std::array<double, 3> kLpcTukeyAlphas{
-    0.0, 0.5, 1.0
+    0.5, 1.0, 0.25
 };
-constexpr unsigned kLpcCoefficientPrecision = 14;
 using LpcWindowBank =
     std::array<std::vector<double>, kLpcTukeyAlphas.size()>;
 
-LpcWindowBank makeLpcWindowBank(size_t sampleCount) {
-    LpcWindowBank windows;
-    if (sampleCount <= 2) return windows;
+struct FlacLevelProfile {
+    unsigned windowCount = 0;
+    std::array<unsigned, 3> windowMaxOrder{0, 0, 0};
+    unsigned topMdlOrders = 1;
+    double mdlTolFactor = 0.005;
+    bool tryExtraQlpPrecision = false;
+    unsigned maxRicePartOrder = 6;
+    unsigned maxExactRiceCands = 2;
+    unsigned stereoMaxPairs = 2;
+    unsigned stereoTolDivisor = 100; // tol = est / divisor
+};
 
+constexpr FlacLevelProfile profileForLevel(int level) noexcept {
+    switch (level) {
+    case 0: return {0, {0,  0,  0}, 0, 0.000, false, 3, 1, 1, 100};
+    case 1: return {0, {0,  0,  0}, 0, 0.000, false, 4, 1, 2,  35};
+    case 2: return {1, {4,  0,  0}, 1, 0.000, false, 4, 1, 1, 100};
+    case 3: return {1, {6,  0,  0}, 1, 0.000, false, 4, 1, 1, 100};
+    case 4: return {1, {8,  0,  0}, 1, 0.000, false, 5, 1, 1, 100};
+    case 5: return {1, {10, 0,  0}, 1, 0.005, false, 5, 2, 2, 120};
+    case 6: return {1, {12, 0,  0}, 2, 0.005, false, 6, 2, 2,  80};
+    case 7: return {2, {12, 16, 0}, 2, 0.008, false, 6, 2, 3,  40};
+    default: // level 8
+            return {3, {12, 16, 16}, 3, 0.015, true,  6, 2, 4,   1};
+    }
+}
+
+LpcWindowBank makeLpcWindowBank(size_t sampleCount, unsigned windowCount) {
+    LpcWindowBank windows;
+    if (sampleCount <= 2 || windowCount == 0) return windows;
+
+    const size_t count = std::min<size_t>(windowCount, kLpcTukeyAlphas.size());
     const double lastIndex = static_cast<double>(sampleCount - 1);
-    for (size_t windowIndex = 1; windowIndex < kLpcTukeyAlphas.size();
-         ++windowIndex) {
+    for (size_t windowIndex = 0; windowIndex < count; ++windowIndex) {
         const double taperWidth =
             lastIndex * kLpcTukeyAlphas[windowIndex] * 0.5;
         if (taperWidth < 1.0) continue;
@@ -2369,196 +3125,306 @@ LpcWindowBank makeLpcWindowBank(size_t sampleCount) {
     return windows;
 }
 
-std::optional<BitWriter> makeLpcSubframe(
-    const std::vector<int64_t>& samples, unsigned bitDepth,
-    std::span<const double> coefficients, unsigned precision,
-    std::vector<int64_t>& quantized, std::vector<int64_t>& residuals) {
-    const unsigned order = static_cast<unsigned>(coefficients.size());
-    const double coefficientMinimum =
-        -static_cast<double>(int64_t{1} << (precision - 1));
-    const double coefficientMaximum =
-        static_cast<double>((int64_t{1} << (precision - 1)) - 1);
-    quantized.resize(order);
+bool tryLpcCandidate(
+    const int64_t* __restrict samples, const int32_t* __restrict samples32,
+    size_t n,
+    unsigned effBitDepth, unsigned wastedBits,
+    const double* __restrict coefficients, unsigned order, unsigned precision,
+    const FlacLevelProfile& profile, bool useAvx2,
+    FrameScratch& scratch, SubframePlan& best) {
+    const double coeffMin = -static_cast<double>(int64_t{1} << (precision - 1));
+    const double coeffMax = static_cast<double>((int64_t{1} << (precision - 1)) - 1);
+
+    std::array<int64_t, 32> quantized{};
     int shift = 15;
     bool representable = false;
     for (; shift >= 0; --shift) {
         const double scale = std::ldexp(1.0, shift);
-        double quantizationError = 0.0;
+        double qErr = 0.0;
         representable = true;
         for (unsigned i = 0; i < order; ++i) {
-            const double scaled = std::round(
-                coefficients[i] * scale + quantizationError);
-            if (!std::isfinite(scaled) || scaled < coefficientMinimum
-                || scaled > coefficientMaximum) {
+            const double scaled = std::round(coefficients[i] * scale + qErr);
+            if (!std::isfinite(scaled) || scaled < coeffMin || scaled > coeffMax) {
                 representable = false;
                 break;
             }
             quantized[i] = static_cast<int64_t>(scaled);
-            quantizationError += coefficients[i] * scale
-                - static_cast<double>(quantized[i]);
+            qErr += coefficients[i] * scale - static_cast<double>(quantized[i]);
         }
         if (representable) break;
     }
-    if (!representable) return std::nullopt;
+    if (!representable) return false;
 
+    const uint64_t headerBits = 8 + wastedBits
+        + static_cast<uint64_t>(order) * effBitDepth
+        + 9 + static_cast<uint64_t>(order) * precision;
+    if (headerBits >= best.totalBits) return false;
+
+    computeLpcResiduals(
+        samples, samples32, n, effBitDepth,
+        quantized.data(), order, shift, useAvx2, scratch.residuals);
+    RicePlan rice{};
+    if (!chooseRicePlanFast(
+            scratch.residuals.data(), n, order,
+            best.totalBits - headerBits,
+            profile.maxRicePartOrder, profile.maxExactRiceCands,
+            scratch.folded, rice)) {
+        return false;
+    }
+    const uint64_t totalBits = headerBits + rice.bitCost;
+    if (totalBits < best.totalBits) {
+        best.kind = SubframeKind::Lpc;
+        best.order = order;
+        best.wastedBits = wastedBits;
+        best.effBitDepth = effBitDepth;
+        best.precision = precision;
+        best.shift = shift;
+        best.coeffs = quantized;
+        best.rice = rice;
+        best.totalBits = totalBits;
+        best.residuals.swap(scratch.residuals);
+        return true;
+    }
+    return false;
+}
+
+void planSubframe(
+    const std::vector<int64_t>& rawSamples, unsigned bitDepth,
+    const LpcWindowBank& windows, const FlacLevelProfile& profile,
+    bool useAvx2, FrameScratch& scratch,
+    SubframePlan& best) {
+    const size_t n = rawSamples.size();
+    const int64_t* raw = rawSamples.data();
+
+    /* Single scan: check constant + wasted trailing zero bits. */
+    const int64_t first = raw[0];
+    bool isConst = true;
+    uint64_t orAll = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (raw[i] != first) isConst = false;
+        orAll |= static_cast<uint64_t>(raw[i]);
+    }
+
+    best.kind = SubframeKind::Verbatim;
+    best.order = 0;
+    best.wastedBits = 0;
+    best.effBitDepth = bitDepth;
+    best.totalBits = std::numeric_limits<uint64_t>::max();
     uint64_t verbatimBits = 0;
-    if (!calculateVerbatimSubframeBits(
-            samples.size(), bitDepth, verbatimBits)) {
-        return std::nullopt;
+    if (calculateVerbatimSubframeBits(n, bitDepth, verbatimBits)) {
+        best.totalBits = verbatimBits;
     }
-    residuals.clear();
-    for (size_t i = order; i < samples.size(); ++i) {
-        int64_t prediction = 0;
-        for (unsigned coefficient = 0; coefficient < order; ++coefficient) {
-            prediction += quantized[coefficient] * samples[i - 1 - coefficient];
+
+    if (isConst) {
+        const uint64_t constBits = 8 + bitDepth;
+        if (constBits < best.totalBits) {
+            best.kind = SubframeKind::Constant;
+            best.wastedBits = 0;
+            best.effBitDepth = bitDepth;
+            best.constantSample = first;
+            best.totalBits = constBits;
         }
-        residuals.push_back(samples[i] - (prediction >> shift));
-    }
-    auto rice = chooseRiceEncoding(residuals, samples.size(), order);
-    const uint64_t fixedBits = 8 + static_cast<uint64_t>(order) * bitDepth
-        + 4 + 5 + static_cast<uint64_t>(order) * precision;
-    if (!rice || rice->bitCost > verbatimBits ||
-        fixedBits > verbatimBits - rice->bitCost) {
-        return std::nullopt;
+        return;
     }
 
-    BitWriter writer;
-    writer.write((uint64_t{31} + order) << 1, 8);
-    for (unsigned i = 0; i < order; ++i) {
-        writer.write(static_cast<uint64_t>(samples[i]), bitDepth);
+    unsigned wastedBits = 0;
+    if (orAll != 0) {
+        wastedBits = static_cast<unsigned>(std::countr_zero(orAll));
+        if (wastedBits >= bitDepth) wastedBits = bitDepth - 1;
     }
-    writer.write(precision - 1, 4);
-    writer.write(static_cast<uint64_t>(shift), 5);
-    for (int64_t coefficient : quantized) {
-        writer.write(static_cast<uint64_t>(coefficient), precision);
-    }
-    writeRiceEncoding(writer, residuals, *rice);
-    return writer;
-}
-
-uint64_t estimateSubframeBits(const std::vector<int64_t>& samples,
-                              unsigned bitDepth) {
-    uint64_t best = 0;
-    if (!calculateVerbatimSubframeBits(samples.size(), bitDepth, best)) {
-        return std::numeric_limits<uint64_t>::max();
-    }
-    if (std::all_of(samples.begin(), samples.end(), [&](int64_t sample) {
-            return sample == samples.front();
-        })) {
-        return std::min<uint64_t>(best, 8 + bitDepth);
-    }
-
-    for (unsigned order = 0; order <= 4 && order <= samples.size(); ++order) {
-        std::vector<uint64_t> folded;
-        folded.reserve(samples.size() - order);
-        uint64_t foldedSum = 0;
-        unsigned rawWidth = 0;
-        bool riceValuesRepresentable = true;
-        for (size_t i = order; i < samples.size(); ++i) {
-            const int64_t residual = samples[i] - fixedPrediction(samples, i, order);
-            const uint64_t value = foldSigned(residual);
-            folded.push_back(value);
-            foldedSum += value;
-            rawWidth = std::max(rawWidth, signedBitWidth(residual));
-            if (value > 0xFFFFFFFFULL) riceValuesRepresentable = false;
+    const unsigned effBitDepth = bitDepth - wastedBits;
+    const int64_t* samples = raw;
+    if (wastedBits != 0) {
+        scratch.shifted.resize(n);
+        int64_t* dst = scratch.shifted.data();
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = raw[i] >> wastedBits;
         }
-
-        const uint64_t residualCount = folded.size();
-        uint64_t residualCost = std::numeric_limits<uint64_t>::max();
-        if (riceValuesRepresentable) {
-            const uint64_t average = residualCount == 0 ? 0 : foldedSum / residualCount;
-            const unsigned parameter = average == 0
-                ? 0 : std::min<unsigned>(14, std::bit_width(average) - 1);
-            uint64_t quotientSum = 0;
-            for (uint64_t value : folded) quotientSum += value >> parameter;
-            residualCost = 10 + quotientSum
-                + residualCount * (parameter + 1);
-        }
-        if (rawWidth <= 31) {
-            residualCost = std::min(
-                residualCost, uint64_t{15} + residualCount * rawWidth);
-        }
-        if (residualCost != std::numeric_limits<uint64_t>::max()) {
-            best = std::min(best, 8 + static_cast<uint64_t>(order) * bitDepth
-                + residualCost);
-        }
-    }
-    return best;
-}
-
-BitWriter encodeSubframe(const std::vector<int64_t>& samples, unsigned bitDepth,
-                         const LpcWindowBank& windows) {
-    BitWriter best = makeVerbatimSubframe(samples, bitDepth);
-    if (std::all_of(samples.begin(), samples.end(), [&](int64_t sample) {
-            return sample == samples.front();
-        })) {
-        BitWriter constant = makeConstantSubframe(samples.front(), bitDepth);
-        if (constant.bitCount() < best.bitCount()) best = std::move(constant);
-    }
-
-    for (unsigned order = 0; order <= 4 && order <= samples.size(); ++order) {
-        auto fixed = makeFixedSubframe(samples, bitDepth, order);
-        if (fixed && fixed->bitCount() < best.bitCount()) {
-            best = std::move(*fixed);
+        samples = dst;
+        uint64_t wVerb = 0;
+        if (calculateVerbatimSubframeBits(n, effBitDepth, wVerb)
+            && wVerb + wastedBits < best.totalBits) {
+            best.kind = SubframeKind::Verbatim;
+            best.wastedBits = wastedBits;
+            best.effBitDepth = effBitDepth;
+            best.totalBits = wVerb + wastedBits;
         }
     }
 
-    if (samples.size() > 1) {
-        constexpr unsigned kMaximumLpcOrder = 32;
-        std::vector<double> windowedSamples;
-        std::vector<double> autocorrelation;
-        std::vector<int64_t> quantized;
-        std::vector<int64_t> residuals;
-        windowedSamples.reserve(samples.size());
-        autocorrelation.reserve(kMaximumLpcOrder + 1);
-        quantized.reserve(kMaximumLpcOrder);
-        residuals.reserve(samples.size() - 1);
-        for (size_t windowIndex = 0; windowIndex < windows.size();
-             ++windowIndex) {
-            const unsigned maximumOrder = std::min<unsigned>(
-                windowIndex == 0 ? 8
-                    : windowIndex == 1 ? 12 : kMaximumLpcOrder,
-                static_cast<unsigned>(samples.size() - 1));
-            const std::vector<double>* window = windowIndex == 0
-                || windows[windowIndex].empty()
-                ? nullptr : &windows[windowIndex];
-            calculateAutocorrelation(
-                samples, maximumOrder, window, windowedSamples, autocorrelation);
-            if (autocorrelation[0] <= 0 || !std::isfinite(autocorrelation[0])) {
-                continue;
-            }
-            std::array<double, 33> coefficients{};
-            std::array<double, 33> previous{};
-            double predictionError = autocorrelation[0];
-            for (unsigned order = 1; order <= maximumOrder; ++order) {
-                double numerator = autocorrelation[order];
-                for (unsigned i = 1; i < order; ++i) {
-                    numerator -= coefficients[i] * autocorrelation[order - i];
-                }
-                const double reflection = numerator / predictionError;
-                if (!std::isfinite(reflection) || std::abs(reflection) >= 1.0) break;
-                previous = coefficients;
-                for (unsigned i = 1; i < order; ++i) {
-                    coefficients[i] = previous[i] - reflection * previous[order - i];
-                }
-                coefficients[order] = reflection;
-                predictionError *= 1.0 - reflection * reflection;
-
-                if (order == 4 || order == 8 || order == 12
-                    || order == maximumOrder) {
-                    auto lpc = makeLpcSubframe(
-                        samples, bitDepth,
-                        std::span<const double>(coefficients.data() + 1, order),
-                        kLpcCoefficientPrecision, quantized, residuals);
-                    if (lpc && lpc->bitCount() < best.bitCount()) {
-                        best = std::move(*lpc);
-                    }
-                }
-                if (predictionError <= autocorrelation[0] * 1.0e-12) break;
+    /* Evaluate best Fixed predictor order. */
+    unsigned bestFixedOrder = 0;
+    estimateFixedOrdersFast(samples, n, effBitDepth, bestFixedOrder);
+    auto tryFixed = [&](unsigned order) {
+        if (order > n) return;
+        const uint64_t headerBits = 8 + wastedBits
+            + static_cast<uint64_t>(order) * effBitDepth;
+        if (headerBits >= best.totalBits) return;
+        computeFixedResiduals(samples, n, order, scratch.residuals);
+        RicePlan rice{};
+        if (chooseRicePlanFast(
+                scratch.residuals.data(), n, order,
+                best.totalBits - headerBits,
+                profile.maxRicePartOrder, profile.maxExactRiceCands,
+                scratch.folded, rice)) {
+            const uint64_t totalBits = headerBits + rice.bitCost;
+            if (totalBits < best.totalBits) {
+                best.kind = SubframeKind::Fixed;
+                best.order = order;
+                best.wastedBits = wastedBits;
+                best.effBitDepth = effBitDepth;
+                best.rice = rice;
+                best.totalBits = totalBits;
+                best.residuals.swap(scratch.residuals);
             }
         }
+    };
+    tryFixed(bestFixedOrder);
+
+    /* LPC search configured by compression level profile. */
+    if (n > 4 && profile.windowCount > 0) {
+        const int32_t* samples32 = nullptr;
+        if (useAvx2 && effBitDepth <= 31) {
+            scratch.samples32.resize(n);
+            int32_t* __restrict dst32 = scratch.samples32.data();
+            for (size_t i = 0; i < n; ++i) {
+                dst32[i] = static_cast<int32_t>(samples[i]);
+            }
+            samples32 = dst32;
+        }
+
+        const unsigned basePrecision = (effBitDepth <= 16) ? 12u : 15u;
+        const double halfN = 0.5 * static_cast<double>(n);
+        const double invN = 1.0 / static_cast<double>(n);
+        const double bitsPerOrder = static_cast<double>(effBitDepth + basePrecision);
+
+        for (size_t winIdx = 0; winIdx < profile.windowCount; ++winIdx) {
+            const unsigned capOrder = profile.windowMaxOrder[winIdx];
+            if (capOrder == 0) continue;
+            const unsigned maxOrder = std::min<unsigned>(
+                capOrder, static_cast<unsigned>(n - 1));
+            const std::vector<double>* window =
+                windows[winIdx].empty() ? nullptr : &windows[winIdx];
+
+            double ac[33]{};
+            calculateAutocorrelationFast(
+                samples, n, maxOrder, window, useAvx2, scratch.windowed, ac);
+            if (ac[0] <= 0.0 || !std::isfinite(ac[0])) continue;
+
+            std::array<std::array<double, 33>, 33> allCoeffs{};
+            std::array<double, 33> coeffs{};
+            std::array<double, 33> prev{};
+            double predErr = ac[0];
+
+            std::array<unsigned, 3> candOrders{0, 0, 0};
+            std::array<double, 3> candScores{
+                std::numeric_limits<double>::infinity(),
+                std::numeric_limits<double>::infinity(),
+                std::numeric_limits<double>::infinity()
+            };
+
+            for (unsigned order = 1; order <= maxOrder; ++order) {
+                double num = ac[order];
+                for (unsigned i = 1; i < order; ++i) {
+                    num -= coeffs[i] * ac[order - i];
+                }
+                const double refl = num / predErr;
+                if (!std::isfinite(refl) || std::abs(refl) >= 0.999999) break;
+                prev = coeffs;
+                for (unsigned i = 1; i < order; ++i) {
+                    coeffs[i] = prev[i] - refl * prev[order - i];
+                }
+                coeffs[order] = refl;
+                predErr *= (1.0 - refl * refl);
+                allCoeffs[order] = coeffs;
+
+                const double variance = std::max(predErr * invN, 1.0e-12);
+                const double score =
+                    static_cast<double>(order) * bitsPerOrder
+                    + halfN * std::log2(variance);
+                if (score < candScores[0]) {
+                    candScores[2] = candScores[1]; candOrders[2] = candOrders[1];
+                    candScores[1] = candScores[0]; candOrders[1] = candOrders[0];
+                    candScores[0] = score; candOrders[0] = order;
+                } else if (score < candScores[1]) {
+                    candScores[2] = candScores[1]; candOrders[2] = candOrders[1];
+                    candScores[1] = score; candOrders[1] = order;
+                } else if (score < candScores[2]) {
+                    candScores[2] = score; candOrders[2] = order;
+                }
+                if (predErr <= ac[0] * 1.0e-12) break;
+            }
+
+            const unsigned evalOrders = std::min<unsigned>(profile.topMdlOrders, 3u);
+            for (unsigned ci = 0; ci < evalOrders; ++ci) {
+                const unsigned ord = candOrders[ci];
+                if (ord == 0) break;
+                if (ci > 0 && candScores[ci] > candScores[0] + profile.mdlTolFactor * static_cast<double>(n)) {
+                    break;
+                }
+                tryLpcCandidate(
+                    samples, samples32, n, effBitDepth, wastedBits,
+                    allCoeffs[ord].data() + 1, ord, basePrecision,
+                    profile, useAvx2, scratch, best);
+                if (profile.tryExtraQlpPrecision && effBitDepth <= 16) {
+                    tryLpcCandidate(
+                        samples, samples32, n, effBitDepth, wastedBits,
+                        allCoeffs[ord].data() + 1, ord, 14u,
+                        profile, useAvx2, scratch, best);
+                }
+            }
+        }
     }
-    return best;
+}
+
+void writeSubframePlan(
+    BitWriter& writer, const std::vector<int64_t>& rawSamples,
+    const SubframePlan& plan) {
+    const size_t n = rawSamples.size();
+    const uint64_t wastedFlag = plan.wastedBits != 0 ? 1ULL : 0ULL;
+    uint64_t typeCode = 0;
+    if (plan.kind == SubframeKind::Constant) typeCode = 0;
+    else if (plan.kind == SubframeKind::Verbatim) typeCode = 1;
+    else if (plan.kind == SubframeKind::Fixed) typeCode = 8 + plan.order;
+    else typeCode = 31 + plan.order;
+
+    writer.write((typeCode << 1) | wastedFlag, 8);
+    if (plan.wastedBits != 0) {
+        writer.writeZeros(plan.wastedBits - 1);
+        writer.write(1, 1);
+    }
+
+    const unsigned effBits = plan.effBitDepth;
+    if (plan.kind == SubframeKind::Constant) {
+        writer.write(static_cast<uint64_t>(plan.constantSample), effBits);
+        return;
+    }
+    if (plan.kind == SubframeKind::Verbatim) {
+        if (plan.wastedBits == 0) {
+            for (size_t i = 0; i < n; ++i) {
+                writer.write(static_cast<uint64_t>(rawSamples[i]), effBits);
+            }
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                writer.write(
+                    static_cast<uint64_t>(rawSamples[i] >> plan.wastedBits), effBits);
+            }
+        }
+        return;
+    }
+
+    for (unsigned i = 0; i < plan.order; ++i) {
+        const int64_t v = plan.wastedBits == 0
+            ? rawSamples[i] : (rawSamples[i] >> plan.wastedBits);
+        writer.write(static_cast<uint64_t>(v), effBits);
+    }
+    if (plan.kind == SubframeKind::Lpc) {
+        writer.write(plan.precision - 1, 4);
+        writer.write(static_cast<uint64_t>(plan.shift), 5);
+        for (unsigned i = 0; i < plan.order; ++i) {
+            writer.write(static_cast<uint64_t>(plan.coeffs[i]), plan.precision);
+        }
+    }
+    writeRicePlan(writer, plan.residuals.data(), n, plan.order, plan.rice);
 }
 
 } // namespace
@@ -2624,13 +3490,19 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encodePcm(
         return makeUnexpected(error(
             "FLAC encoder block size must be between 16 and 65535 samples"));
     }
+    if (options.compressionLevel < kFlacMinCompressionLevel
+        || options.compressionLevel > kFlacMaxCompressionLevel) {
+        return makeUnexpected(error(
+            "FLAC compression level must be between 0 and 8"));
+    }
+    const FlacLevelProfile levelProfile = profileForLevel(options.compressionLevel);
+    const bool useAvx2 = simd::hasAvx2Fma();
     const uint32_t blockSizePerFrame = options.blockSize;
     for (int32_t sample : audio.samples) {
         if (sample < minimumSample || sample > maximumSample) {
             return makeUnexpected(error("FLAC PCM sample exceeds the declared bit depth"));
         }
     }
-    const std::array<uint8_t, 16> pcmDigest = pcmMd5(audio.samples, bitDepth);
 
     uint8_t sampleRateCode = 0;
     uint16_t sampleRateExtra = 0;
@@ -2813,7 +3685,8 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encodePcm(
     for (int shift = 56; shift >= 0; shift -= 8) {
         output.push_back(static_cast<uint8_t>(streamFields >> shift));
     }
-    output.insert(output.end(), pcmDigest.begin(), pcmDigest.end());
+    const size_t streamInfoMd5Offset = output.size();
+    output.insert(output.end(), 16, 0); // Patched with PCM MD5 below.
 
     size_t seekTableDataOffset = 0;
     for (size_t i = 0; i < followingMetadata.size(); ++i) {
@@ -2850,134 +3723,189 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encodePcm(
     const uint32_t lastBlockSize = static_cast<uint32_t>(
         frameCount - lastFrameStart);
     const LpcWindowBank firstFrameLpcWindows =
-        makeLpcWindowBank(firstBlockSize);
+        makeLpcWindowBank(firstBlockSize, levelProfile.windowCount);
     const LpcWindowBank lastFrameLpcWindows = lastBlockSize == firstBlockSize
-        ? firstFrameLpcWindows : makeLpcWindowBank(lastBlockSize);
-    auto encodeFrame = [&](uint64_t frameNumber) {
+        ? firstFrameLpcWindows
+        : makeLpcWindowBank(lastBlockSize, levelProfile.windowCount);
+
+    const size_t approxRawBytes = static_cast<size_t>(
+        std::min<uint64_t>(
+            frameCount * static_cast<uint64_t>(channels)
+                * static_cast<uint64_t>((bitDepth + 7) / 8),
+            size_t{256} * 1024 * 1024));
+    output.reserve(output.size() + approxRawBytes);
+
+    auto encodeFrameInto = [&](uint64_t frameNumber, FrameScratch& scratch,
+                               std::vector<uint8_t>& dest) {
         const uint64_t firstFrame = frameNumber * blockSizePerFrame;
         const uint32_t blockSize = static_cast<uint32_t>(
             std::min<uint64_t>(blockSizePerFrame, frameCount - firstFrame));
         const LpcWindowBank& lpcWindows = blockSize == firstBlockSize
             ? firstFrameLpcWindows : lastFrameLpcWindows;
-        std::vector<uint8_t> frame;
-        BitWriter header;
         const uint8_t independentAssignment = static_cast<uint8_t>(channels - 1);
         uint8_t channelAssignment = independentAssignment;
-        std::vector<std::vector<int64_t>> channelSamples(
-            static_cast<size_t>(channels), std::vector<int64_t>(blockSize));
-        for (uint32_t i = 0; i < blockSize; ++i) {
-            for (int channel = 0; channel < channels; ++channel) {
-                const int32_t sample = audio.samples[
-                    (static_cast<size_t>(firstFrame + i) * channels) + channel];
-                channelSamples[channel][i] = sample;
-            }
+
+        const int32_t* srcBase = audio.samples.data()
+            + static_cast<size_t>(firstFrame) * static_cast<size_t>(channels);
+        for (int ch = 0; ch < channels; ++ch) {
+            scratch.channelSamples[static_cast<size_t>(ch)].resize(blockSize);
         }
-
-        std::vector<BitWriter> chosenSubframes;
         if (channels == 2) {
-            std::vector<int64_t> side(blockSize);
-            std::vector<int64_t> mid(blockSize);
+            int64_t* __restrict c0 = scratch.channelSamples[0].data();
+            int64_t* __restrict c1 = scratch.channelSamples[1].data();
             for (uint32_t i = 0; i < blockSize; ++i) {
-                const int64_t left = channelSamples[0][i];
-                const int64_t right = channelSamples[1][i];
-                const int64_t sum = left + right;
-                side[i] = left - right;
-                mid[i] = sum >= 0 ? sum / 2 : (sum - 1) / 2;
+                c0[i] = srcBase[i * 2];
+                c1[i] = srcBase[i * 2 + 1];
             }
-
-            const std::array<const std::vector<int64_t>*, 4> firstChannels{
-                &channelSamples[0], &channelSamples[0], &side, &mid
-            };
-            const std::array<const std::vector<int64_t>*, 4> secondChannels{
-                &channelSamples[1], &side, &channelSamples[1], &side
-            };
-            const std::array<unsigned, 4> firstBitDepths{
-                static_cast<unsigned>(bitDepth), static_cast<unsigned>(bitDepth),
-                static_cast<unsigned>(bitDepth + 1), static_cast<unsigned>(bitDepth)
-            };
-            const std::array<unsigned, 4> secondBitDepths{
-                static_cast<unsigned>(bitDepth), static_cast<unsigned>(bitDepth + 1),
-                static_cast<unsigned>(bitDepth), static_cast<unsigned>(bitDepth + 1)
-            };
-            const std::array<uint8_t, 4> assignments{
-                independentAssignment, 8, 9, 10
-            };
-            std::array<uint64_t, 4> estimatedBits{};
-            std::array<unsigned, 4> candidateOrder{0, 1, 2, 3};
-            for (unsigned candidate = 0; candidate < candidateOrder.size(); ++candidate) {
-                estimatedBits[candidate] =
-                    estimateSubframeBits(*firstChannels[candidate],
-                                         firstBitDepths[candidate])
-                    + estimateSubframeBits(*secondChannels[candidate],
-                                           secondBitDepths[candidate]);
+        } else if (channels == 1) {
+            int64_t* __restrict c0 = scratch.channelSamples[0].data();
+            for (uint32_t i = 0; i < blockSize; ++i) {
+                c0[i] = srcBase[i];
             }
-            std::sort(candidateOrder.begin(), candidateOrder.end(),
-                [&](unsigned left, unsigned right) {
-                    return estimatedBits[left] < estimatedBits[right];
-                });
-
-            std::array<BitWriter, 2> selected;
-            uint64_t selectedBits = std::numeric_limits<uint64_t>::max();
-            uint8_t selectedAssignment = independentAssignment;
-            const uint64_t tolerance = std::max<uint64_t>(
-                64, estimatedBits[candidateOrder[0]] / 200);
-            const unsigned candidateCount =
-                estimatedBits[candidateOrder[1]]
-                    <= estimatedBits[candidateOrder[0]] + tolerance ? 2 : 1;
-            for (unsigned index = 0; index < candidateCount; ++index) {
-                const unsigned candidate = candidateOrder[index];
-                std::array<BitWriter, 2> encoded{
-                    encodeSubframe(*firstChannels[candidate],
-                                   firstBitDepths[candidate], lpcWindows),
-                    encodeSubframe(*secondChannels[candidate],
-                                   secondBitDepths[candidate], lpcWindows)
-                };
-                const uint64_t encodedBits =
-                    encoded[0].bitCount() + encoded[1].bitCount();
-                if (encodedBits < selectedBits) {
-                    selectedBits = encodedBits;
-                    selectedAssignment = assignments[candidate];
-                    selected = std::move(encoded);
+        } else {
+            for (uint32_t i = 0; i < blockSize; ++i) {
+                for (int ch = 0; ch < channels; ++ch) {
+                    scratch.channelSamples[static_cast<size_t>(ch)][i] =
+                        srcBase[static_cast<size_t>(i) * channels + ch];
                 }
             }
-            channelAssignment = selectedAssignment;
-            chosenSubframes.push_back(std::move(selected[0]));
-            chosenSubframes.push_back(std::move(selected[1]));
+        }
+
+        const unsigned uBitDepth = static_cast<unsigned>(bitDepth);
+        std::array<const std::vector<int64_t>*, 2> stereoOutBufs{};
+        std::array<const SubframePlan*, 2> stereoOutPlans{};
+
+        if (channels == 2) {
+            scratch.side.resize(blockSize);
+            scratch.mid.resize(blockSize);
+            const int64_t* __restrict leftPtr = scratch.channelSamples[0].data();
+            const int64_t* __restrict rightPtr = scratch.channelSamples[1].data();
+            int64_t* __restrict sidePtr = scratch.side.data();
+            int64_t* __restrict midPtr = scratch.mid.data();
+            for (uint32_t i = 0; i < blockSize; ++i) {
+                const int64_t l = leftPtr[i];
+                const int64_t r = rightPtr[i];
+                sidePtr[i] = l - r;
+                midPtr[i] = (l + r) >> 1;
+            }
+
+            /* Estimate each of the 4 unique channels ONCE (L=0, R=1, M=2, S=3). */
+            unsigned dummyOrder = 0;
+            const uint64_t estL = estimateFixedOrdersFast(leftPtr, blockSize, uBitDepth, dummyOrder);
+            const uint64_t estR = estimateFixedOrdersFast(rightPtr, blockSize, uBitDepth, dummyOrder);
+            const uint64_t estM = estimateFixedOrdersFast(midPtr, blockSize, uBitDepth, dummyOrder);
+            const uint64_t estS = estimateFixedOrdersFast(sidePtr, blockSize, uBitDepth + 1, dummyOrder);
+
+            const std::array<uint64_t, 4> estimatedBits{
+                estL + estR, estL + estS, estS + estR, estM + estS
+            };
+            constexpr std::array<std::pair<unsigned, unsigned>, 4> pairSlots{{
+                {0, 1}, {0, 3}, {3, 1}, {2, 3}
+            }};
+            constexpr std::array<uint8_t, 4> assignments{
+                1, 8, 9, 10
+            };
+            const std::array<const std::vector<int64_t>*, 4> slotBufs{
+                &scratch.channelSamples[0], &scratch.channelSamples[1],
+                &scratch.mid, &scratch.side
+            };
+            const std::array<unsigned, 4> slotDepths{
+                uBitDepth, uBitDepth, uBitDepth, uBitDepth + 1
+            };
+
+            std::array<unsigned, 4> order{0, 1, 2, 3};
+            std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) {
+                return estimatedBits[a] < estimatedBits[b];
+            });
+
+            scratch.stereoReady.fill(false);
+            auto ensureSlot = [&](unsigned slot) -> const SubframePlan& {
+                if (!scratch.stereoReady[slot]) {
+                    planSubframe(*slotBufs[slot], slotDepths[slot], lpcWindows,
+                                 levelProfile, useAvx2, scratch,
+                                 scratch.stereoPlans[slot]);
+                    scratch.stereoReady[slot] = true;
+                }
+                return scratch.stereoPlans[slot];
+            };
+
+            unsigned evalCount = 1;
+            if (levelProfile.stereoMaxPairs >= 4) {
+                evalCount = 4;
+            } else if (levelProfile.stereoMaxPairs > 1) {
+                const uint64_t tolerance = std::max<uint64_t>(
+                    128, estimatedBits[order[0]] / levelProfile.stereoTolDivisor);
+                for (unsigned idx = 1; idx < levelProfile.stereoMaxPairs; ++idx) {
+                    if (estimatedBits[order[idx]] <= estimatedBits[order[0]] + tolerance) {
+                        evalCount = idx + 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            uint64_t bestPairBits = std::numeric_limits<uint64_t>::max();
+            unsigned bestCand = order[0];
+            for (unsigned idx = 0; idx < evalCount; ++idx) {
+                const unsigned cand = order[idx];
+                const auto [s0, s1] = pairSlots[cand];
+                const SubframePlan& p0 = ensureSlot(s0);
+                const SubframePlan& p1 = ensureSlot(s1);
+                const uint64_t bits = p0.totalBits + p1.totalBits;
+                if (bits < bestPairBits) {
+                    bestPairBits = bits;
+                    bestCand = cand;
+                }
+            }
+            channelAssignment = assignments[bestCand];
+            const auto [w0, w1] = pairSlots[bestCand];
+            stereoOutBufs[0] = slotBufs[w0];
+            stereoOutBufs[1] = slotBufs[w1];
+            stereoOutPlans[0] = &scratch.stereoPlans[w0];
+            stereoOutPlans[1] = &scratch.stereoPlans[w1];
         } else {
-            for (const auto& channel : channelSamples) {
-                chosenSubframes.push_back(encodeSubframe(
-                    channel, static_cast<unsigned>(bitDepth), lpcWindows));
+            for (int ch = 0; ch < channels; ++ch) {
+                planSubframe(
+                    scratch.channelSamples[static_cast<size_t>(ch)], uBitDepth,
+                    lpcWindows, levelProfile, useAvx2, scratch,
+                    scratch.multiPlans[static_cast<size_t>(ch)]);
             }
         }
 
-        header.write(0x3FFE, 14);
-        header.write(0, 1); // Reserved.
-        header.write(0, 1); // Fixed-blocking strategy.
-        header.write(7, 4); // Explicit 16-bit block size follows.
-        header.write(sampleRateCode, 4);
-        header.write(channelAssignment, 4);
-        header.write(sampleSizeCode, 3);
-        header.write(0, 1); // Reserved.
-        header.align();
-        frame = std::move(header.bytes());
-        appendUtf8Integer(frame, frameNumber);
-        appendBe16(frame, static_cast<uint16_t>(blockSize - 1));
+        const size_t frameStart = dest.size();
+        dest.push_back(0xFF);
+        dest.push_back(0xF8);
+        dest.push_back(static_cast<uint8_t>((7u << 4) | sampleRateCode));
+        dest.push_back(static_cast<uint8_t>((channelAssignment << 4) | (sampleSizeCode << 1)));
+        appendUtf8Integer(dest, frameNumber);
+        appendBe16(dest, static_cast<uint16_t>(blockSize - 1));
         if (sampleRateCode == 12) {
-            frame.push_back(static_cast<uint8_t>(sampleRateExtra));
+            dest.push_back(static_cast<uint8_t>(sampleRateExtra));
         } else if (sampleRateCode == 13 || sampleRateCode == 14) {
-            appendBe16(frame, sampleRateExtra);
+            appendBe16(dest, sampleRateExtra);
         }
-        frame.push_back(crc8(frame.data(), frame.size()));
+        dest.push_back(crc8(dest.data() + frameStart, dest.size() - frameStart));
 
-        BitWriter subframes;
-        for (const auto& encodedSubframe : chosenSubframes) {
-            subframes.append(encodedSubframe);
+        scratch.writer.clear();
+        if (channels == 2) {
+            writeSubframePlan(scratch.writer, *stereoOutBufs[0], *stereoOutPlans[0]);
+            writeSubframePlan(scratch.writer, *stereoOutBufs[1], *stereoOutPlans[1]);
+        } else {
+            for (int ch = 0; ch < channels; ++ch) {
+                writeSubframePlan(
+                    scratch.writer,
+                    scratch.channelSamples[static_cast<size_t>(ch)],
+                    scratch.multiPlans[static_cast<size_t>(ch)]);
+            }
         }
-        subframes.align();
-        const auto& encodedSubframes = subframes.bytes();
-        frame.insert(frame.end(), encodedSubframes.begin(), encodedSubframes.end());
-        appendBe16(frame, crc16(frame.data(), frame.size()));
-        return frame;
+        scratch.writer.align();
+        const auto& encodedSubframes = scratch.writer.bytes();
+        dest.insert(dest.end(), encodedSubframes.begin(), encodedSubframes.end());
+        appendBe16(dest, crc16(dest.data() + frameStart, dest.size() - frameStart));
+        if (collectFrameSizes) {
+            frameSizes[static_cast<size_t>(frameNumber)] =
+                static_cast<uint32_t>(dest.size() - frameStart);
+        }
     };
 
     unsigned workerCount = options.threadCount;
@@ -2991,19 +3919,22 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encodePcm(
         std::min<uint64_t>(workerCount, frameCountInStream));
 
     if (workerCount == 1) {
+        const std::array<uint8_t, 16> pcmDigest = pcmMd5(audio.samples, bitDepth);
+        std::memcpy(output.data() + streamInfoMd5Offset, pcmDigest.data(), 16);
+        FrameScratch scratch;
+        scratch.writer.reserveBytes(static_cast<size_t>(firstBlockSize) * channels * 4 + 64);
         for (uint64_t frameNumber = 0; frameNumber < frameCountInStream;
              ++frameNumber) {
-            std::vector<uint8_t> frame = encodeFrame(frameNumber);
-            if (collectFrameSizes) {
-                frameSizes[static_cast<size_t>(frameNumber)] =
-                    static_cast<uint32_t>(frame.size());
-            }
-            output.insert(output.end(), frame.begin(), frame.end());
+            encodeFrameInto(frameNumber, scratch, output);
         }
     } else {
+        auto md5Future = std::async(std::launch::async, [&] {
+            return pcmMd5(audio.samples, bitDepth);
+        });
         const uint64_t framesPerWorker =
             (frameCountInStream + workerCount - 1) / workerCount;
         std::vector<std::future<std::vector<uint8_t>>> tasks;
+        tasks.reserve(workerCount);
         for (unsigned worker = 0; worker < workerCount; ++worker) {
             const uint64_t firstFrame = worker * framesPerWorker;
             if (firstFrame >= frameCountInStream) break;
@@ -3011,15 +3942,16 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encodePcm(
                 frameCountInStream, firstFrame + framesPerWorker);
             tasks.push_back(std::async(std::launch::async,
                 [&, firstFrame, endFrame] {
+                    FrameScratch scratch;
+                    scratch.writer.reserveBytes(
+                        static_cast<size_t>(firstBlockSize) * channels * 4 + 64);
                     std::vector<uint8_t> frames;
+                    frames.reserve(static_cast<size_t>(endFrame - firstFrame)
+                        * static_cast<size_t>(firstBlockSize) * channels
+                        * static_cast<size_t>((bitDepth + 7) / 8));
                     for (uint64_t frameNumber = firstFrame;
                          frameNumber < endFrame; ++frameNumber) {
-                        std::vector<uint8_t> frame = encodeFrame(frameNumber);
-                        if (collectFrameSizes) {
-                            frameSizes[static_cast<size_t>(frameNumber)] =
-                                static_cast<uint32_t>(frame.size());
-                        }
-                        frames.insert(frames.end(), frame.begin(), frame.end());
+                        encodeFrameInto(frameNumber, scratch, frames);
                     }
                     return frames;
                 }));
@@ -3028,6 +3960,8 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encodePcm(
             std::vector<uint8_t> frames = task.get();
             output.insert(output.end(), frames.begin(), frames.end());
         }
+        const std::array<uint8_t, 16> pcmDigest = md5Future.get();
+        std::memcpy(output.data() + streamInfoMd5Offset, pcmDigest.data(), 16);
     }
     if (needsSeekOffsets) {
         uint64_t frameOffset = 0;
@@ -3090,8 +4024,15 @@ Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
     const ParsedFile& parsed = parsedResult.value();
 
     FlacFormat format = toAudioFormat(parsed.streamInfo);
+    const bool hasMd5 = std::any_of(
+        parsed.streamInfo.md5.begin(), parsed.streamInfo.md5.end(),
+        [](uint8_t byte) { return byte != 0; });
     Md5Context pcmDigest;
     PcmMd5Writer pcmDigestWriter(pcmDigest, format.bitDepth);
+
+    std::array<std::vector<int64_t>, 8> channels{};
+    FlacPcmAudio chunk{};
+    chunk.format = format;
 
     size_t offset = parsed.audioOffset;
     uint64_t decodedFrames = 0;
@@ -3217,16 +4158,15 @@ Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
             return makeUnexpected(error("FLAC frame header CRC-8 mismatch"));
         }
         bits = BitReader(bytes.data(), bytes.size(), (crcByte + 1) * 8);
-        std::vector<std::vector<int64_t>> channels(parsed.streamInfo.channels);
-        for (uint8_t channel = 0; channel < parsed.streamInfo.channels; ++channel) {
+        const uint8_t numCh = parsed.streamInfo.channels;
+        for (uint8_t channel = 0; channel < numCh; ++channel) {
             const bool sideChannel = (channelAssignment == 8 && channel == 1)
                 || (channelAssignment == 9 && channel == 0)
                 || (channelAssignment == 10 && channel == 1);
             auto decoded = decodeSubframe(
                 bits, static_cast<size_t>(blockSize),
-                bitDepth + (sideChannel ? 1U : 0U));
+                bitDepth + (sideChannel ? 1U : 0U), channels[channel]);
             if (!decoded) return makeUnexpected(decoded.error());
-            channels[channel] = std::move(decoded.value());
         }
         if (!bits.alignZero()) {
             return makeUnexpected(error("Non-zero FLAC frame padding bits"));
@@ -3240,45 +4180,75 @@ Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
         }
         offset = bits.byteOffset();
 
+        const size_t nBlock = static_cast<size_t>(blockSize);
         if (channelAssignment == 8) {
-            for (size_t i = 0; i < static_cast<size_t>(blockSize); ++i) {
-                channels[1][i] = channels[0][i] - channels[1][i];
-            }
+            int64_t* __restrict c0 = channels[0].data();
+            int64_t* __restrict c1 = channels[1].data();
+            for (size_t i = 0; i < nBlock; ++i) c1[i] = c0[i] - c1[i];
         } else if (channelAssignment == 9) {
-            for (size_t i = 0; i < static_cast<size_t>(blockSize); ++i) {
-                channels[0][i] += channels[1][i];
-            }
+            int64_t* __restrict c0 = channels[0].data();
+            int64_t* __restrict c1 = channels[1].data();
+            for (size_t i = 0; i < nBlock; ++i) c0[i] += c1[i];
         } else if (channelAssignment == 10) {
-            for (size_t i = 0; i < static_cast<size_t>(blockSize); ++i) {
-                const int64_t mid = channels[0][i];
-                const int64_t side = channels[1][i];
-                channels[0][i] = mid + (side >> 1) + (side & 1);
-                channels[1][i] = mid - (side >> 1);
+            int64_t* __restrict c0 = channels[0].data();
+            int64_t* __restrict c1 = channels[1].data();
+            for (size_t i = 0; i < nBlock; ++i) {
+                const int64_t mid = c0[i];
+                const int64_t side = c1[i];
+                c0[i] = mid + (side >> 1) + (side & 1);
+                c1[i] = mid - (side >> 1);
             }
         }
 
         const int64_t minimumSample = -(int64_t{1} << (bitDepth - 1));
         const int64_t maximumSample = (int64_t{1} << (bitDepth - 1)) - 1;
+        const uint64_t sampleRange = static_cast<uint64_t>(maximumSample - minimumSample);
         if (decodedFrames > std::numeric_limits<uint64_t>::max() - blockSize) {
             return makeUnexpected(error("FLAC decoded sample count overflows"));
         }
-        FlacPcmAudio chunk{};
-        if (callback) {
-            chunk.format = format;
-            chunk.samples.reserve(
-                static_cast<size_t>(blockSize) * parsed.streamInfo.channels);
-        }
-        for (size_t i = 0; i < static_cast<size_t>(blockSize); ++i) {
-            for (uint8_t channel = 0; channel < parsed.streamInfo.channels; ++channel) {
-                const int64_t sample = channels[channel][i];
-                if (sample < minimumSample || sample > maximumSample) {
+
+        const size_t totalChunkSamples = nBlock * numCh;
+        chunk.samples.resize(totalChunkSamples);
+        int32_t* __restrict dst = chunk.samples.data();
+        if (numCh == 2) {
+            const int64_t* __restrict c0 = channels[0].data();
+            const int64_t* __restrict c1 = channels[1].data();
+            for (size_t i = 0; i < nBlock; ++i) {
+                const int64_t s0 = c0[i];
+                const int64_t s1 = c1[i];
+                if (static_cast<uint64_t>(s0 - minimumSample) > sampleRange
+                    || static_cast<uint64_t>(s1 - minimumSample) > sampleRange) {
                     return makeUnexpected(
                         error("Decoded FLAC channel sample exceeds STREAMINFO bit depth"));
                 }
-                const int32_t pcmSample = static_cast<int32_t>(sample);
-                pcmDigestWriter.append(pcmSample);
-                if (callback) chunk.samples.push_back(pcmSample);
+                dst[i * 2] = static_cast<int32_t>(s0);
+                dst[i * 2 + 1] = static_cast<int32_t>(s1);
             }
+        } else if (numCh == 1) {
+            const int64_t* __restrict c0 = channels[0].data();
+            for (size_t i = 0; i < nBlock; ++i) {
+                const int64_t s0 = c0[i];
+                if (static_cast<uint64_t>(s0 - minimumSample) > sampleRange) {
+                    return makeUnexpected(
+                        error("Decoded FLAC channel sample exceeds STREAMINFO bit depth"));
+                }
+                dst[i] = static_cast<int32_t>(s0);
+            }
+        } else {
+            size_t outIdx = 0;
+            for (size_t i = 0; i < nBlock; ++i) {
+                for (uint8_t ch = 0; ch < numCh; ++ch) {
+                    const int64_t sample = channels[ch][i];
+                    if (static_cast<uint64_t>(sample - minimumSample) > sampleRange) {
+                        return makeUnexpected(
+                            error("Decoded FLAC channel sample exceeds STREAMINFO bit depth"));
+                    }
+                    dst[outIdx++] = static_cast<int32_t>(sample);
+                }
+            }
+        }
+        if (hasMd5) {
+            pcmDigestWriter.appendBatch(dst, totalChunkSamples);
         }
         if (callback) {
             auto callbackResult = callback(chunk);
@@ -3302,12 +4272,11 @@ Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
         && bytes[offset] == 0xFF && (bytes[offset + 1] & 0xFE) == 0xF8) {
         return makeUnexpected(error("FLAC contains audio frames beyond STREAMINFO sample count"));
     }
-    const bool hasMd5 = std::any_of(
-        parsed.streamInfo.md5.begin(), parsed.streamInfo.md5.end(),
-        [](uint8_t byte) { return byte != 0; });
-    pcmDigestWriter.flush();
-    if (hasMd5 && pcmDigest.finish() != parsed.streamInfo.md5) {
-        return makeUnexpected(error("FLAC PCM MD5 signature mismatch"));
+    if (hasMd5) {
+        pcmDigestWriter.flush();
+        if (pcmDigest.finish() != parsed.streamInfo.md5) {
+            return makeUnexpected(error("FLAC PCM MD5 signature mismatch"));
+        }
     }
     format.totalSampleFrames = decodedFrames;
     return format;
@@ -3319,27 +4288,10 @@ Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
 
 Expected<FlacPcmAudio, FlacError> FlacCodec::decodePcm(
     const std::filesystem::path& filePath) const try {
-    FlacPcmAudio audio{};
-    bool reserved = false;
-    auto formatResult = decodePcmFrames(
-        filePath, [&audio, &reserved](const FlacPcmAudio& chunk)
-            -> Expected<bool, FlacError> {
-            if (!reserved) {
-                const uint64_t reserveFrames = chunk.format.totalSampleFrames == 0
-                    ? kInitialDecodeReserveFrames
-                    : std::min(chunk.format.totalSampleFrames,
-                               kInitialDecodeReserveFrames);
-                audio.samples.reserve(
-                    static_cast<size_t>(reserveFrames) * chunk.format.channelCount);
-                reserved = true;
-            }
-            audio.samples.insert(
-                audio.samples.end(), chunk.samples.begin(), chunk.samples.end());
-            return true;
-        });
-    if (!formatResult) return makeUnexpected(formatResult.error());
-    audio.format = formatResult.value();
-    return audio;
+    auto fileResult = MappedFile::open(filePath);
+    if (!fileResult) return makeUnexpected(fileResult.error());
+    MappedFile mappedFile = std::move(fileResult.value());
+    return decodePcm(std::span<const uint8_t>(mappedFile.data(), mappedFile.size()));
 } catch (const std::bad_alloc&) {
     return makeUnexpected(error("Insufficient memory while decoding FLAC audio"));
 } catch (const std::length_error&) {
@@ -3350,14 +4302,17 @@ Expected<FlacPcmAudio, FlacError> FlacCodec::decodePcm(
     std::span<const uint8_t> flacBytes) const try {
     FlacPcmAudio audio{};
     bool reserved = false;
+    const uint64_t maxSafeReserveFrames = std::max<uint64_t>(
+        kInitialDecodeReserveFrames,
+        std::min<uint64_t>(uint64_t{64} * 1024 * 1024,
+                           static_cast<uint64_t>(flacBytes.size()) * 2));
     auto formatResult = decodePcmFrames(
-        flacBytes, [&audio, &reserved](const FlacPcmAudio& chunk)
+        flacBytes, [&audio, &reserved, maxSafeReserveFrames](const FlacPcmAudio& chunk)
             -> Expected<bool, FlacError> {
             if (!reserved) {
                 const uint64_t reserveFrames = chunk.format.totalSampleFrames == 0
                     ? kInitialDecodeReserveFrames
-                    : std::min(chunk.format.totalSampleFrames,
-                               kInitialDecodeReserveFrames);
+                    : std::min(chunk.format.totalSampleFrames, maxSafeReserveFrames);
                 audio.samples.reserve(
                     static_cast<size_t>(reserveFrames) * chunk.format.channelCount);
                 reserved = true;
@@ -3382,11 +4337,14 @@ Expected<FlacAudio, FlacError> FlacCodec::decode(
     const FlacPcmAudio& pcm = pcmResult.value();
     FlacAudio audio{};
     audio.format = pcm.format;
-    audio.samples.reserve(pcm.samples.size());
-    const double scale = static_cast<double>(
+    const size_t n = pcm.samples.size();
+    audio.samples.resize(n);
+    const double invScale = 1.0 / static_cast<double>(
         uint64_t{1} << (pcm.format.bitDepth - 1));
-    for (int32_t sample : pcm.samples) {
-        audio.samples.push_back(static_cast<float>(static_cast<double>(sample) / scale));
+    const int32_t* __restrict src = pcm.samples.data();
+    float* __restrict dst = audio.samples.data();
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = static_cast<float>(static_cast<double>(src[i]) * invScale);
     }
     return audio;
 } catch (const std::bad_alloc&) {
@@ -3402,11 +4360,14 @@ Expected<FlacAudio, FlacError> FlacCodec::decode(
     const FlacPcmAudio& pcm = pcmResult.value();
     FlacAudio audio{};
     audio.format = pcm.format;
-    audio.samples.reserve(pcm.samples.size());
-    const double scale = static_cast<double>(
+    const size_t n = pcm.samples.size();
+    audio.samples.resize(n);
+    const double invScale = 1.0 / static_cast<double>(
         uint64_t{1} << (pcm.format.bitDepth - 1));
-    for (int32_t sample : pcm.samples) {
-        audio.samples.push_back(static_cast<float>(static_cast<double>(sample) / scale));
+    const int32_t* __restrict src = pcm.samples.data();
+    float* __restrict dst = audio.samples.data();
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = static_cast<float>(static_cast<double>(src[i]) * invScale);
     }
     return audio;
 } catch (const std::bad_alloc&) {

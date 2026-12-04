@@ -2,8 +2,6 @@
 // Datei:    mpeg_layer3_simd_sse2.h
 // Zweck:    SSE2-optimierte Kernel-Implementierungen.
 //           Baseline: jede x86-64-CPU unterstützt SSE2.
-//           Skalarer Äquivalent-Algorithmus steht jeweils als
-//           Kommentar direkt vor dem Intrinsics-Block.
 // Davor:    mpeg_layer3_simd_scalar.h  (Referenz)
 // Danach:   mpeg_layer3_simd_avx2_fma.h  (schnellerer Pfad)
 // ============================================================
@@ -21,16 +19,8 @@
 #  define MPEG_LAYER3_HAS_SSE2 1
 #else
 #  define MPEG_LAYER3_HAS_SSE2 0
-/* Fall through to scalar implementations below if SSE2 not available. */
 #  include "mpeg_layer3_simd_scalar.h"
 #endif
-
-/* ------------------------------------------------------------------ */
-/* Analysis filterbank (SSE2)                                        */
-/*                                                                    */
-/* Skalarer Äquivalent-Algorithmus (see scalar header):              */
-/*   32-Band-Polyphasen-FIR; 4 Taps gleichzeitig per __m128.        */
-/* ------------------------------------------------------------------ */
 
 static inline void mpeg_layer3_sse2_analysis_filterbank(
     const float *restrict in,
@@ -38,8 +28,6 @@ static inline void mpeg_layer3_sse2_analysis_filterbank(
 {
 #if MPEG_LAYER3_HAS_SSE2
     const float *filter = mpeg_layer3_tables_get_analysis_filter();
-    const float (*matrix)[64] =
-        mpeg_layer3_tables_get_analysis_cosine_matrix();
     float polyphase[64];
     for (int phase = 0; phase < 64; phase += 4) {
         __m128 sum = _mm_setzero_ps();
@@ -51,119 +39,79 @@ static inline void mpeg_layer3_sse2_analysis_filterbank(
         }
         _mm_storeu_ps(polyphase + phase, sum);
     }
-
-    for (int band = 0; band < 32; ++band) {
-        __m128d low_sum = _mm_setzero_pd();
-        __m128d high_sum = _mm_setzero_pd();
-        for (int phase = 0; phase < 64; phase += 4) {
-            const __m128 samples = _mm_loadu_ps(polyphase + phase);
-            const __m128 coefficients = _mm_loadu_ps(matrix[band] + phase);
-            const __m128 sample_high = _mm_movehl_ps(samples, samples);
-            const __m128 coefficient_high =
-                _mm_movehl_ps(coefficients, coefficients);
-            low_sum = _mm_add_pd(low_sum, _mm_mul_pd(
-                _mm_cvtps_pd(samples), _mm_cvtps_pd(coefficients)));
-            high_sum = _mm_add_pd(high_sum, _mm_mul_pd(
-                _mm_cvtps_pd(sample_high), _mm_cvtps_pd(coefficient_high)));
-        }
-        double low_lanes[2];
-        double high_lanes[2];
-        _mm_storeu_pd(low_lanes, low_sum);
-        _mm_storeu_pd(high_lanes, high_sum);
-        out[band] = (float)(low_lanes[0] + low_lanes[1] +
-                            high_lanes[0] + high_lanes[1]);
-    }
+    mpeg_layer3_fast_dct32_iii(polyphase, out);
 #else
     mpeg_layer3_scalar_analysis_filterbank(in, out);
 #endif
 }
 
-/* ------------------------------------------------------------------ */
-/* Synthesis filterbank (SSE2)                                       */
-/* ------------------------------------------------------------------ */
-
 static inline void mpeg_layer3_sse2_synthesis_filterbank(
     const float *restrict in,
     float       *restrict out)
 {
-#if MPEG_LAYER3_HAS_SSE2
     mpeg_layer3_scalar_synthesis_filterbank(in, out);
-#else
-    mpeg_layer3_scalar_synthesis_filterbank(in, out);
-#endif
 }
 
 static inline void mpeg_layer3_sse2_synthesis_head(
     const float *restrict in,
     float       *restrict out)
 {
-#if MPEG_LAYER3_HAS_SSE2
-    const float (*matrix)[32] =
-        mpeg_layer3_tables_get_synthesis_cosine_matrix();
-    for (int sample = 0; sample < 64; ++sample) {
-        __m128d low_sum = _mm_setzero_pd();
-        __m128d high_sum = _mm_setzero_pd();
-        for (int band = 0; band < 32; band += 4) {
-            const __m128 samples = _mm_loadu_ps(in + band);
-            const __m128 coefficients = _mm_loadu_ps(matrix[sample] + band);
-            const __m128 samples_high = _mm_movehl_ps(samples, samples);
-            const __m128 coefficients_high =
-                _mm_movehl_ps(coefficients, coefficients);
-            low_sum = _mm_add_pd(low_sum, _mm_mul_pd(
-                _mm_cvtps_pd(samples), _mm_cvtps_pd(coefficients)));
-            high_sum = _mm_add_pd(high_sum, _mm_mul_pd(
-                _mm_cvtps_pd(samples_high),
-                _mm_cvtps_pd(coefficients_high)));
-        }
-        double low_lanes[2];
-        double high_lanes[2];
-        _mm_storeu_pd(low_lanes, low_sum);
-        _mm_storeu_pd(high_lanes, high_sum);
-        out[sample] = (float)(low_lanes[0] + low_lanes[1] +
-                              high_lanes[0] + high_lanes[1]);
-    }
-#else
     mpeg_layer3_scalar_synthesis_head(in, out);
-#endif
 }
 
-/* ------------------------------------------------------------------ */
-/* 36-point IMDCT (SSE2)                                             */
-/* ------------------------------------------------------------------ */
+static inline void mpeg_layer3_sse2_synthesis_window(
+    const float *restrict ring,
+    const float *restrict filter,
+    float       *restrict pcm_out,
+    int                   channel_stride)
+{
+#if MPEG_LAYER3_HAS_SSE2
+    static const int ring_offsets[16] = {
+        0, 96, 128, 224, 256, 352, 384, 480,
+        512, 608, 640, 736, 768, 864, 896, 992
+    };
+    const __m128 neg_zero = _mm_set1_ps(-0.0f);
+    for (int sample = 0; sample < 32; sample += 4) {
+        __m128 acc0 = _mm_setzero_ps();
+        __m128 acc1 = _mm_setzero_ps();
+        for (int i = 0; i < 16; i += 2) {
+            acc0 = _mm_add_ps(acc0, _mm_mul_ps(
+                _mm_loadu_ps(ring + ring_offsets[i] + sample),
+                _mm_loadu_ps(filter + i * 32 + sample)));
+            acc1 = _mm_add_ps(acc1, _mm_mul_ps(
+                _mm_loadu_ps(ring + ring_offsets[i + 1] + sample),
+                _mm_loadu_ps(filter + (i + 1) * 32 + sample)));
+        }
+        __m128 res = _mm_xor_ps(_mm_add_ps(acc0, acc1), neg_zero);
+        if (channel_stride == 1) {
+            _mm_storeu_ps(pcm_out + sample, res);
+        } else {
+            float tmp[4];
+            _mm_storeu_ps(tmp, res);
+            pcm_out[(sample + 0) * channel_stride] = tmp[0];
+            pcm_out[(sample + 1) * channel_stride] = tmp[1];
+            pcm_out[(sample + 2) * channel_stride] = tmp[2];
+            pcm_out[(sample + 3) * channel_stride] = tmp[3];
+        }
+    }
+#else
+    mpeg_layer3_scalar_synthesis_window(ring, filter, pcm_out, channel_stride);
+#endif
+}
 
 static inline void mpeg_layer3_sse2_imdct36(
     const float *restrict in,
     float       *restrict out)
 {
-#if MPEG_LAYER3_HAS_SSE2
     mpeg_layer3_scalar_imdct36(in, out);
-#else
-    mpeg_layer3_scalar_imdct36(in, out);
-#endif
 }
-
-/* ------------------------------------------------------------------ */
-/* 12-point IMDCT (SSE2)                                             */
-/* ------------------------------------------------------------------ */
 
 static inline void mpeg_layer3_sse2_imdct12(
     const float *restrict in,
     float       *restrict out)
 {
-#if MPEG_LAYER3_HAS_SSE2
     mpeg_layer3_scalar_imdct12(in, out);
-#else
-    mpeg_layer3_scalar_imdct12(in, out);
-#endif
 }
-
-/* ------------------------------------------------------------------ */
-/* |x|^(3/4) approximation (SSE2)                                    */
-/*                                                                    */
-/* Skalarer Äquivalent-Algorithmus:                                  */
-/*   Bit-Trick auf __m128i (manipuliert IEEE-754-Exponent direkt),   */
-/*   dann eine Newton-Raphson-Iteration mit _mm_rsqrt_ps.            */
-/* ------------------------------------------------------------------ */
 
 static inline void mpeg_layer3_sse2_pow34(
     const float *restrict in,
@@ -188,7 +136,8 @@ static inline void mpeg_layer3_sse2_pow34(
     for (; i < n; ++i) {
         float x  = in[i];
         float ax = x < 0.0f ? -x : x;
-        out[i]   = (x < 0.0f ? -1.0f : 1.0f) * powf(ax, 0.75f);
+        float r  = sqrtf(ax * sqrtf(ax));
+        out[i]   = x < 0.0f ? -r : r;
     }
 #else
     mpeg_layer3_scalar_pow34(in, out, n);

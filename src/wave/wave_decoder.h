@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <vector>
 
 namespace audio_io {
@@ -22,8 +23,8 @@ namespace wave {
 
 // RIFF chunk header
 struct RiffChunkHeader {
-    char chunkId[4];        // "RIFF"
-    uint32_t chunkSize;     // File size - 8
+    char chunkId[4];        // "RIFF" or "RF64"
+    uint32_t chunkSize;     // File size - 8 (or 0xFFFFFFFF for RF64)
     char format[4];         // "WAVE"
 };
 
@@ -70,15 +71,17 @@ public:
     WaveDecoder() = default;
     ~WaveDecoder() = default;
     
-    // Locate a RIFF chunk in an in-memory WAVE file.
+    // Locate a RIFF/RF64 chunk in an in-memory WAVE file.
     static bool findChunk(const uint8_t* fileData, size_t fileSize, 
                    const char* chunkId, size_t* offsetOut, size_t* sizeOut);
     
-    // Read entire WAV file
+    // Read entire WAV file or in-memory buffer (supports standard RIFF and RF64)
     Expected<AudioData, AudioError> decode(const std::filesystem::path& filePath);
+    Expected<AudioData, AudioError> decode(std::span<const uint8_t> fileData);
     
     // Read only format information (fast)
     Expected<AudioFormat, AudioError> readFormat(const std::filesystem::path& filePath);
+    Expected<AudioFormat, AudioError> readFormat(std::span<const uint8_t> fileData);
 
     // Convert a WAV data chunk into interleaved normalized float samples.
     Expected<std::vector<float>, AudioError> decodeSampleData(

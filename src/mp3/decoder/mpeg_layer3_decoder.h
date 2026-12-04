@@ -210,9 +210,9 @@ int mpeg_layer3_decoder_decode(
                                    &main_reader);
 
     for (int gr = 0; gr < n_granules; ++gr) {
-        float xr_ch[2][576] = {{0}};    /* frequency lines per channel */
+        float xr_ch[2][576];            /* frequency lines per channel */
         for (int ch = 0; ch < n_channels; ++ch) {
-            int ix[576] = {0};           /* Huffman-decoded integers    */
+            int ix[576];                /* Huffman-decoded integers    */
             int *scalefac = scalefac_values[gr][ch];
             size_t part2_start = mpeg_layer3_bit_reader_pos(&main_reader);
 
@@ -223,7 +223,7 @@ int mpeg_layer3_decoder_decode(
                 intensity_pos_invalid[gr][ch]);
 
             /* Step 5 */
-            mpeg_layer3_huffman_decode(&main_reader,
+            int nonzero_end = mpeg_layer3_huffman_decode_fast(&main_reader,
                 &dec->side_info, &dec->header, gr, ch, ix,
                 part2_start + (size_t)dec->side_info.gr[gr][ch].part2_3_length);
             size_t part2_3_end =
@@ -235,7 +235,7 @@ int mpeg_layer3_decoder_decode(
                 int nonzero = 0;
                 int max_abs = 0;
                 double quant_energy = 0.0;
-                for (int i = 0; i < 576; ++i) {
+                for (int i = 0; i < nonzero_end; ++i) {
                     if (ix[i] != 0) ++nonzero;
                     if (abs(ix[i]) > max_abs) max_abs = abs(ix[i]);
                     quant_energy += (double)ix[i] * (double)ix[i];
@@ -250,8 +250,8 @@ int mpeg_layer3_decoder_decode(
             }
 
             /* Step 6 */
-            mpeg_layer3_requantize(&dec->side_info, gr, ch,
-                ix, scalefac, &dec->header, xr_ch[ch]);
+            mpeg_layer3_requantize_limit(&dec->side_info, gr, ch,
+                ix, scalefac, &dec->header, xr_ch[ch], nonzero_end);
         }
 
         /* Steps 7-12 operate on both channels together */
@@ -273,20 +273,22 @@ int mpeg_layer3_decoder_decode(
             mpeg_layer3_antialias_apply(&dec->side_info, gr, ch, xr_ch[ch]);
 
             /* Step 10 + 11 */
-            float time_samples[32][18] = {{0}};
+            float time_samples[32][18];
             mpeg_layer3_imdct_and_windowing(
                 &dec->side_info, gr, ch, xr_ch[ch],
                 dec->overlap[ch], time_samples,
                 &dec->simd);
-            for (int probe_sb = 0; probe_sb < 32; ++probe_sb)
-                for (int probe_i = 0; probe_i < 18; ++probe_i)
-                    if (!isfinite(dec->overlap[ch][probe_sb][probe_i])) {
-                        fprintf(stderr, "overlap write failure gr=%d ch=%d sb=%d i=%d block=%d\n",
-                                gr, ch, probe_sb, probe_i,
-                                dec->side_info.gr[gr][ch].block_type);
-                        probe_sb = 32;
-                        break;
-                    }
+            if (dec->trace_file) {
+                for (int probe_sb = 0; probe_sb < 32; ++probe_sb)
+                    for (int probe_i = 0; probe_i < 18; ++probe_i)
+                        if (!isfinite(dec->overlap[ch][probe_sb][probe_i])) {
+                            fprintf(stderr, "overlap write failure gr=%d ch=%d sb=%d i=%d block=%d\n",
+                                    gr, ch, probe_sb, probe_i,
+                                    dec->side_info.gr[gr][ch].block_type);
+                            probe_sb = 32;
+                            break;
+                        }
+            }
             mpeg_layer3_frequency_invert(time_samples);
 
             /* Step 12 */

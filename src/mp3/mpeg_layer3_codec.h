@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace audio_io::mp3 {
@@ -41,6 +42,46 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Incremental chunked MP3 encoder for streaming output (AudioWriteStream).
+class Mp3StreamEncoder {
+public:
+    Mp3StreamEncoder();
+    ~Mp3StreamEncoder();
+
+    Mp3StreamEncoder(const Mp3StreamEncoder&) = delete;
+    Mp3StreamEncoder& operator=(const Mp3StreamEncoder&) = delete;
+    Mp3StreamEncoder(Mp3StreamEncoder&&) noexcept;
+    Mp3StreamEncoder& operator=(Mp3StreamEncoder&&) noexcept;
+
+    Expected<bool, AudioError> open(
+        int sampleRateHz,
+        int channelCount,
+        int bitrateKbps,
+        bool enableCrc = false,
+        Mp3RateControlMode rateMode = Mp3RateControlMode::ConstantBitrate,
+        int vbrQuality = 4);
+
+    // Reserve size in bytes for the leading Xing/Info+gapless frame (written as
+    // zeroed placeholder on stream open, then patched with buildXingFrame() on close).
+    size_t xingPlaceholderBytes() const;
+
+    Expected<std::vector<uint8_t>, AudioError> encodeChunk(
+        const float* pcmSamples,
+        size_t sampleFrameCount);
+
+    Expected<std::vector<uint8_t>, AudioError> flush();
+
+    // Build finalized Xing/Info+gapless header frame of size xingPlaceholderBytes()
+    // after flush() completes.
+    Expected<std::vector<uint8_t>, AudioError> buildXingFrame() const;
+
+    void reset();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 class Mp3Codec {
 public:
     Expected<std::vector<uint8_t>, AudioError> encode(
@@ -58,8 +99,14 @@ public:
     Expected<AudioData, AudioError> decode(
         const std::filesystem::path& filePath) const;
 
+    Expected<AudioData, AudioError> decode(
+        std::span<const uint8_t> bytes) const;
+
     Expected<AudioFormat, AudioError> readFormat(
         const std::filesystem::path& filePath) const;
+
+    Expected<AudioFormat, AudioError> readFormat(
+        std::span<const uint8_t> bytes) const;
 };
 
 } // namespace audio_io::mp3

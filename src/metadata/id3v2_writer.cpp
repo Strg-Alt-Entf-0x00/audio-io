@@ -141,6 +141,25 @@ void Id3v2Writer::writeCommentFrame(
     buf.insert(buf.end(), utf16Comment.begin(), utf16Comment.end());
 }
 
+void Id3v2Writer::writeApicFrame(
+    std::vector<uint8_t>& buf,
+    const std::string& mimeType,
+    const std::vector<uint8_t>& imageData) {
+    // Payload: encoding(1) + mime + NUL(1) + pictureType(1=Front Cover) + desc NUL(1) + imageData
+    const uint32_t contentSize = static_cast<uint32_t>(
+        1 + mimeType.size() + 1 + 1 + 1 + imageData.size());
+
+    buf.push_back('A'); buf.push_back('P'); buf.push_back('I'); buf.push_back('C');
+    writeUint32BE(buf, contentSize);
+    buf.push_back(0x00); buf.push_back(0x00);  // Flags
+    buf.push_back(0x00);                        // ISO-8859-1 encoding
+    buf.insert(buf.end(), mimeType.begin(), mimeType.end());
+    buf.push_back(0x00);                        // MIME NUL terminator
+    buf.push_back(0x03);                        // Picture type: Cover (front)
+    buf.push_back(0x00);                        // Empty description NUL terminator
+    buf.insert(buf.end(), imageData.begin(), imageData.end());
+}
+
 // ============================================================================
 // Public API
 // ============================================================================
@@ -151,11 +170,13 @@ Expected<std::vector<uint8_t>, std::string> Id3v2Writer::prependTag(
 {
     if (metadata.isEmpty()) return mp3;
 
-    if (!metadata.coverArtData.empty() ||
-        !metadata.coverArtMimeType.empty() ||
-        metadata.bwf.hasData) {
+    if (metadata.bwf.hasData) {
         return makeUnexpected(std::string(
-            "MP3 ID3v2 encoding does not support cover art or BWF metadata"));
+            "MP3 ID3v2 encoding does not support BWF metadata"));
+    }
+    if (metadata.coverArtData.empty() && !metadata.coverArtMimeType.empty()) {
+        return makeUnexpected(std::string(
+            "MP3 ID3v2 cover art MIME type requires non-empty image data"));
     }
 
     constexpr size_t maxTagSize = kMaxId3TagSize;
@@ -229,6 +250,24 @@ Expected<std::vector<uint8_t>, std::string> Id3v2Writer::prependTag(
         if (!appendTextFrame("TLEN", std::to_string(metadata.durationMs))) {
             return makeUnexpected(encodingError);
         }
+    }
+
+    if (!metadata.coverArtData.empty()) {
+        const std::string mimeType = metadata.coverArtMimeType.empty()
+            ? std::string("image/jpeg")
+            : metadata.coverArtMimeType;
+        for (unsigned char ch : mimeType) {
+            if (ch < 0x20 || ch > 0x7E) {
+                return makeUnexpected(std::string(
+                    "MP3 cover art MIME type must be printable ASCII"));
+            }
+        }
+        if (mimeType.size() > maxTagSize - 14 ||
+            !accountFrame(metadata.coverArtData.size(), 14 + mimeType.size())) {
+            return makeUnexpected(std::string(
+                "ID3v2 tag with cover art exceeds the supported size"));
+        }
+        writeApicFrame(frames, mimeType, metadata.coverArtData);
     }
 
     if (frames.empty()) return mp3;

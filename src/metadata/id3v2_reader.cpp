@@ -407,12 +407,7 @@ std::optional<AudioMetadata> Id3v2Reader::readFromFile(const std::filesystem::pa
     }
     
     const auto& fileData = *fileDataResult;
-    
-    // Read only first 64KB (enough for most ID3 tags)
-    constexpr size_t READ_SIZE = 65536;
-    size_t dataSize = (fileData.size() < READ_SIZE) ? fileData.size() : READ_SIZE;
-    
-    return readFromMemory(fileData.data(), dataSize);
+    return readFromMemory(fileData.data(), fileData.size());
 }
 
 } // namespace metadata

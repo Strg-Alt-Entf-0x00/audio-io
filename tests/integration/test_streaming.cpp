@@ -1885,13 +1885,30 @@ void test_mp3_id3v2_roundtrip(TestResults& results) {
         return;
     }
 
-    AudioMetadata unsupportedMetadata;
-    unsupportedMetadata.coverArtData.push_back(0);
-    unsupportedMetadata.coverArtMimeType = "image/jpeg";
+    AudioMetadata coverMetadata;
+    coverMetadata.coverArtData = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46};
+    coverMetadata.coverArtMimeType = "image/jpeg";
+    auto coverEncoded = writer.encodeMp3(
+        original.data(), frames, sampleRate, 1, 128, &coverMetadata);
+    if (!coverEncoded) {
+        results.fail(name, coverEncoded.error().message.c_str());
+        return;
+    }
+    auto coverDecodedMeta = reader.readMetadata(std::span<const uint8_t>{*coverEncoded});
+    if (!coverDecodedMeta ||
+        coverDecodedMeta->coverArtMimeType != coverMetadata.coverArtMimeType ||
+        coverDecodedMeta->coverArtData != coverMetadata.coverArtData) {
+        results.fail(name, "MP3 ID3v2 APIC cover art was not preserved");
+        return;
+    }
+
+    AudioMetadata unsupportedBwf;
+    unsupportedBwf.bwf.hasData = true;
+    unsupportedBwf.bwf.description = "Broadcast";
     auto unsupported = writer.encodeMp3(
-        original.data(), frames, sampleRate, 1, 128, &unsupportedMetadata);
+        original.data(), frames, sampleRate, 1, 128, &unsupportedBwf);
     if (unsupported) {
-        results.fail(name, "Unsupported MP3 cover art was silently ignored");
+        results.fail(name, "Unsupported MP3 BWF metadata was silently ignored");
         return;
     }
 
@@ -1931,10 +1948,6 @@ void test_audiostream_open_nonexistent(TestResults& results) {
 
 void test_writestream_wav(TestResults& results) {
     const char* name = "AudioWriteStream WAV Chunked Export";
-#ifndef _WIN32
-    results.skip(name, "AudioWriteStream is not implemented on this platform");
-    return;
-#endif
     const int sampleRate = 44100;
     const int channels = 2;
     const int totalFrames = sampleRate; // 1 second
@@ -2006,10 +2019,6 @@ void test_writestream_wav(TestResults& results) {
 
 void test_writestream_wav_validation(TestResults& results) {
     const char* name = "AudioWriteStream WAV validation";
-#ifndef _WIN32
-    results.skip(name, "AudioWriteStream is not implemented on this platform");
-    return;
-#endif
 
     const wchar_t* tmpFile = L"__test_writestream_validation.wav";
     deleteFile(tmpFile);

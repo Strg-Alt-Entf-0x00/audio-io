@@ -4,7 +4,7 @@
 //
 // Writes ID3v2.3 tags and prepends them to a raw MP3 byte stream.
 // Text values are UTF-8 at the API boundary and UTF-16 with BOM in ID3v2.3.
-// Supported frames: TIT2, TPE1, TALB, TCON, TYER, TRCK, TLEN, and COMM.
+// Supported frames: TIT2, TPE1, TALB, TCON, TYER, TRCK, TLEN, COMM, and APIC.
 
 #pragma once
 
@@ -36,6 +36,11 @@ private:
     static void writeCommentFrame(
         std::vector<uint8_t>& buf,
         const std::vector<uint8_t>& utf16Comment);
+
+    static void writeApicFrame(
+        std::vector<uint8_t>& buf,
+        const std::string& mimeType,
+        const std::vector<uint8_t>& imageData);
 
     // Encode a 32-bit size as a 4-byte synchsafe integer (ID3v2 spec)
     static void writeSynchsafeInt(std::vector<uint8_t>& buf, uint32_t value);

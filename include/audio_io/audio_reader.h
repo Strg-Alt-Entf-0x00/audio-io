@@ -9,6 +9,7 @@
 #include "expected.h"
 #include "export.h"
 #include <memory>
+#include <span>
 #include <vector>
 #include <string>
 #include <filesystem>
@@ -27,7 +28,7 @@ struct AUDIO_IO_API AudioData {
     AudioFormat format;
 };
 
-// Options for readFile() - controls on-the-fly format conversion.
+// Options for readFile() / readMemory() - controls on-the-fly format conversion.
 // All conversions happen inside audio-io; the caller always receives
 // clean, normalized float32 samples in the requested format.
 struct AUDIO_IO_API ReadOptions {
@@ -38,7 +39,8 @@ struct AUDIO_IO_API ReadOptions {
 
     // Target channel count after reading.
     // 0 = keep native channel count.
-    // Supported conversions: stereo->mono (average), mono->stereo (duplicate).
+    // Supported conversions: stereo->mono, mono->stereo, and ITU-R BS.775
+    // surround downmix (3.0/4.0/5.0/5.1/6.1/7.1 -> stereo or mono).
     int targetChannelCount = 0;
 };
 
@@ -54,10 +56,12 @@ public:
     AudioReader(AudioReader&&) noexcept = default;
     AudioReader& operator=(AudioReader&&) noexcept = default;
 
+    // Sniff container/codec format from magic bytes (RIFF/RF64 WAVE, fLaC, OggS, ID3/MP3).
+    static FileFormat detectFormat(std::span<const uint8_t> headerBytes);
+
     // Read entire audio file into memory.
+    // Format is detected from file magic bytes (with extension fallback).
     // Applies channel conversion and resampling if requested via opts.
-    // Returns audio data or error.
-    // Accepts: std::filesystem::path, std::string (UTF-8), const char* (UTF-8)
     Expected<AudioData, AudioError> readFile(const std::filesystem::path& filePath,
                                               const ReadOptions& opts = ReadOptions{});
     Expected<AudioData, AudioError> readFile(const std::string& utf8Path,
@@ -69,6 +73,10 @@ public:
         return readFile(std::filesystem::path{utf8Path}, opts);
     }
 
+    // Decode audio directly from an in-memory buffer (WAV/RF64, MP3, FLAC, Ogg-FLAC).
+    Expected<AudioData, AudioError> readMemory(std::span<const uint8_t> data,
+                                                const ReadOptions& opts = ReadOptions{});
+
     // Get audio format without loading samples (fast metadata read)
     Expected<AudioFormat, AudioError> readFormat(const std::filesystem::path& filePath);
     Expected<AudioFormat, AudioError> readFormat(const std::string& utf8Path) {
@@ -77,8 +85,9 @@ public:
     Expected<AudioFormat, AudioError> readFormat(const char* utf8Path) {
         return readFormat(std::filesystem::path{utf8Path});
     }
+    Expected<AudioFormat, AudioError> readFormat(std::span<const uint8_t> data);
 
-    // Read common metadata tags (ID3v2 for MP3, RIFF INFO for WAV, Vorbis
+    // Read common metadata tags (ID3v2 for MP3, RIFF INFO/BWF for WAV, Vorbis
     // comments and PICTURE data for FLAC).
     Expected<AudioMetadata, AudioError> readMetadata(const std::filesystem::path& filePath);
     Expected<AudioMetadata, AudioError> readMetadata(const std::string& utf8Path) {
@@ -87,6 +96,7 @@ public:
     Expected<AudioMetadata, AudioError> readMetadata(const char* utf8Path) {
         return readMetadata(std::filesystem::path{utf8Path});
     }
+    Expected<AudioMetadata, AudioError> readMetadata(std::span<const uint8_t> data);
 
     // Windows compatibility: wchar_t* overloads (optional, for legacy code)
 #ifdef _WIN32
@@ -113,7 +123,7 @@ public:
 #endif
 
 private:
-    // Format detection
+    // Format detection (magic bytes first, extension fallback)
     FileFormat detectFileFormat(const std::filesystem::path& filePath);
 
     // Format-specific readers (return native format, no conversion)

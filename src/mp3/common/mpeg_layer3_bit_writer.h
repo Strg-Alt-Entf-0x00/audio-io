@@ -73,13 +73,23 @@ static inline void mpeg_layer3_bit_writer_write(
     int                     n)
 {
     assert(n >= 1 && n <= 32);
-    for (int i = n - 1; i >= 0; --i) {
+    if (n < 32) value &= (1u << n) - 1u;
+    int rem = n;
+    while (rem > 0) {
         if (w->byte >= w->cap) { w->overflow = 1; return; }
-        if ((value >> i) & 1u)
-            w->buf[w->byte] |= (uint8_t)(1u << w->bit);
-        /* bit was already zeroed by memset in init */
-        if (w->bit == 0) { w->bit = 7; ++w->byte; }
-        else             { --w->bit; }
+        int avail = w->bit + 1;
+        if (rem >= avail) {
+            int shift = rem - avail;
+            w->buf[w->byte] |= (uint8_t)(value >> shift);
+            rem -= avail;
+            if (rem > 0) value &= (1u << rem) - 1u;
+            w->bit = 7;
+            ++w->byte;
+        } else {
+            w->buf[w->byte] |= (uint8_t)(value << (avail - rem));
+            w->bit -= rem;
+            rem = 0;
+        }
     }
 }
 

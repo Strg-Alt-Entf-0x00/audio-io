@@ -271,11 +271,12 @@ public:
     AudioWriteStream(AudioWriteStream&&) noexcept;
     AudioWriteStream& operator=(AudioWriteStream&&) noexcept;
     
-    // Open a new streaming session
-    // format: Must be Wav or Mp3
+    // Open a new cross-platform streaming session
+    // format: Wave, Mp3, or Flac
     // bitDepth_or_bitrate:
-    //   - For WAV: 16, 24, or 32
+    //   - For WAV: 16, 24, or 32 (IEEE float)
     //   - For MP3: Target bitrate in kbps (e.g. 128, 192, 256, 320)
+    //   - For FLAC: Bit depth 4-32 (e.g. 16 or 24)
     // Non-empty metadata is not supported by AudioWriteStream; use writeFile().
     Expected<bool, AudioError> open(
         const std::filesystem::path& filePath,

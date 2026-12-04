@@ -46,50 +46,63 @@ static bool chunkIdEquals(const char* id1, const char* id2) {
 
 bool RiffMetadataReader::parseRiffHeader(const uint8_t* data, size_t dataSize, size_t& offset) {
     if (!data || dataSize < 12) {
-        return false;  // Too small for RIFF header
+        return false;  // Too small for RIFF/RF64 header
     }
-    
-    // Check RIFF signature
-    if (!chunkIdEquals(reinterpret_cast<const char*>(data), "RIFF")) {
+
+    // Check RIFF or RF64 signature
+    if (!chunkIdEquals(reinterpret_cast<const char*>(data), "RIFF") &&
+        !chunkIdEquals(reinterpret_cast<const char*>(data), "RF64")) {
         return false;
     }
-    
-    // Read file size (unused here)
-    // uint32_t fileSize = readUInt32LE(data + 4);
-    
+
     // Check WAVE format
     if (!chunkIdEquals(reinterpret_cast<const char*>(data + 8), "WAVE")) {
         return false;
     }
-    
-    offset = 12;  // Start after RIFF header
+
+    offset = 12;  // Start after RIFF/RF64 header
     return true;
 }
 
 bool RiffMetadataReader::findChunk(const uint8_t* data, size_t dataSize, 
                                    const char* chunkId, size_t& chunkOffset, uint32_t& chunkSize) {
     if (!data || !chunkId || dataSize < 12) return false;
-    size_t offset = 12;  // Start after RIFF header
-    
+    const bool isRf64 = chunkIdEquals(reinterpret_cast<const char*>(data), "RF64");
+    bool hasDs64 = false;
+    uint64_t ds64DataSize = 0;
+    size_t offset = 12;  // Start after RIFF/RF64 header
+
     while (offset <= dataSize && dataSize - offset >= 8) {
         ChunkHeader header;
         std::memcpy(header.id, data + offset, 4);
         header.size = readUInt32LE(data + offset + 4);
-        
+        const size_t chunkDataOffset = offset + 8;
+
+        uint64_t effectiveSize = header.size;
+        if (isRf64 && !hasDs64 && chunkIdEquals(header.id, "ds64") &&
+            header.size >= 28 && header.size <= dataSize - chunkDataOffset) {
+            hasDs64 = true;
+            ds64DataSize = static_cast<uint64_t>(readUInt32LE(data + chunkDataOffset + 8)) |
+                (static_cast<uint64_t>(readUInt32LE(data + chunkDataOffset + 12)) << 32);
+        } else if (isRf64 && hasDs64 && header.size == 0xFFFFFFFFu &&
+                   chunkIdEquals(header.id, "data")) {
+            effectiveSize = ds64DataSize;
+        }
+
         if (chunkIdEquals(header.id, chunkId)) {
-            chunkOffset = offset + 8;
-            chunkSize = header.size;
+            if (effectiveSize > 0xFFFFFFFFu) return false;
+            chunkOffset = chunkDataOffset;
+            chunkSize = static_cast<uint32_t>(effectiveSize);
             return true;
         }
-        
-        const size_t chunkDataOffset = offset + 8;
-        if (header.size > dataSize - chunkDataOffset) return false;
-        const size_t chunkEnd = chunkDataOffset + header.size;
-        const size_t padding = header.size & 1u;
+
+        if (effectiveSize > dataSize - chunkDataOffset) return false;
+        const size_t chunkEnd = chunkDataOffset + static_cast<size_t>(effectiveSize);
+        const size_t padding = static_cast<size_t>(effectiveSize & 1u);
         if (padding > dataSize - chunkEnd) return false;
         offset = chunkEnd + padding;
     }
-    
+
     return false;
 }
 

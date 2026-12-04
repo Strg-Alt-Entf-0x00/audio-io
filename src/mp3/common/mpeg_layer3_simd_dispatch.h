@@ -41,6 +41,20 @@ typedef void (*mpeg_layer3_synthesis_head_fn)(
     const float *restrict in,
     float       *restrict out);
 
+typedef void (*mpeg_layer3_synthesis_window_fn)(
+    const float *restrict ring,
+    const float *restrict filter,
+    float       *restrict pcm_out,
+    int                   channel_stride);
+
+typedef void (*mpeg_layer3_synthesis_filter_18_fn)(
+    const float  time_samples[32][18],
+    float       *restrict synth_buf,
+    int         *restrict synth_pos,
+    const float *restrict filter,
+    float       *restrict pcm_out,
+    int                   channel_stride);
+
 /*
  * 36-point IMDCT kernel (long block):
  *   in[18] → out[36]
@@ -85,6 +99,8 @@ typedef struct {
     mpeg_layer3_filterbank_fn analysis_filterbank;
     mpeg_layer3_filterbank_fn synthesis_filterbank;
     mpeg_layer3_synthesis_head_fn synthesis_head;
+    mpeg_layer3_synthesis_window_fn synthesis_window;
+    mpeg_layer3_synthesis_filter_18_fn synthesis_filter_18;
     mpeg_layer3_imdct36_fn    imdct36;
     mpeg_layer3_imdct12_fn    imdct12;
     mpeg_layer3_pow34_fn      pow34;
@@ -206,15 +222,23 @@ static inline void mpeg_layer3_simd_table_init(
             t->analysis_filterbank  = mpeg_layer3_avx2_analysis_filterbank;
             t->synthesis_filterbank = mpeg_layer3_scalar_synthesis_filterbank;
             t->synthesis_head       = mpeg_layer3_avx2_synthesis_head;
-            t->imdct36              = mpeg_layer3_scalar_imdct36;
+            t->synthesis_window     = mpeg_layer3_avx2_synthesis_window;
+#if MPEG_LAYER3_HAS_AVX2_FMA
+            t->synthesis_filter_18  = mpeg_layer3_avx2_synthesis_filter_18;
+#else
+            t->synthesis_filter_18  = NULL;
+#endif
+            t->imdct36              = mpeg_layer3_avx2_imdct36;
             t->imdct12              = mpeg_layer3_scalar_imdct12;
-            t->pow34                = mpeg_layer3_scalar_pow34;
+            t->pow34                = mpeg_layer3_avx2_pow34;
             t->quantization_error  = mpeg_layer3_avx2_quantization_error;
             break;
         case MPEG_LAYER3_SIMD_SSE2:
             t->analysis_filterbank  = mpeg_layer3_sse2_analysis_filterbank;
             t->synthesis_filterbank = mpeg_layer3_scalar_synthesis_filterbank;
             t->synthesis_head       = mpeg_layer3_sse2_synthesis_head;
+            t->synthesis_window     = mpeg_layer3_sse2_synthesis_window;
+            t->synthesis_filter_18  = NULL;
             t->imdct36              = mpeg_layer3_scalar_imdct36;
             t->imdct12              = mpeg_layer3_scalar_imdct12;
             t->pow34                = mpeg_layer3_sse2_pow34;
@@ -224,6 +248,8 @@ static inline void mpeg_layer3_simd_table_init(
             t->analysis_filterbank  = mpeg_layer3_scalar_analysis_filterbank;
             t->synthesis_filterbank = mpeg_layer3_scalar_synthesis_filterbank;
             t->synthesis_head       = mpeg_layer3_scalar_synthesis_head;
+            t->synthesis_window     = mpeg_layer3_scalar_synthesis_window;
+            t->synthesis_filter_18  = NULL;
             t->imdct36              = mpeg_layer3_scalar_imdct36;
             t->imdct12              = mpeg_layer3_scalar_imdct12;
             t->pow34                = mpeg_layer3_scalar_pow34;

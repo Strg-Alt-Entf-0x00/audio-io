@@ -88,9 +88,17 @@ struct mpeg_layer3_encoder {
     /* ---- Transient detector state ---- */
     float   transient_prev_energy[2][8]; /* prior sub-window energies */
     int     transient_block_state[2];    /* previous granule block type */
+    int     prev_late_transient;         /* 1 if prior granule had attack in late half */
 
     /* ---- Bit reservoir ---- */
     int     reservoir_bits;  /* bits currently in reservoir */
+    int     res_avail_bytes;
+    int     res_slot_count;
+#define MPEG_LAYER3_RES_MAX_SLOTS 64
+    struct {
+        uint8_t *slot_ptr;
+        int      slot_bytes;
+    } res_slots[MPEG_LAYER3_RES_MAX_SLOTS];
     int     padding_remainder;
     int     padding_bitrate_kbps;
     int64_t abr_credit_bits;
@@ -118,8 +126,9 @@ struct mpeg_layer3_encoder {
     float   mdct_out[2][2][576]; /* [gr][ch][freq_line] */
     int     ix[2][2][576];       /* [gr][ch]: quantized */
     int     scalefac[2][2][57];  /* long bands + 12 short bands x 3 windows */
-    float   xmin[2][2][39];      /* [gr][ch][sfb]: heuristic thresholds */
+    float   xmin[2][2][39];      /* [gr][ch][sfb]: calibrated masking thresholds */
     mpeg_layer3_block_type block_type[2][2]; /* [gr][ch] */
+    int     frame_ms_stereo;     /* 1 if current frame uses M/S stereo, 0 for L/R */
 
     /* ---- Frame output scratch ---- */
     uint8_t frame_buf[MPEG_LAYER3_FRAME_BUFFER_BYTES];
@@ -404,83 +413,218 @@ static inline size_t mpeg_layer3_enc_encode_frame(
 {
     int n_ch = enc->cfg.channels;
     int n_gr = (enc->cfg.sample_rate >= 32000) ? 2 : 1;
-    double analysis_start = mpeg_layer3_trace_now();
+    const int tracing = enc->trace_file != NULL;
+    double analysis_start = tracing ? mpeg_layer3_trace_now() : 0.0;
     /* MPEG-1 = 2 granules (44.1/48/32 kHz), MPEG-2/2.5 = 1 granule */
 
-    /* ---- Per-granule analysis and block selection ---- */
+    const int samples_per_frame = (enc->cfg.sample_rate >= 32000)
+        ? MPEG_LAYER3_SAMPLES_PER_FRAME : MPEG_LAYER3_SAMPLES_PER_GRANULE;
+    const int sfb_idx = mpeg_layer3_sfb_index(enc->cfg.sample_rate);
+
+    /* ---- Per-granule analysis, block selection, MDCT (L/R), and psychoacoustics ---- */
     for (int gr = 0; gr < n_gr; ++gr) {
+        const int gr_read = enc->pcm_read + gr * MPEG_LAYER3_SAMPLES_PER_GRANULE;
+
         for (int ch = 0; ch < n_ch; ++ch) {
             /* Analysis filterbank: 32 subband samples with hybrid inversion. */
             mpeg_layer3_analysis_filter_step(
-                enc->pcm_buf[ch], enc->pcm_read + gr * MPEG_LAYER3_SAMPLES_PER_GRANULE,
+                enc->pcm_buf[ch], gr_read,
                 enc->analysis_buf[ch], &enc->analysis_offset[ch],
                 &enc->subband[gr][ch][0][0], &enc->simd,
                 MPEG_LAYER3_PCM_BUFFER_SAMPLES);
-
         }
 
         /* Share the block-switch decision across channels to keep stereo
-         * granules aligned. */
-        int transient = 0;
+         * granules aligned. Detect early (bit 0: 0..143), mid (bit 1: 144..359),
+         * and late (bit 2: 360..575) attacks. */
+        int trans_flags = 0;
         for (int ch = 0; ch < n_ch; ++ch) {
-            if (mpeg_layer3_transient_detect(
-                    enc->pcm_buf[ch],
-                    enc->pcm_read + gr * MPEG_LAYER3_SAMPLES_PER_GRANULE,
-                    enc->transient_prev_energy[ch]) == MPEG_LAYER3_BLOCK_SHORT)
-                transient = 1;
+            trans_flags |= mpeg_layer3_transient_detect_flags(
+                enc->pcm_buf[ch], gr_read, enc->transient_prev_energy[ch]);
         }
-        /* Pre-arm START when the following granule contains an attack. */
-        int next_transient = 0;
+        int transient = (trans_flags != 0);
+        /* Only pre-arm START from next granule if next granule has an EARLY
+         * attack (samples 0..143) which reaches in36[24..29] of next gr!
+         * Mid/late attacks in next gr land in gr+2, so next gr itself will
+         * cleanly become START (win_start[30..35]=0) and gr+2 will be SHORT! */
+        int next_early_transient = 0;
         if (gr + 1 < n_gr) {
             for (int ch = 0; ch < n_ch; ++ch) {
-                if (mpeg_layer3_transient_peek(
+                if (mpeg_layer3_transient_peek_flags(
                         enc->pcm_buf[ch],
                         enc->pcm_read +
                             (gr + 1) * MPEG_LAYER3_SAMPLES_PER_GRANULE,
-                        enc->transient_prev_energy[ch]))
-                    next_transient = 1;
+                        enc->transient_prev_energy[ch]) & 1)
+                    next_early_transient = 1;
+            }
+        } else if (enc->pcm_avail >=
+                   samples_per_frame + MPEG_LAYER3_SAMPLES_PER_GRANULE) {
+            for (int ch = 0; ch < n_ch; ++ch) {
+                if (mpeg_layer3_transient_peek_flags(
+                        enc->pcm_buf[ch],
+                        enc->pcm_read + samples_per_frame,
+                        enc->transient_prev_energy[ch]) & 1)
+                    next_early_transient = 1;
             }
         }
+        /* Compute current granule subband energy (already polyphase-filtered) */
+        double cur_sb_energy = 0.0;
+        for (int ch = 0; ch < n_ch; ++ch) {
+            const float *sb = &enc->subband[gr][ch][0][0];
+            for (int k = 0; k < 18 * 32; ++k)
+                cur_sb_energy += (double)sb[k] * (double)sb[k];
+        }
+
+        /* Because the 512-tap polyphase filterbank delays attacks by ~240
+         * samples, a mid/late transient (w >= 2) in the previous granule
+         * lands inside THIS granule's MDCT window (and late w >= 5 reaches
+         * the following granule too). For early attacks (bit 0), only hold
+         * SHORT into gr+1 when the delayed attack body actually continues
+         * into this granule's subband energy (prevents spurious extra SHORT
+         * blocks on isolated impulses followed by silence). */
         mpeg_layer3_block_type previous =
             (mpeg_layer3_block_type)enc->transient_block_state[0];
+        int hold_short = 0;
+        if (previous == MPEG_LAYER3_BLOCK_SHORT) {
+            if (enc->prev_late_transient > 0) {
+                hold_short = 1;
+            } else if (enc->prev_late_transient < 0 && cur_sb_energy > 1e-4) {
+                hold_short = 1;
+            }
+        }
         mpeg_layer3_block_type block_type =
             mpeg_layer3_transient_select_block_type(
-                previous, transient || next_transient);
+                previous, transient || next_early_transient || hold_short);
+        int next_hold = (enc->prev_late_transient > 0) ? (enc->prev_late_transient - 1) : 0;
+        if (trans_flags & 4) {
+            /* Late attack (360..575): needs SHORT in gr+1 AND gr+2 */
+            if (next_hold < 2) next_hold = 2;
+        } else if (trans_flags & 2) {
+            /* Mid attack (144..359): needs SHORT in gr+1 */
+            if (next_hold < 1) next_hold = 1;
+        } else if ((trans_flags & 1) && next_hold == 0) {
+            /* Early attack (0..143): conditionally hold SHORT in gr+1 if
+             * significant delayed attack energy arrives in gr+1's subbands. */
+            next_hold = -1;
+        }
+        enc->prev_late_transient = next_hold;
         for (int ch = 0; ch < n_ch; ++ch) {
             enc->block_type[gr][ch] = block_type;
             enc->transient_block_state[ch] = (int)block_type;
         }
 
-        /* Stereo mode selection needs both channels. */
-        if (n_ch == 2) {
-            mpeg_layer3_stereo_mode_select_slices(
-                enc->subband[gr][0], enc->subband[gr][1],
-                &enc->cfg);
-        }
-
+        /* Compute Forward MDCT in L/R domain first (linear transform -> keeps
+         * mdct_overlap artifact-free across per-frame M/S <-> L/R switches). */
         for (int ch = 0; ch < n_ch; ++ch) {
-            /* Forward MDCT. */
             mpeg_layer3_mdct_forward_compute(
-                enc->subband[gr][ch],
+                (const float (*)[32])enc->subband[gr][ch],
                 enc->mdct_overlap[ch],
                 enc->block_type[gr][ch],
                 enc->mdct_out[gr][ch],
                 &enc->simd);
 
-            /* Psychoacoustic thresholds for the quantizer. */
-            mpeg_layer3_psychoacoustic_compute(
+            /* Psychoacoustic thresholds in L/R domain (both long & short). */
+            mpeg_layer3_psychoacoustic_compute_ex(
                 enc->pcm_buf[ch],
-                enc->pcm_read + gr * MPEG_LAYER3_SAMPLES_PER_GRANULE,
+                gr_read,
+                enc->mdct_out[gr][ch],
+                enc->block_type[gr][ch],
                 enc->cfg.sample_rate,
-                enc->psy_prev_phase[ch],
-                enc->psy_prev_amp[ch],
                 enc->xmin[gr][ch]);
         }
     }
+
+    /* ---- Dynamic Per-Frame M/S vs L/R Joint-Stereo Selection ---- */
+    enc->frame_ms_stereo = 0;
+    if (n_ch == 2 &&
+        enc->cfg.channel_mode_hint == MPEG_LAYER3_CHANNEL_JOINT_STEREO) {
+        static const float INV_SQRT2 = 0.70710678118654752440f;
+        double cost_lr = 0.0;
+        double cost_ms = 0.0;
+        double tot_energy = 0.0;
+        const uint16_t *sfb_l = mpeg_layer3_sfb_long[sfb_idx >= 0 ? sfb_idx : 0];
+
+        for (int gr = 0; gr < n_gr; ++gr) {
+            const float *xl = enc->mdct_out[gr][0];
+            const float *xr = enc->mdct_out[gr][1];
+            const float *tl = enc->xmin[gr][0];
+            const float *tr = enc->xmin[gr][1];
+
+            if (enc->block_type[gr][0] != MPEG_LAYER3_BLOCK_SHORT) {
+                for (int sfb = 0; sfb < 21; ++sfb) {
+                    int s0 = sfb_l[sfb];
+                    int s1 = sfb_l[sfb + 1];
+                    double el = 0.0, er = 0.0, em = 0.0, es = 0.0;
+                    for (int i = s0; i < s1; ++i) {
+                        double l = xl[i], r = xr[i];
+                        double m = (l + r) * (double)INV_SQRT2;
+                        double s = (l - r) * (double)INV_SQRT2;
+                        el += l * l; er += r * r;
+                        em += m * m; es += s * s;
+                    }
+                    tot_energy += el + er;
+                    double tmin = (tl[sfb] < tr[sfb]) ? (double)tl[sfb] : (double)tr[sfb];
+                    double bw = (double)(s1 - s0);
+                    cost_lr += bw * (log2(1.0 + el / (double)tl[sfb]) +
+                                     log2(1.0 + er / (double)tr[sfb]));
+                    cost_ms += bw * (log2(1.0 + em / tmin) +
+                                     log2(1.0 + es / tmin));
+                }
+            } else {
+                const uint16_t *sfb_s = mpeg_layer3_sfb_short[sfb_idx >= 0 ? sfb_idx : 0];
+                for (int sfb = 0; sfb < 12; ++sfb) {
+                    int bs = sfb_s[sfb];
+                    int bw = sfb_s[sfb + 1] - bs;
+                    for (int w = 0; w < 3; ++w) {
+                        double el = 0.0, er = 0.0, em = 0.0, es = 0.0;
+                        for (int k = 0; k < bw; ++k) {
+                            int line = bs + k;
+                            int idx = (line / 6) * 18 + w * 6 + (line % 6);
+                            double l = xl[idx], r = xr[idx];
+                            double m = (l + r) * (double)INV_SQRT2;
+                            double s = (l - r) * (double)INV_SQRT2;
+                            el += l * l; er += r * r;
+                            em += m * m; es += s * s;
+                        }
+                        tot_energy += el + er;
+                        int b_idx = sfb * 3 + w;
+                        double t_l = tl[b_idx] > 1e-12f ? (double)tl[b_idx] : 1e-12;
+                        double t_r = tr[b_idx] > 1e-12f ? (double)tr[b_idx] : 1e-12;
+                        double tmin = (t_l < t_r) ? t_l : t_r;
+                        cost_lr += (double)bw * (log2(1.0 + el / t_l) +
+                                                 log2(1.0 + er / t_r));
+                        cost_ms += (double)bw * (log2(1.0 + em / tmin) +
+                                                 log2(1.0 + es / tmin));
+                    }
+                }
+            }
+        }
+
+        /* Default to M/S on silence or whenever M/S perceptual cost <= L/R cost */
+        int use_ms = (tot_energy < 1e-10) || (cost_ms <= cost_lr * 1.005);
+        enc->frame_ms_stereo = use_ms;
+
+        if (use_ms) {
+            for (int gr = 0; gr < n_gr; ++gr) {
+                float *ml = enc->mdct_out[gr][0];
+                float *mr = enc->mdct_out[gr][1];
+                for (int i = 0; i < 576; ++i) {
+                    float l = ml[i], r = mr[i];
+                    ml[i] = (l + r) * INV_SQRT2;
+                    mr[i] = (l - r) * INV_SQRT2;
+                }
+                mpeg_layer3_psychoacoustic_couple_ms(
+                    enc->xmin[gr][0], enc->xmin[gr][1],
+                    mr, enc->cfg.sample_rate,
+                    enc->block_type[gr][0] == MPEG_LAYER3_BLOCK_SHORT);
+            }
+        }
+    }
+
     double analysis_seconds =
-        mpeg_layer3_trace_now() - analysis_start;
+        tracing ? (mpeg_layer3_trace_now() - analysis_start) : 0.0;
     /* ---- Step 6: Quantization (both granules) ---- */
-    double quant_start = mpeg_layer3_trace_now();
+    double quant_start = tracing ? mpeg_layer3_trace_now() : 0.0;
     if (enc->cfg.rate_mode == MPEG_LAYER3_RATE_MODE_ABR &&
         !mpeg_layer3_abr_prepare_frame(enc)) {
         return (size_t)-1;
@@ -495,29 +639,29 @@ static inline size_t mpeg_layer3_enc_encode_frame(
         enc->abr_main_data_budget_bits, enc->cfg.enable_crc,
         enc->cfg.rate_mode, enc->cfg.vbr_quality,
         enc->pow43_table,
-        enc->simd.quantization_error,
+        &enc->simd,
         (int (*)[2][576])enc->ix,
         (int (*)[2][57])enc->scalefac,
         &quant);
     double quant_seconds =
-        mpeg_layer3_trace_now() - quant_start;
+        tracing ? (mpeg_layer3_trace_now() - quant_start) : 0.0;
 
     /* ---- Step 7-9: Huffman + reservoir + bitstream ---- */
-    double pack_start = mpeg_layer3_trace_now();
+    double pack_start = tracing ? mpeg_layer3_trace_now() : 0.0;
     size_t written = mpeg_layer3_bitstream_pack(
         enc, out, out_cap, &quant, n_gr, n_ch);
     if (written == (size_t)-1)
         return (size_t)-1;
     double pack_seconds =
-        mpeg_layer3_trace_now() - pack_start;
+        tracing ? (mpeg_layer3_trace_now() - pack_start) : 0.0;
 
-    mpeg_layer3_encoder_trace_frame(
-        enc, &quant, n_gr, n_ch, written,
-        analysis_seconds, quant_seconds, pack_seconds);
+    if (tracing) {
+        mpeg_layer3_encoder_trace_frame(
+            enc, &quant, n_gr, n_ch, written,
+            analysis_seconds, quant_seconds, pack_seconds);
+    }
 
     /* Advance PCM read pointer */
-    int samples_per_frame = (enc->cfg.sample_rate >= 32000)
-        ? MPEG_LAYER3_SAMPLES_PER_FRAME : MPEG_LAYER3_SAMPLES_PER_GRANULE;
     enc->pcm_read = (enc->pcm_read + samples_per_frame)
                     % MPEG_LAYER3_PCM_BUFFER_SAMPLES;
     enc->pcm_avail -= samples_per_frame;
@@ -549,10 +693,17 @@ size_t mpeg_layer3_encoder_encode(
     int     n_ch     = enc->cfg.channels;
     int     samples_per_frame = (enc->cfg.sample_rate >= 32000)
         ? MPEG_LAYER3_SAMPLES_PER_FRAME : MPEG_LAYER3_SAMPLES_PER_GRANULE;
+    int     lookahead_avail = samples_per_frame + MPEG_LAYER3_SAMPLES_PER_GRANULE;
     size_t  written  = 0;
     size_t  in_pos   = 0;
 
-    /* Buffer incoming PCM */
+    /* Reset transient reservoir pointers at each encode() output buffer boundary */
+    enc->res_slot_count  = 0;
+    enc->res_avail_bytes = 0;
+    enc->reservoir_bits  = 0;
+
+    /* Buffer incoming PCM; keep 1 granule of lookahead while more samples exist
+     * in this call so cross-frame transients arm START blocks on time. */
     while (in_pos < n_samples) {
         int w = enc->pcm_write;
         enc->pcm_buf[0][w] = pcm[in_pos * n_ch];
@@ -566,15 +717,24 @@ size_t mpeg_layer3_encoder_encode(
         ++in_pos;
         ++enc->total_input_samples;
 
-        /* MPEG-1 frames hold 1152 samples; MPEG-2/2.5 hold 576. */
-        if (enc->pcm_avail >= samples_per_frame) {
+        if (enc->pcm_avail >= lookahead_avail) {
             if (written + MPEG_LAYER3_FRAME_BUFFER_BYTES > out_cap)
-                return (size_t)-1;   /* MPEG_LAYER3_ERR_OVERFLOW */
+                return (size_t)-1;
             size_t w2 = mpeg_layer3_enc_encode_frame(
                 enc, out + written, out_cap - written);
             if (w2 == (size_t)-1) return (size_t)-1;
             written += w2;
         }
+    }
+
+    /* Drain any complete frame remaining at the end of this encode() call */
+    while (enc->pcm_avail >= samples_per_frame) {
+        if (written + MPEG_LAYER3_FRAME_BUFFER_BYTES > out_cap)
+            return (size_t)-1;
+        size_t w2 = mpeg_layer3_enc_encode_frame(
+            enc, out + written, out_cap - written);
+        if (w2 == (size_t)-1) return (size_t)-1;
+        written += w2;
     }
     return written;
 }
@@ -656,6 +816,11 @@ size_t mpeg_layer3_encoder_flush(
                  enc->cfg.sample_rate + 1);
     if (frames_to_write > (uint64_t)(out_cap / maximum_frame_bytes))
         return (size_t)-1;
+
+    /* Reset transient reservoir pointers for the flush() output buffer */
+    enc->res_slot_count  = 0;
+    enc->res_avail_bytes = 0;
+    enc->reservoir_bits  = 0;
 
     while ((uint64_t)enc->total_frames < required_frames) {
         while (enc->pcm_avail < samples_per_frame) {

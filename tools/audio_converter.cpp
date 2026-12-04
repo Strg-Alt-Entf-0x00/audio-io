@@ -1,6 +1,8 @@
 #include <audio_io/audio_reader.h>
 #include <audio_io/audio_writer.h>
 
+#include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <filesystem>
 #include <iostream>
@@ -14,15 +16,20 @@ void printUsage() {
     std::cout
         << "audio-io-cli - Convert between supported audio formats\n\n"
         << "Usage:\n"
-        << "  audio-io-cli convert <input> <output> [--quality <value>] [--overwrite]\n"
+        << "  audio-io-cli convert <input> <output> [options]\n"
         << "  audio-io-cli --help\n\n"
+        << "Options:\n"
+        << "  --quality <value>      MP3 CBR bitrate (kbps), WAV bit depth (16/24/32),\n"
+        << "                         or FLAC bit depth (4-32)\n"
+        << "  --vbr <0-9>            Encode MP3 in VBR mode (0=highest, 9=smallest)\n"
+        << "  --flac-level <0-8>     FLAC compression level (0=fastest, 5=default, 8=best)\n"
+        << "  --rate <Hz>            Resample output to target sample rate\n"
+        << "  --channels <1|2>       Convert channels (stereo<->mono or surround downmix)\n"
+        << "  --overwrite            Overwrite output file if it already exists\n\n"
         << "Formats are selected from file extensions:\n"
         << "  WAV: .wav, .wave\n"
         << "  MP3: .mp3\n"
-        << "  FLAC: .flac (native), .oga or .ogg (Ogg-FLAC)\n\n"
-        << "Quality is output-specific: MP3 bitrate in kbit/s, WAV bit depth\n"
-        << "(16, 24, 32-bit float), or FLAC bit depth (4-32).\n"
-        << "Without --quality, format-specific library defaults are used.\n";
+        << "  FLAC: .flac (native), .oga or .ogg (Ogg-FLAC)\n";
 }
 
 bool samePath(const std::filesystem::path& left,
@@ -40,18 +47,36 @@ bool samePath(const std::filesystem::path& left,
     return !error && absoluteLeft == absoluteRight;
 }
 
+std::string lowercaseExt(const std::filesystem::path& path) {
+    std::string ext = path.extension().string();
+    if (!ext.empty() && ext[0] == '.') ext.erase(ext.begin());
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ext;
+}
+
+struct ConvertOptions {
+    bool hasQuality = false;
+    int quality = 0;
+    bool hasVbr = false;
+    int vbrQuality = 4;
+    bool hasFlacLevel = false;
+    int flacLevel = audio_io::flac::kFlacDefaultCompressionLevel;
+    int targetRate = 0;
+    int targetChannels = 0;
+    bool overwrite = false;
+};
+
 int convertFile(const std::filesystem::path& inputPath,
                 const std::filesystem::path& outputPath,
-                bool hasQuality,
-                int quality,
-                bool overwrite) {
+                const ConvertOptions& opts) {
     if (samePath(inputPath, outputPath)) {
         std::cerr << "Input and output refer to the same file.\n";
         return 2;
     }
 
     std::error_code error;
-    if (!overwrite && std::filesystem::exists(outputPath, error)) {
+    if (!opts.overwrite && std::filesystem::exists(outputPath, error)) {
         std::cerr << "Output file already exists. Use --overwrite to replace it.\n";
         return 2;
     }
@@ -61,7 +86,10 @@ int convertFile(const std::filesystem::path& inputPath,
     }
 
     audio_io::AudioReader reader;
-    auto audio = reader.readFile(inputPath);
+    audio_io::ReadOptions readOpts;
+    readOpts.targetSampleRateHz = opts.targetRate;
+    readOpts.targetChannelCount = opts.targetChannels;
+    auto audio = reader.readFile(inputPath, readOpts);
     if (!audio) {
         std::cerr << "Could not read input: " << audio.error().message << '\n';
         return 1;
@@ -75,20 +103,87 @@ int convertFile(const std::filesystem::path& inputPath,
     }
 
     audio_io::AudioWriter writer;
-    auto written = hasQuality
-        ? writer.writeFile(outputPath, *audio, quality, &*metadata)
-        : writer.writeFile(outputPath, *audio, &*metadata);
-    if (!written) {
-        std::cerr << "Could not write output: " << written.error().message << '\n';
-        return 1;
-    }
-    if (!*written) {
-        std::cerr << "The writer did not confirm output creation.\n";
-        return 1;
+    const std::string ext = lowercaseExt(outputPath);
+
+    if (opts.hasVbr) {
+        if (ext != "mp3") {
+            std::cerr << "--vbr is only supported for .mp3 outputs.\n";
+            return 2;
+        }
+        audio_io::Mp3EncodeOptions mp3Opts;
+        mp3Opts.rateMode = audio_io::Mp3RateMode::VariableBitrate;
+        mp3Opts.vbrQuality = opts.vbrQuality;
+        if (opts.hasQuality) mp3Opts.bitrateKbps = opts.quality;
+        auto encoded = writer.encodeMp3(*audio, mp3Opts, &*metadata);
+        if (!encoded) {
+            std::cerr << "Could not encode MP3: " << encoded.error().message << '\n';
+            return 1;
+        }
+        auto saved = writer.writeToFile(outputPath, *encoded);
+        if (!saved) {
+            std::cerr << "Could not write output: " << saved.error().message << '\n';
+            return 1;
+        }
+    } else if (opts.hasFlacLevel) {
+        if (ext != "flac" && ext != "oga" && ext != "ogg") {
+            std::cerr << "--flac-level is only supported for .flac/.oga/.ogg outputs.\n";
+            return 2;
+        }
+        audio_io::flac::FlacEncodeOptions flacOpts;
+        flacOpts.container = ext == "flac"
+            ? audio_io::flac::FlacContainer::Native
+            : audio_io::flac::FlacContainer::Ogg;
+        flacOpts.compressionLevel = opts.flacLevel;
+        const int bitDepth = opts.hasQuality ? opts.quality : 16;
+        auto encoded = writer.encodeFlac(*audio, bitDepth, &*metadata, flacOpts);
+        if (!encoded) {
+            std::cerr << "Could not encode FLAC: " << encoded.error().message << '\n';
+            return 1;
+        }
+        auto saved = writer.writeToFile(outputPath, *encoded);
+        if (!saved) {
+            std::cerr << "Could not write output: " << saved.error().message << '\n';
+            return 1;
+        }
+    } else {
+        auto written = opts.hasQuality
+            ? writer.writeFile(outputPath, *audio, opts.quality, &*metadata)
+            : writer.writeFile(outputPath, *audio, &*metadata);
+        if (!written) {
+            std::cerr << "Could not write output: " << written.error().message << '\n';
+            return 1;
+        }
+        if (!*written) {
+            std::cerr << "The writer did not confirm output creation.\n";
+            return 1;
+        }
     }
 
     std::cout << "Conversion completed.\n";
     return 0;
+}
+
+template <typename Char>
+bool parseNonNegativeInt(std::basic_string_view<Char> value, int& out) {
+    if (value.empty()) return false;
+    std::string asciiValue;
+    asciiValue.reserve(value.size());
+    for (Char character : value) {
+        if (character < static_cast<Char>('0') ||
+            character > static_cast<Char>('9')) {
+            return false;
+        }
+        asciiValue.push_back(static_cast<char>(character));
+    }
+    int parsed = 0;
+    const auto result = std::from_chars(
+        asciiValue.data(), asciiValue.data() + asciiValue.size(), parsed);
+    if (result.ec != std::errc{} ||
+        result.ptr != asciiValue.data() + asciiValue.size()) {
+        return false;
+    }
+    out = parsed;
+    return true;
 }
 
 template <typename Char>
@@ -116,55 +211,84 @@ int run(int argc, Char** argv) {
 
     const std::filesystem::path inputPath(argv[2]);
     const std::filesystem::path outputPath(argv[3]);
-    bool hasQuality = false;
-    bool overwrite = false;
-    int quality = 0;
+    ConvertOptions opts;
 
     for (int i = 4; i < argc; ++i) {
         const StringView option(argv[i]);
         if (equals(option, "--overwrite")) {
-            if (overwrite) {
+            if (opts.overwrite) {
                 std::cerr << "--overwrite was specified more than once.\n";
                 return 2;
             }
-            overwrite = true;
+            opts.overwrite = true;
         } else if (equals(option, "--quality")) {
-            if (hasQuality || i + 1 >= argc) {
+            if (opts.hasQuality || i + 1 >= argc) {
                 std::cerr << "--quality requires one integer value and may be used once.\n";
                 return 2;
             }
-            const StringView value(argv[++i]);
-            std::string asciiValue;
-            asciiValue.reserve(value.size());
-            for (Char character : value) {
-                if (character < static_cast<Char>('0') ||
-                    character > static_cast<Char>('9')) {
-                    std::cerr << "Quality must be a positive integer.\n";
-                    return 2;
-                }
-                asciiValue.push_back(static_cast<char>(character));
-            }
-            int parsedQuality = 0;
-            const auto result = std::from_chars(
-                asciiValue.data(), asciiValue.data() + asciiValue.size(), parsedQuality);
-            if (result.ec != std::errc{} ||
-                result.ptr != asciiValue.data() + asciiValue.size()) {
-                std::cerr << "Quality value is out of range.\n";
+            int parsed = 0;
+            if (!parseNonNegativeInt(StringView(argv[++i]), parsed) || parsed <= 0) {
+                std::cerr << "Quality must be a positive integer.\n";
                 return 2;
             }
-            if (parsedQuality <= 0) {
-                std::cerr << "Quality must be greater than zero.\n";
+            opts.quality = parsed;
+            opts.hasQuality = true;
+        } else if (equals(option, "--vbr")) {
+            if (opts.hasVbr || i + 1 >= argc) {
+                std::cerr << "--vbr requires one integer value (0-9).\n";
                 return 2;
             }
-            quality = parsedQuality;
-            hasQuality = true;
+            int parsed = 0;
+            if (!parseNonNegativeInt(StringView(argv[++i]), parsed) || parsed > 9) {
+                std::cerr << "VBR quality must be between 0 and 9.\n";
+                return 2;
+            }
+            opts.vbrQuality = parsed;
+            opts.hasVbr = true;
+        } else if (equals(option, "--flac-level")) {
+            if (opts.hasFlacLevel || i + 1 >= argc) {
+                std::cerr << "--flac-level requires one integer value (0-8).\n";
+                return 2;
+            }
+            int parsed = 0;
+            if (!parseNonNegativeInt(StringView(argv[++i]), parsed) ||
+                parsed < audio_io::flac::kFlacMinCompressionLevel ||
+                parsed > audio_io::flac::kFlacMaxCompressionLevel) {
+                std::cerr << "FLAC compression level must be between 0 and 8.\n";
+                return 2;
+            }
+            opts.flacLevel = parsed;
+            opts.hasFlacLevel = true;
+        } else if (equals(option, "--rate")) {
+            if (opts.targetRate != 0 || i + 1 >= argc) {
+                std::cerr << "--rate requires one positive sample rate in Hz.\n";
+                return 2;
+            }
+            int parsed = 0;
+            if (!parseNonNegativeInt(StringView(argv[++i]), parsed) || parsed <= 0) {
+                std::cerr << "Target sample rate must be a positive integer.\n";
+                return 2;
+            }
+            opts.targetRate = parsed;
+        } else if (equals(option, "--channels")) {
+            if (opts.targetChannels != 0 || i + 1 >= argc) {
+                std::cerr << "--channels requires 1 (mono) or 2 (stereo).\n";
+                return 2;
+            }
+            int parsed = 0;
+            if (!parseNonNegativeInt(StringView(argv[++i]), parsed) ||
+                (parsed != 1 && parsed != 2)) {
+                std::cerr << "Target channels must be 1 or 2.\n";
+                return 2;
+            }
+            opts.targetChannels = parsed;
         } else {
             std::cerr << "Unknown option.\n";
             return 2;
         }
     }
 
-    return convertFile(inputPath, outputPath, hasQuality, quality, overwrite);
+    return convertFile(inputPath, outputPath, opts);
 }
 
 } // namespace

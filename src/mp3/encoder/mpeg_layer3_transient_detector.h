@@ -1,8 +1,8 @@
 // ============================================================
 // Datei:    mpeg_layer3_transient_detector.h
-// Zweck:    Erkennt Transienten im PCM-Signal und entscheidet zwischen
-//           Long- und Short-Bloecken. Uebergaenge werden als START/STOP
-//           codiert; Mixed Blocks sind noch nicht implementiert.
+// Zweck:    Kausaler Hochpass-Transienten-Detektor fuer MP3:
+//           Erkennt scharfe Angriffe (Castanets, Gitarre, Drums,
+//           Glockenspiel) ohne Fehltrigger auf stationaeren Toenen.
 // Davor:    mpeg_layer3_polyphase_analysis_filter.h
 // Danach:   mpeg_layer3_psychoacoustic_model.h
 // ============================================================
@@ -20,27 +20,20 @@
 #endif
 
 /* ------------------------------------------------------------------ */
-/* Transient detection parameters (empirically tuned)                */
+/* Transient detection parameters                                     */
 /* ------------------------------------------------------------------ */
 
-#define MPEG_LAYER3_TRANSIENT_THRESHOLD      50.0f  /* energy ratio trigger */
-#define MPEG_LAYER3_TRANSIENT_SUB_WINDOWS     8     /* sub-windows per granule */
+#define MPEG_LAYER3_TRANSIENT_THRESHOLD      8.5f  /* ~9.3 dB HP attack jump */
+#define MPEG_LAYER3_TRANSIENT_SUB_WINDOWS     8    /* 72 samples (~1.6 ms) */
 
 /*
- * Detect transients in the current granule's PCM and decide the block type.
+ * Causal high-pass attack detector over 8 sub-windows (72 samples each).
  *
- * pcm_buf          — circular PCM input buffer
- * pcm_read_pos     — start of the current granule
- * prev_energy      — per-sub-window energy from the previous granule (updated)
- *
- * Returns one of MPEG_LAYER3_BLOCK_LONG / _SHORT / _START / _STOP.
- *
- * Algorithm:
- *   - Divide the 576-sample granule into 8 sub-windows of 72 samples.
- *   - Compute energy in each sub-window.
- *   - Compare each sub-window with both adjacent windows and the corresponding
- *     window from the previous granule. A large isolated rise indicates an
- *     attack; a steady onset such as a sine wave should not.
+ * Returns bitmask aligned with the 240-sample polyphase analysis delay:
+ *   0 = no transient
+ *   1 = early attack (w = 0..1, samples 0..143)   -> reaches in36[24..29] of current gr
+ *   2 = mid attack   (w = 2..4, samples 144..359) -> lands in MDCT of gr+1
+ *   4 = late attack  (w = 5..7, samples 360..575) -> spans MDCT of gr+1 and gr+2
  */
 static inline int mpeg_layer3_transient_measure(
     const float *pcm_buf,
@@ -48,38 +41,75 @@ static inline int mpeg_layer3_transient_measure(
     const float *prev_energy,
     float        energy[MPEG_LAYER3_TRANSIENT_SUB_WINDOWS])
 {
-    int sw_len = MPEG_LAYER3_SAMPLES_PER_GRANULE / MPEG_LAYER3_TRANSIENT_SUB_WINDOWS;
+    const int mask = MPEG_LAYER3_PCM_BUFFER_SAMPLES - 1;
+    const int sw_len = MPEG_LAYER3_SAMPLES_PER_GRANULE / MPEG_LAYER3_TRANSIENT_SUB_WINDOWS;
+
+    int prev_pos = (pcm_read_pos - 1) & mask;
+    float prev_s = pcm_buf[prev_pos];
+
+    /* Check whether prev_energy is completely empty (cold start) */
+    float prev_sum = 0.0f;
+    for (int w = 0; w < MPEG_LAYER3_TRANSIENT_SUB_WINDOWS; ++w)
+        prev_sum += prev_energy[w];
+    const int cold_start = (prev_sum <= 1e-12f);
+
+    if (cold_start)
+        prev_s = pcm_buf[pcm_read_pos & mask];
 
     for (int w = 0; w < MPEG_LAYER3_TRANSIENT_SUB_WINDOWS; ++w) {
-        float e = 0.0f;
+        float e_hp = 0.0f;
+        int pos = (pcm_read_pos + w * sw_len) & mask;
         for (int i = 0; i < sw_len; ++i) {
-            int pos = (pcm_read_pos + w * sw_len + i) % MPEG_LAYER3_PCM_BUFFER_SAMPLES;
             float s = pcm_buf[pos];
-            e += s * s;
+            /* First-order high-pass emphasizes attacks, suppresses bass rumble */
+            float hp = s - 0.80f * prev_s;
+            e_hp += hp * hp;
+            prev_s = s;
+            pos = (pos + 1) & mask;
         }
-        energy[w] = e;
+        energy[w] = e_hp;
     }
 
-    int transient = 0;
+    float prev_avg = prev_sum * (1.0f / (float)MPEG_LAYER3_TRANSIENT_SUB_WINDOWS);
+    int flags = 0;
+
     for (int w = 0; w < MPEG_LAYER3_TRANSIENT_SUB_WINDOWS; ++w) {
-        float local_reference = prev_energy[w];
-        if (w > 0 && energy[w - 1] > local_reference)
-            local_reference = energy[w - 1];
-        if (w + 1 < MPEG_LAYER3_TRANSIENT_SUB_WINDOWS &&
-            energy[w + 1] > local_reference)
-            local_reference = energy[w + 1];
-        float reference = fmaxf(local_reference, 1e-10f);
-        if (energy[w] >
-            MPEG_LAYER3_TRANSIENT_THRESHOLD * reference) {
-            transient = 1;
-            break;
+        float e = energy[w];
+        /* Ignore digital silence / micro-dither below -62 dBFS */
+        if (e < 4.0e-5f)
+            continue;
+
+        float ref;
+        if (w == 0) {
+            if (cold_start) {
+                /* On cold start, a steady tone starting at sample 0 has e[0] ~ e[1]. */
+                ref = energy[1];
+                if (ref < 1e-10f) ref = 1e-10f;
+            } else {
+                float p7 = prev_energy[MPEG_LAYER3_TRANSIENT_SUB_WINDOWS - 1];
+                float p6 = prev_energy[MPEG_LAYER3_TRANSIENT_SUB_WINDOWS - 2];
+                ref = p7 > p6 ? p7 : p6;
+                if (prev_avg * 0.5f > ref) ref = prev_avg * 0.5f;
+                if (ref < 1e-10f) ref = 1e-10f;
+            }
+        } else {
+            float p1 = energy[w - 1];
+            float p2 = (w >= 2) ? energy[w - 2] : prev_energy[MPEG_LAYER3_TRANSIENT_SUB_WINDOWS - 1];
+            ref = p1 > p2 ? p1 : p2;
+            if (ref < 1e-10f) ref = 1e-10f;
+        }
+
+        if (e > MPEG_LAYER3_TRANSIENT_THRESHOLD * ref) {
+            if (w <= 1)      flags |= 1;
+            else if (w <= 4) flags |= 2;
+            else             flags |= 4;
         }
     }
 
-    return transient;
+    return flags;
 }
 
-static inline int mpeg_layer3_transient_peek(
+static inline int mpeg_layer3_transient_peek_flags(
     const float *pcm_buf,
     int          pcm_read_pos,
     const float *prev_energy)
@@ -89,18 +119,34 @@ static inline int mpeg_layer3_transient_peek(
         pcm_buf, pcm_read_pos, prev_energy, energy);
 }
 
+static inline int mpeg_layer3_transient_peek(
+    const float *pcm_buf,
+    int          pcm_read_pos,
+    const float *prev_energy)
+{
+    return mpeg_layer3_transient_peek_flags(pcm_buf, pcm_read_pos, prev_energy) != 0;
+}
+
+static inline int mpeg_layer3_transient_detect_flags(
+    const float *pcm_buf,
+    int          pcm_read_pos,
+    float       *prev_energy)
+{
+    float energy[MPEG_LAYER3_TRANSIENT_SUB_WINDOWS];
+    int flags = mpeg_layer3_transient_measure(
+        pcm_buf, pcm_read_pos, prev_energy, energy);
+    for (int w = 0; w < MPEG_LAYER3_TRANSIENT_SUB_WINDOWS; ++w)
+        prev_energy[w] = energy[w];
+    return flags;
+}
+
 static inline mpeg_layer3_block_type mpeg_layer3_transient_detect(
     const float *pcm_buf,
     int          pcm_read_pos,
     float       *prev_energy)   /* MPEG_LAYER3_TRANSIENT_SUB_WINDOWS floats */
 {
-    float energy[MPEG_LAYER3_TRANSIENT_SUB_WINDOWS];
-    int transient = mpeg_layer3_transient_measure(
-        pcm_buf, pcm_read_pos, prev_energy, energy);
-    for (int w = 0; w < MPEG_LAYER3_TRANSIENT_SUB_WINDOWS; ++w)
-        prev_energy[w] = energy[w];
-
-    return transient ? MPEG_LAYER3_BLOCK_SHORT : MPEG_LAYER3_BLOCK_LONG;
+    return mpeg_layer3_transient_detect_flags(pcm_buf, pcm_read_pos, prev_energy)
+        ? MPEG_LAYER3_BLOCK_SHORT : MPEG_LAYER3_BLOCK_LONG;
 }
 
 static inline mpeg_layer3_block_type mpeg_layer3_transient_select_block_type(
