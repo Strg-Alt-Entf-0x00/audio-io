@@ -15,12 +15,14 @@
 #include "../common/mpeg_layer3_simd_dispatch.h"
 #include "mpeg_layer3_side_info_parser.h"
 
-static inline void mpeg_layer3_imdct_and_windowing(
+static inline int mpeg_layer3_imdct_and_windowing_fast(
     const mpeg_layer3_parsed_side_info *si,
     int                                 gr,
     int                                 ch,
     const float                        *xr,          /* 576 floats in    */
+    int                                 xr_active_sb,
     float                               overlap[32][18],
+    uint32_t                           *overlap_mask,
     float                               time_samples[32][18],
     const mpeg_layer3_simd_table       *simd)
 {
@@ -40,18 +42,41 @@ static inline void mpeg_layer3_imdct_and_windowing(
 
     const int is_mixed = g->window_switching && g->block_type == 2 && g->mixed_block;
 
-    for (int sb = 0; sb < 32; ++sb) {
+    uint32_t ov_mask = *overlap_mask;
+    if (xr_active_sb < 0) xr_active_sb = 0;
+    if (xr_active_sb > 32) xr_active_sb = 32;
+    const uint32_t xr_mask = (xr_active_sb >= 32) ? 0xFFFFFFFFu :
+        ((xr_active_sb == 0) ? 0u : ((1u << xr_active_sb) - 1u));
+    const uint32_t active_mask = ov_mask | xr_mask;
+
+    int max_sb = 32;
+    while (max_sb > 0 && ((active_mask & (1u << (max_sb - 1))) == 0u)) {
+        --max_sb;
+    }
+
+    int active_out_sb = 0;
+
+    for (int sb = 0; sb < max_sb; ++sb) {
+        const uint32_t bit = 1u << sb;
         const float *in18 = xr + sb * 18;
 
         /* Fast zero-subband skip: if all 18 MDCT lines are zero,
          * IMDCT output is identically zero. */
         int nonzero = 0;
-        for (int k = 0; k < 18; ++k) {
-            if (in18[k] != 0.0f) { nonzero = 1; break; }
+        if (sb < xr_active_sb) {
+            for (int k = 0; k < 18; ++k) {
+                if (in18[k] != 0.0f) { nonzero = 1; break; }
+            }
         }
         if (!nonzero) {
-            memcpy(time_samples[sb], overlap[sb], 18 * sizeof(float));
-            memset(overlap[sb], 0, 18 * sizeof(float));
+            if ((ov_mask & bit) != 0u) {
+                memcpy(time_samples[sb], overlap[sb], 18 * sizeof(float));
+                memset(overlap[sb], 0, 18 * sizeof(float));
+                ov_mask &= ~bit;
+                active_out_sb = sb + 1;
+            } else {
+                memset(time_samples[sb], 0, 18 * sizeof(float));
+            }
             continue;
         }
 
@@ -88,6 +113,28 @@ static inline void mpeg_layer3_imdct_and_windowing(
             for (int i = 0; i < 18; ++i)
                 overlap[sb][i] = imdct_out[18 + i] * w[18 + i];
         }
+        ov_mask |= bit;
+        active_out_sb = sb + 1;
+    }
+
+    *overlap_mask = ov_mask;
+    return active_out_sb;
+}
+
+static inline void mpeg_layer3_imdct_and_windowing(
+    const mpeg_layer3_parsed_side_info *si,
+    int                                 gr,
+    int                                 ch,
+    const float                        *xr,          /* 576 floats in    */
+    float                               overlap[32][18],
+    float                               time_samples[32][18],
+    const mpeg_layer3_simd_table       *simd)
+{
+    uint32_t mask = 0xFFFFFFFFu;
+    int active_out_sb = mpeg_layer3_imdct_and_windowing_fast(
+        si, gr, ch, xr, 32, overlap, &mask, time_samples, simd);
+    for (int sb = active_out_sb; sb < 32; ++sb) {
+        memset(time_samples[sb], 0, 18 * sizeof(float));
     }
 }
 

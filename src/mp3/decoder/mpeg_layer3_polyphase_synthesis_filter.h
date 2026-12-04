@@ -16,8 +16,9 @@
 #define MPEG_LAYER3_SYNTHESIS_RING_SIZE 2048
 #define MPEG_LAYER3_SYNTHESIS_FIFO_TOP 1024
 
-static inline void mpeg_layer3_synthesis_filter_run(
+static inline void mpeg_layer3_synthesis_filter_run_active(
     float                        time_samples[32][18],
+    int                          active_sb,
     float                       *synth_buf,
     int                         *synth_pos,
     float                       *pcm_out,
@@ -27,11 +28,13 @@ static inline void mpeg_layer3_synthesis_filter_run(
     const float *filter = mpeg_layer3_tables_get_synthesis_filter();
     if (simd->synthesis_filter_18 != NULL) {
         simd->synthesis_filter_18(
-            (const float (*)[18])time_samples,
+            (const float (*)[18])time_samples, active_sb,
             synth_buf, synth_pos, filter, pcm_out, channel_stride);
         return;
     }
     int ring_pos = *synth_pos;
+    if (active_sb < 0) active_sb = 0;
+    if (active_sb > 32) active_sb = 32;
 
     for (int time = 0; time < 18; ++time) {
         if (ring_pos < 64) {
@@ -43,8 +46,10 @@ static inline void mpeg_layer3_synthesis_filter_run(
         ring_pos -= 64;
 
         float subband[32];
-        for (int band = 0; band < 32; ++band)
+        for (int band = 0; band < active_sb; ++band)
             subband[band] = time_samples[band][time];
+        for (int band = active_sb; band < 32; ++band)
+            subband[band] = 0.0f;
         simd->synthesis_head(subband, synth_buf + ring_pos);
         simd->synthesis_window(
             synth_buf + ring_pos,
@@ -54,6 +59,48 @@ static inline void mpeg_layer3_synthesis_filter_run(
     }
 
     *synth_pos = ring_pos;
+}
+
+static inline void mpeg_layer3_synthesis_filter_run_stereo(
+    float                        time_samples_l[32][18],
+    int                          active_sb_l,
+    float                        time_samples_r[32][18],
+    int                          active_sb_r,
+    float                       *synth_buf_l,
+    int                         *synth_pos_l,
+    float                       *synth_buf_r,
+    int                         *synth_pos_r,
+    float                       *pcm_out,
+    const mpeg_layer3_simd_table *simd)
+{
+    const float *filter = mpeg_layer3_tables_get_synthesis_filter();
+    if (simd->synthesis_filter_18_stereo != NULL) {
+        simd->synthesis_filter_18_stereo(
+            (const float (*)[18])time_samples_l, active_sb_l,
+            (const float (*)[18])time_samples_r, active_sb_r,
+            synth_buf_l, synth_pos_l,
+            synth_buf_r, synth_pos_r,
+            filter, pcm_out);
+        return;
+    }
+    mpeg_layer3_synthesis_filter_run_active(
+        time_samples_l, active_sb_l, synth_buf_l, synth_pos_l,
+        pcm_out + 0, 2, simd);
+    mpeg_layer3_synthesis_filter_run_active(
+        time_samples_r, active_sb_r, synth_buf_r, synth_pos_r,
+        pcm_out + 1, 2, simd);
+}
+
+static inline void mpeg_layer3_synthesis_filter_run(
+    float                        time_samples[32][18],
+    float                       *synth_buf,
+    int                         *synth_pos,
+    float                       *pcm_out,
+    int                          channel_stride,
+    const mpeg_layer3_simd_table *simd)
+{
+    mpeg_layer3_synthesis_filter_run_active(
+        time_samples, 32, synth_buf, synth_pos, pcm_out, channel_stride, simd);
 }
 
 #endif /* MPEG_LAYER3_POLYPHASE_SYNTHESIS_FILTER_H */

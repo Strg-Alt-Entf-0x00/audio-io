@@ -554,21 +554,23 @@ static inline size_t mpeg_layer3_enc_encode_frame(
                 for (int sfb = 0; sfb < 21; ++sfb) {
                     int s0 = sfb_l[sfb];
                     int s1 = sfb_l[sfb + 1];
-                    double el = 0.0, er = 0.0, em = 0.0, es = 0.0;
+                    float el = 0.0f, er = 0.0f, em = 0.0f, es = 0.0f;
                     for (int i = s0; i < s1; ++i) {
-                        double l = xl[i], r = xr[i];
-                        double m = (l + r) * (double)INV_SQRT2;
-                        double s = (l - r) * (double)INV_SQRT2;
+                        float l = xl[i], r = xr[i];
+                        float m = (l + r) * INV_SQRT2;
+                        float s = (l - r) * INV_SQRT2;
                         el += l * l; er += r * r;
                         em += m * m; es += s * s;
                     }
-                    tot_energy += el + er;
-                    double tmin = (tl[sfb] < tr[sfb]) ? (double)tl[sfb] : (double)tr[sfb];
+                    tot_energy += (double)(el + er);
+                    float inv_tl = 1.0f / tl[sfb];
+                    float inv_tr = 1.0f / tr[sfb];
+                    float inv_tmin = (tl[sfb] < tr[sfb]) ? inv_tl : inv_tr;
                     double bw = (double)(s1 - s0);
-                    cost_lr += bw * (log2(1.0 + el / (double)tl[sfb]) +
-                                     log2(1.0 + er / (double)tr[sfb]));
-                    cost_ms += bw * (log2(1.0 + em / tmin) +
-                                     log2(1.0 + es / tmin));
+                    cost_lr += bw * (double)(mpeg_layer3_fast_log2f(1.0f + el * inv_tl) +
+                                             mpeg_layer3_fast_log2f(1.0f + er * inv_tr));
+                    cost_ms += bw * (double)(mpeg_layer3_fast_log2f(1.0f + em * inv_tmin) +
+                                             mpeg_layer3_fast_log2f(1.0f + es * inv_tmin));
                 }
             } else {
                 const uint16_t *sfb_s = mpeg_layer3_sfb_short[sfb_idx >= 0 ? sfb_idx : 0];
@@ -576,25 +578,27 @@ static inline size_t mpeg_layer3_enc_encode_frame(
                     int bs = sfb_s[sfb];
                     int bw = sfb_s[sfb + 1] - bs;
                     for (int w = 0; w < 3; ++w) {
-                        double el = 0.0, er = 0.0, em = 0.0, es = 0.0;
+                        float el = 0.0f, er = 0.0f, em = 0.0f, es = 0.0f;
                         for (int k = 0; k < bw; ++k) {
                             int line = bs + k;
                             int idx = (line / 6) * 18 + w * 6 + (line % 6);
-                            double l = xl[idx], r = xr[idx];
-                            double m = (l + r) * (double)INV_SQRT2;
-                            double s = (l - r) * (double)INV_SQRT2;
+                            float l = xl[idx], r = xr[idx];
+                            float m = (l + r) * INV_SQRT2;
+                            float s = (l - r) * INV_SQRT2;
                             el += l * l; er += r * r;
                             em += m * m; es += s * s;
                         }
-                        tot_energy += el + er;
+                        tot_energy += (double)(el + er);
                         int b_idx = sfb * 3 + w;
-                        double t_l = tl[b_idx] > 1e-12f ? (double)tl[b_idx] : 1e-12;
-                        double t_r = tr[b_idx] > 1e-12f ? (double)tr[b_idx] : 1e-12;
-                        double tmin = (t_l < t_r) ? t_l : t_r;
-                        cost_lr += (double)bw * (log2(1.0 + el / t_l) +
-                                                 log2(1.0 + er / t_r));
-                        cost_ms += (double)bw * (log2(1.0 + em / tmin) +
-                                                 log2(1.0 + es / tmin));
+                        float t_l = tl[b_idx] > 1e-12f ? tl[b_idx] : 1e-12f;
+                        float t_r = tr[b_idx] > 1e-12f ? tr[b_idx] : 1e-12f;
+                        float inv_tl = 1.0f / t_l;
+                        float inv_tr = 1.0f / t_r;
+                        float inv_tmin = (t_l < t_r) ? inv_tl : inv_tr;
+                        cost_lr += (double)bw * (double)(mpeg_layer3_fast_log2f(1.0f + el * inv_tl) +
+                                                         mpeg_layer3_fast_log2f(1.0f + er * inv_tr));
+                        cost_ms += (double)bw * (double)(mpeg_layer3_fast_log2f(1.0f + em * inv_tmin) +
+                                                         mpeg_layer3_fast_log2f(1.0f + es * inv_tmin));
                     }
                 }
             }

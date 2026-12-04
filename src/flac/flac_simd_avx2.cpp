@@ -14,8 +14,25 @@ static inline double hsum256_pd(__m256d v) noexcept {
     return _mm_cvtsd_f64(_mm_add_sd(sum, hi64));
 }
 
+static inline uint64_t hsum256_u64(__m256i v) noexcept {
+    const __m128i lo = _mm256_castsi256_si128(v);
+    const __m128i hi = _mm256_extracti128_si256(v, 1);
+    const __m128i sum = _mm_add_epi64(lo, hi);
+    const __m128i hi64 = _mm_unpackhi_epi64(sum, sum);
+    return static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_add_epi64(sum, hi64)));
+}
+
+static inline uint64_t hor256_u64(__m256i v) noexcept {
+    const __m128i lo = _mm256_castsi256_si128(v);
+    const __m128i hi = _mm256_extracti128_si256(v, 1);
+    const __m128i o = _mm_or_si128(lo, hi);
+    const __m128i hi64 = _mm_unpackhi_epi64(o, o);
+    return static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_or_si128(o, hi64)));
+}
+
 void autocorrelationAvx2Fma(
     const int64_t* __restrict samples,
+    const int32_t* __restrict samples32,
     size_t n,
     unsigned maxOrder,
     const double* __restrict window,
@@ -23,7 +40,29 @@ void autocorrelationAvx2Fma(
     double* __restrict ac) noexcept
 {
     size_t i = 0;
-    if (window != nullptr) {
+    if (samples32 != nullptr) {
+        if (window != nullptr) {
+            for (; i + 3 < n; i += 4) {
+                const __m128i s32 = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(samples32 + i));
+                const __m256d s = _mm256_cvtepi32_pd(s32);
+                const __m256d win = _mm256_loadu_pd(window + i);
+                _mm256_storeu_pd(windowed + i, _mm256_mul_pd(s, win));
+            }
+            for (; i < n; ++i) {
+                windowed[i] = static_cast<double>(samples32[i]) * window[i];
+            }
+        } else {
+            for (; i + 3 < n; i += 4) {
+                const __m128i s32 = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(samples32 + i));
+                _mm256_storeu_pd(windowed + i, _mm256_cvtepi32_pd(s32));
+            }
+            for (; i < n; ++i) {
+                windowed[i] = static_cast<double>(samples32[i]);
+            }
+        }
+    } else if (window != nullptr) {
         for (; i + 3 < n; i += 4) {
             const __m256d s = _mm256_set_pd(
                 static_cast<double>(samples[i + 3]),
@@ -126,17 +165,29 @@ void computeLpcResidualsAvx2(
     size_t i = order;
 
     if (use32BitSafe) {
-        // 8-wide exact int32_t AVX2 path (guaranteed no 32-bit overflow).
-        // Shift count is 0..15.
+        // Pre-broadcast coefficients once outside the sample loop.
+        __m256i qVec[32];
+        for (unsigned c = 0; c < order; ++c) {
+            qVec[c] = _mm256_set1_epi32(static_cast<int32_t>(q[c]));
+        }
         for (; i + 7 < n; i += 8) {
-            __m256i acc = _mm256_setzero_si256();
-            for (unsigned c = 0; c < order; ++c) {
-                const __m256i qc = _mm256_set1_epi32(static_cast<int32_t>(q[c]));
-                const __m256i sv = _mm256_loadu_si256(
+            __m256i acc0 = _mm256_setzero_si256();
+            __m256i acc1 = _mm256_setzero_si256();
+            unsigned c = 0;
+            for (; c + 1 < order; c += 2) {
+                const __m256i sv0 = _mm256_loadu_si256(
                     reinterpret_cast<const __m256i*>(samples32 + i - 1 - c));
-                acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(qc, sv));
+                const __m256i sv1 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(samples32 + i - 2 - c));
+                acc0 = _mm256_add_epi32(acc0, _mm256_mullo_epi32(qVec[c], sv0));
+                acc1 = _mm256_add_epi32(acc1, _mm256_mullo_epi32(qVec[c + 1], sv1));
             }
-            const __m256i pred = _mm256_srai_epi32(acc, shift);
+            if (c < order) {
+                const __m256i sv0 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(samples32 + i - 1 - c));
+                acc0 = _mm256_add_epi32(acc0, _mm256_mullo_epi32(qVec[c], sv0));
+            }
+            const __m256i pred = _mm256_srai_epi32(_mm256_add_epi32(acc0, acc1), shift);
             const __m256i cur = _mm256_loadu_si256(
                 reinterpret_cast<const __m256i*>(samples32 + i));
             const __m256i res = _mm256_sub_epi32(cur, pred);
@@ -151,16 +202,17 @@ void computeLpcResidualsAvx2(
                 _mm256_cvtepi32_epi64(hi));
         }
     } else {
-        // 4-wide exact int64_t AVX2 path using _mm256_mul_epi32 (32x32->64).
-        // Handles 20-bit, 24-bit, and up to 31-bit samples with zero overflow.
+        __m256i qVec[32];
+        for (unsigned c = 0; c < order; ++c) {
+            qVec[c] = _mm256_set1_epi64x(q[c]);
+        }
         for (; i + 3 < n; i += 4) {
             __m256i acc = _mm256_setzero_si256();
             for (unsigned c = 0; c < order; ++c) {
-                const __m256i qc = _mm256_set1_epi64x(q[c]);
                 const __m128i sv32 = _mm_loadu_si128(
                     reinterpret_cast<const __m128i*>(samples32 + i - 1 - c));
                 const __m256i sv64 = _mm256_cvtepi32_epi64(sv32);
-                acc = _mm256_add_epi64(acc, _mm256_mul_epi32(qc, sv64));
+                acc = _mm256_add_epi64(acc, _mm256_mul_epi32(qVec[c], sv64));
             }
             alignas(32) int64_t p[4];
             _mm256_store_si256(reinterpret_cast<__m256i*>(p), acc);
@@ -177,6 +229,121 @@ void computeLpcResidualsAvx2(
             p += q[c] * samples[i - 1 - c];
         }
         out[i - order] = samples[i] - (p >> shift);
+    }
+}
+
+void foldAndSumResidualsAvx2(
+    const int64_t* __restrict res,
+    size_t count,
+    uint64_t* __restrict folded,
+    uint64_t& outSum,
+    uint64_t& outOr) noexcept
+{
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i vSum0 = zero;
+    __m256i vSum1 = zero;
+    __m256i vOr0 = zero;
+    __m256i vOr1 = zero;
+
+    size_t i = 0;
+    for (; i + 7 < count; i += 8) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(res + i));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(res + i + 4));
+        const __m256i s0 = _mm256_cmpgt_epi64(zero, v0);
+        const __m256i s1 = _mm256_cmpgt_epi64(zero, v1);
+        const __m256i f0 = _mm256_xor_si256(_mm256_slli_epi64(v0, 1), s0);
+        const __m256i f1 = _mm256_xor_si256(_mm256_slli_epi64(v1, 1), s1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(folded + i), f0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(folded + i + 4), f1);
+        vSum0 = _mm256_add_epi64(vSum0, f0);
+        vSum1 = _mm256_add_epi64(vSum1, f1);
+        vOr0 = _mm256_or_si256(vOr0, f0);
+        vOr1 = _mm256_or_si256(vOr1, f1);
+    }
+    for (; i + 3 < count; i += 4) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(res + i));
+        const __m256i s0 = _mm256_cmpgt_epi64(zero, v0);
+        const __m256i f0 = _mm256_xor_si256(_mm256_slli_epi64(v0, 1), s0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(folded + i), f0);
+        vSum0 = _mm256_add_epi64(vSum0, f0);
+        vOr0 = _mm256_or_si256(vOr0, f0);
+    }
+
+    uint64_t sum = hsum256_u64(_mm256_add_epi64(vSum0, vSum1));
+    uint64_t orv = hor256_u64(_mm256_or_si256(vOr0, vOr1));
+    for (; i < count; ++i) {
+        const int64_t v = res[i];
+        const uint64_t f = (static_cast<uint64_t>(v) << 1)
+            ^ static_cast<uint64_t>(v >> 63);
+        folded[i] = f;
+        sum += f;
+        orv |= f;
+    }
+    outSum = sum;
+    outOr = orv;
+}
+
+void evalRiceSums3Avx2(
+    const uint64_t* __restrict folded,
+    size_t count,
+    unsigned s0,
+    uint64_t& outQ0,
+    uint64_t& outQ1,
+    uint64_t& outQ2) noexcept
+{
+    const __m128i sh = _mm_cvtsi32_si128(static_cast<int>(s0));
+    __m256i vq0 = _mm256_setzero_si256();
+    __m256i vq1 = _mm256_setzero_si256();
+    __m256i vq2 = _mm256_setzero_si256();
+
+    size_t i = 0;
+    for (; i + 3 < count; i += 4) {
+        const __m256i f = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(folded + i));
+        const __m256i a0 = _mm256_srl_epi64(f, sh);
+        const __m256i a1 = _mm256_srli_epi64(a0, 1);
+        const __m256i a2 = _mm256_srli_epi64(a1, 1);
+        vq0 = _mm256_add_epi64(vq0, a0);
+        vq1 = _mm256_add_epi64(vq1, a1);
+        vq2 = _mm256_add_epi64(vq2, a2);
+    }
+
+    uint64_t q0 = hsum256_u64(vq0);
+    uint64_t q1 = hsum256_u64(vq1);
+    uint64_t q2 = hsum256_u64(vq2);
+    const unsigned s1 = s0 + 1;
+    const unsigned s2 = s0 + 2;
+    for (; i < count; ++i) {
+        const uint64_t f = folded[i];
+        q0 += f >> s0;
+        q1 += f >> s1;
+        q2 += f >> s2;
+    }
+    outQ0 = q0;
+    outQ1 = q1;
+    outQ2 = q2;
+}
+
+void packInt32ToLe16Avx2(
+    const int32_t* __restrict samples,
+    size_t count,
+    uint8_t* __restrict dst) noexcept
+{
+    size_t i = 0;
+    for (; i + 15 < count; i += 16) {
+        const __m256i a = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(samples + i));
+        const __m256i b = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(samples + i + 8));
+        const __m256i packed = _mm256_packs_epi32(a, b);
+        const __m256i ordered = _mm256_permute4x64_epi64(packed, 0xD8);
+        _mm256_storeu_si256(
+            reinterpret_cast<__m256i*>(dst + i * 2), ordered);
+    }
+    for (; i < count; ++i) {
+        const uint32_t v = static_cast<uint32_t>(samples[i]);
+        dst[i * 2 + 0] = static_cast<uint8_t>(v);
+        dst[i * 2 + 1] = static_cast<uint8_t>(v >> 8);
     }
 }
 

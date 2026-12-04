@@ -14,17 +14,24 @@ until a version is formally released.
   coupling, dynamic per-frame M/S vs L/R selection, polyphase-aligned 3-zone
   transient detection, short-block `subblock_gain` pre-echo suppression,
   rate-distortion water-filling bit allocation, perceptual NMR outer-loop noise
-  shaping, and 511-byte ISO bit reservoir across both CBR and VBR modes.
+  shaping with RD band-width weighting, AVX2+FMA 8-subband forward MDCT-36 /
+  scalefactor quantization / distortion kernels, and 511-byte ISO bit reservoir
+  across both CBR and VBR modes (`104×–163× RT` 1T — `1.44×–2.14×` faster than
+  `libmp3lame 3.100`).
 - High-speed MP3 decoder with 2-level O(1) Huffman lookup tables, branchless
-  64-bit BSWAP bitstream reader, batched AVX2+FMA Lee DCT-32 synthesis and
-  dual-lane IMDCT36, achieving ISO/IEC 11172-4 compliance (`1.8×10⁻⁶` RMS vs
-  FFmpeg `mp3float`) at up to `694× RT` single-threaded.
-- Runtime-dispatched AVX2+FMA / SSE2 / scalar SIMD kernels for MP3, FLAC LPC
-  autocorrelation and exact integer residuals, and zero-copy 64-tap
-  Kaiser-windowed sinc resampling (`>1,140× RT` 1T, `-104.21 dB` stopband).
+  64-bit BSWAP bitstream reader, end-to-end zero-subband skipping across
+  M/S, antialias, IMDCT36, and batched AVX2+FMA Lee DCT-32 + fused stereo
+  interleaved polyphase synthesis, achieving ISO/IEC 11172-4 compliance
+  (`1.8×10⁻⁶` RMS vs FFmpeg `mp3float`) at `695×–1,784× RT` streaming 1T
+  (`1.40×–2.17×` faster than `FFmpeg mp3float`).
+- Runtime-dispatched AVX2+FMA / SSE2 / scalar SIMD kernels for MP3, FLAC
+  encoder LPC autocorrelation / exact integer residuals / fused 8-byte sliced
+  CRC-16 + MD5 / AVX2 stereo decorrelation, and zero-copy 64-tap Kaiser-windowed
+  sinc resampling (`1,155×–1,355× RT` 1T, `-104.21 dB` stopband).
 - Native FLAC and Ogg-FLAC support with configurable compression levels `0–8`
   (default `5`), multi-threaded encoding, 1–8 channel surround support, MD5
-  verification, and lossless integer PCM + metadata APIs.
+  verification, and streaming decode up to `997× RT` stereo / `332× RT` 5.1
+  surround (`1.14×–1.49×` faster than FFmpeg FLAC).
 - RF64 (`ds64`) 64-bit WAV decoding, `AudioFormat::channelMask` speaker-layout
   preservation, and unity-peak-safe ITU-R BS.775 multi-channel downmixing
   (`3.0`–`7.1` → Stereo/Mono).

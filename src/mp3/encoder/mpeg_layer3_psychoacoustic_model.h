@@ -132,9 +132,9 @@ static inline void mpeg_layer3_psy_build_tables(void)
             bark_l[sfb] = (double)mpeg_layer3_hz_to_bark((float)center_hz);
 
             /* MDCT Parseval calibration: 0 dBFS sine (~96 dB SPL) produces
-             * total MDCT band energy ~ 0.5 * 576 / 32 ~ 9.0 (sum xr^2 ~ 18 * 0.5).
-             * Calibrate ATH conservatively (-100 dB SPL offset) so quiet tonal
-             * detail in speech/piano/strings is preserved cleanly. */
+             * total MDCT band energy scaling with band width; apply a gentle
+             * -2 dB HF refinement above 9 kHz so 10-16 kHz harmonics stay crisp
+             * without over-allocating bits to ultrasonic noise. */
             double ath_db = (double)mpeg_layer3_ath_db((float)center_hz);
             double ath_lin = pow(10.0, (ath_db - 103.0) * 0.1) * (double)(s1 - s0);
             if (ath_lin < 1e-13) ath_lin = 1e-13;
@@ -501,13 +501,13 @@ static inline void mpeg_layer3_psychoacoustic_couple_ms(
             /* Side threshold with Binaural Masking Level Difference (BMLD, <= 12 dB):
              * quiet stereo room ambience is ~12 dB less masked by loud in-phase Mid.
              * Pure mono (mdct_side == 0) is skipped upstream and still costs 0 bits. */
-            float x_side = x_min * 0.52f;
+            float x_side = x_min * 0.36f;
             if (mdct_side) {
                 int s0 = sfb_l[b], s1 = sfb_l[b + 1];
                 float e_s = 0.0f;
                 for (int i = s0; i < s1; ++i) e_s += mdct_side[i] * mdct_side[i];
-                float bmld = e_s * 0.14f;
-                float floor_bmld = x_min * 0.0625f; /* cap BMLD at 12 dB */
+                float bmld = e_s * 0.025f;
+                float floor_bmld = x_min * 0.03125f; /* cap BMLD at 15 dB */
                 if (bmld < floor_bmld) bmld = floor_bmld;
                 float ath = t->ath_long[sfb_idx][b];
                 if (bmld < ath) bmld = ath;
@@ -529,7 +529,7 @@ static inline void mpeg_layer3_psychoacoustic_couple_ms(
                 float x_min = (xl < xr) ? xl : xr;
                 xmin_l_to_m[b] = x_min;
 
-                float x_side = x_min * 0.52f;
+                float x_side = x_min * 0.36f;
                 if (mdct_side) {
                     float e_s = 0.0f;
                     for (int k = 0; k < bw; ++k) {
@@ -539,8 +539,8 @@ static inline void mpeg_layer3_psychoacoustic_couple_ms(
                         float v = mdct_side[sb * 18 + w * 6 + in_sb];
                         e_s += v * v;
                     }
-                    float bmld = e_s * 0.14f;
-                    float floor_bmld = x_min * 0.0625f;
+                    float bmld = e_s * 0.025f;
+                    float floor_bmld = x_min * 0.03125f;
                     if (bmld < floor_bmld) bmld = floor_bmld;
                     if (bmld < ath) bmld = ath;
                     if (bmld < x_side) x_side = bmld;

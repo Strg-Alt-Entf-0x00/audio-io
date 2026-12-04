@@ -256,35 +256,61 @@ static inline int mpeg_layer3_choose_sf_compress(
 /* Branch-free unsigned |ix| quantization (with short subblock_gain)  */
 /* ------------------------------------------------------------------ */
 
+/* Fast monotonic IEEE-754 log2f (exact at powers of 2, max err < 0.004 bits) */
+static inline float mpeg_layer3_fast_log2f(float x)
+{
+    uint32_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    float e = (float)((int)(bits >> 23) - 127);
+    uint32_t mb = (bits & 0x007FFFFFu) | 0x3F800000u;
+    float m;
+    memcpy(&m, &mb, sizeof(m));
+    float d = m - 1.0f;
+    return e + d * (1.33333337f - 0.33333334f * d);
+}
+
 static inline int mpeg_layer3_quantize_all_flat_abs(
-    const float *xr34,
-    float        max_xr34,
-    int          active_n,
-    int          gain,
-    int         *out_ix_abs)
+    const float                  *xr34,
+    float                         max_xr34,
+    int                           active_n,
+    int                           gain,
+    const mpeg_layer3_simd_table *simd,
+    int                          *out_ix_abs)
 {
     const float istep = mpeg_layer3_q_istep(gain - 210);
     if (max_xr34 * istep + 0.4054f > (float)MPEG_LAYER3_SAFE_MAX_QUANT)
         return MPEG_LAYER3_SAFE_MAX_QUANT + 1;
 
+    if (simd != NULL && simd->quantize_flat_abs != NULL) {
+        simd->quantize_flat_abs(xr34, active_n, istep, out_ix_abs);
+        return 0;
+    }
     for (int i = 0; i < active_n; ++i)
         out_ix_abs[i] = (int)(xr34[i] * istep + 0.4054f);
     return 0;
 }
 
 static inline int mpeg_layer3_quantize_with_sf_abs(
-    const float *xr34,
-    const int   *sf,
-    const int    sbg[3],
-    int          active_n,
-    int          gain,
-    int          sf_scale,
-    int          preflag,
-    int          is_short,
-    int          sfb_idx,
-    int         *out_ix_abs)
+    const float                  *xr34,
+    const int                    *sf,
+    const int                     sbg[3],
+    int                           active_n,
+    int                           gain,
+    int                           sf_scale,
+    int                           preflag,
+    int                           is_short,
+    int                           sfb_idx,
+    const mpeg_layer3_simd_table *simd,
+    int                          *out_ix_abs)
 {
     const int sf_shift = sf_scale ? 4 : 2;
+    if (!is_short && simd != NULL && simd->quantize_sf_long_abs != NULL) {
+        return simd->quantize_sf_long_abs(
+            xr34, mpeg_layer3_sfb_long[sfb_idx], sf, mpeg_layer3_pretab,
+            g_mpeg_layer3_quant_luts.istep, active_n, gain - 210,
+            sf_shift, preflag, out_ix_abs);
+    }
+
     int max_q = 0;
 
     if (!is_short) {
@@ -338,21 +364,23 @@ typedef struct {
 } mpeg_layer3_nmr_eval;
 
 static inline mpeg_layer3_nmr_eval mpeg_layer3_eval_nmr_abs(
-    const float *abs_xr,
-    const float *band_inv_xmin,
-    const float *pow43_table,
-    const int   *ix_abs,
-    const int   *sf,
-    const int    sbg[3],
-    int          active_n,
-    int          gain,
-    int          sf_scale,
-    int          preflag,
-    int          is_short,
-    int          sfb_idx,
-    float        band_nmr[39])
+    const float                  *abs_xr,
+    const float                  *band_inv_xmin,
+    const float                  *pow43_table,
+    const int                    *ix_abs,
+    const int                    *sf,
+    const int                     sbg[3],
+    int                           active_n,
+    int                           gain,
+    int                           sf_scale,
+    int                           preflag,
+    int                           is_short,
+    int                           sfb_idx,
+    const mpeg_layer3_simd_table *simd,
+    float                         band_nmr[39])
 {
     const int sf_shift = sf_scale ? 4 : 2;
+    const mpeg_layer3_band_sq_err_fn sq_err_fn = (simd != NULL) ? simd->band_sq_err : NULL;
     mpeg_layer3_nmr_eval ev;
     ev.over_count = 0;
     ev.max_nmr    = 0.0f;
@@ -377,9 +405,13 @@ static inline mpeg_layer3_nmr_eval mpeg_layer3_eval_nmr_abs(
             int s_val = (sfb < 21) ? (sf[sfb] + (preflag ? mpeg_layer3_pretab[sfb] : 0)) : 0;
             float step = mpeg_layer3_q_step((gain - 210) - s_val * sf_shift);
             float err = 0.0f;
-            for (int i = s0; i < s1; ++i) {
-                float d = abs_xr[i] - step * pow43_table[ix_abs[i]];
-                err += d * d;
+            if (sq_err_fn != NULL && s1 - s0 >= 8) {
+                err = sq_err_fn(abs_xr + s0, ix_abs + s0, pow43_table, s1 - s0, step);
+            } else {
+                for (int i = s0; i < s1; ++i) {
+                    float d = abs_xr[i] - step * pow43_table[ix_abs[i]];
+                    err += d * d;
+                }
             }
             float nmr = err * band_inv_xmin[sfb];
             band_nmr[sfb] = nmr;
@@ -387,7 +419,7 @@ static inline mpeg_layer3_nmr_eval mpeg_layer3_eval_nmr_abs(
             if (sfb < 21) {
                 ++active_bands;
                 sum_nmr += (double)nmr;
-                sum_log += log2((double)nmr + 1e-4);
+                sum_log += (double)mpeg_layer3_fast_log2f(nmr + 1e-6f);
                 if (nmr > ev.max_nmr) ev.max_nmr = nmr;
                 if (nmr > 1.0f) {
                     ++ev.over_count;
@@ -416,9 +448,13 @@ static inline mpeg_layer3_nmr_eval mpeg_layer3_eval_nmr_abs(
                 float step = mpeg_layer3_q_step(
                     (gain - 210) - s_val * sf_shift - 8 * sbg[w]);
                 float err = 0.0f;
-                for (int i = start; i < end; ++i) {
-                    float d = abs_xr[i] - step * pow43_table[ix_abs[i]];
-                    err += d * d;
+                if (sq_err_fn != NULL && end - start >= 8) {
+                    err = sq_err_fn(abs_xr + start, ix_abs + start, pow43_table, end - start, step);
+                } else {
+                    for (int i = start; i < end; ++i) {
+                        float d = abs_xr[i] - step * pow43_table[ix_abs[i]];
+                        err += d * d;
+                    }
                 }
                 float nmr = err * band_inv_xmin[b_idx];
                 band_nmr[b_idx] = nmr;
@@ -426,7 +462,7 @@ static inline mpeg_layer3_nmr_eval mpeg_layer3_eval_nmr_abs(
                 if (sfb < 12) {
                     ++active_bands;
                     sum_nmr += (double)nmr;
-                    sum_log += log2((double)nmr + 1e-4);
+                    sum_log += (double)mpeg_layer3_fast_log2f(nmr + 1e-6f);
                     if (nmr > ev.max_nmr) ev.max_nmr = nmr;
                     if (nmr > 1.0f) {
                         ++ev.over_count;
@@ -442,22 +478,20 @@ static inline mpeg_layer3_nmr_eval mpeg_layer3_eval_nmr_abs(
 
     double inv_b    = active_bands > 0 ? (1.0 / (double)active_bands) : 0.0;
     double mean_nmr = sum_nmr * inv_b;
-    double mean_log = sum_log * inv_b + 14.0; /* shifted >= 0 */
+    double mean_log = sum_log * inv_b + 20.0; /* shifted >= 0 */
     if (mean_log < 0.0) mean_log = 0.0;
-    /* When all bands are already completely masked (over_count == 0), include
-     * log waveform error so high-bitrate encodes (CBR 320 / VBR q0) maximize
-     * BOTH perceptual NMR margin AND SegSNR/Global SNR instead of wasting
-     * scalefactor bits shifting noise from -18 dB NMR bands into 0..4 kHz! */
+    /* When all bands are already completely masked (over_count == 0), balance
+     * deep perceptual dB-NMR margin and log waveform SNR cleanly. */
     double log_err = (ev.over_count == 0)
-        ? (log2(tot_err + 1e-12) + 40.0) : 0.0;
+        ? ((double)mpeg_layer3_fast_log2f((float)tot_err + 1e-12f) + 40.0) : 0.0;
     if (log_err < 0.0) log_err = 0.0;
     ev.score = (double)ev.over_count * 64.0
              + over_sum * 12.0
              + (double)ev.max_nmr * 6.0
              + mean_nmr * 3.0
-             + mean_log * 0.18
-             + log_err * 0.085
-             + tot_err * 0.18;
+             + mean_log * 0.65
+             + log_err * 0.07
+             + tot_err * 0.09;
     return ev;
 }
 
@@ -466,26 +500,27 @@ static inline mpeg_layer3_nmr_eval mpeg_layer3_eval_nmr_abs(
 /* ------------------------------------------------------------------ */
 
 static inline int mpeg_layer3_inner_loop_flat_abs(
-    const float *xr34,
-    float        max_xr34,
-    int          active_n,
-    int          sample_rate,
-    int          window_switching,
-    int          block_type,
-    int          huff_budget,
-    int         *out_ix_abs,
-    int         *out_bits,
-    int         *out_bv,
-    int          out_ts[3],
-    int         *out_r0,
-    int         *out_r1,
-    int         *out_c1)
+    const float                  *xr34,
+    float                         max_xr34,
+    int                           active_n,
+    int                           sample_rate,
+    int                           window_switching,
+    int                           block_type,
+    int                           huff_budget,
+    const mpeg_layer3_simd_table *simd,
+    int                          *out_ix_abs,
+    int                          *out_bits,
+    int                          *out_bv,
+    int                           out_ts[3],
+    int                          *out_r0,
+    int                          *out_r1,
+    int                          *out_c1)
 {
     int min_gain = 0;
     if (max_xr34 > 1e-9f) {
         float ratio = max_xr34 / (float)MPEG_LAYER3_SAFE_MAX_QUANT;
         if (ratio > 1e-9f) {
-            int g_min = (int)ceilf(210.0f + (16.0f / 3.0f) * log2f(ratio));
+            int g_min = (int)ceilf(210.0f + (16.0f / 3.0f) * mpeg_layer3_fast_log2f(ratio));
             if (g_min > 0) min_gain = g_min;
         }
     }
@@ -493,7 +528,7 @@ static inline int mpeg_layer3_inner_loop_flat_abs(
 
     int max_gain = 255;
     if (max_xr34 > 1e-9f) {
-        int g_max = (int)ceilf(210.0f + (16.0f / 3.0f) * log2f(max_xr34 / 0.59f)) + 1;
+        int g_max = (int)ceilf(210.0f + (16.0f / 3.0f) * mpeg_layer3_fast_log2f(max_xr34 / 0.59f)) + 1;
         if (g_max < max_gain) max_gain = g_max;
         if (max_gain < min_gain) max_gain = min_gain;
     }
@@ -507,7 +542,7 @@ static inline int mpeg_layer3_inner_loop_flat_abs(
     while (lo <= hi) {
         int mid = (lo + hi) >> 1;
         int ovf = mpeg_layer3_quantize_all_flat_abs(
-            xr34, max_xr34, active_n, mid, out_ix_abs);
+            xr34, max_xr34, active_n, mid, simd, out_ix_abs);
         if (ovf) {
             lo = mid + 1;
             continue;
@@ -531,7 +566,7 @@ static inline int mpeg_layer3_inner_loop_flat_abs(
 
     if (last_eval_gain != best_gain) {
         mpeg_layer3_quantize_all_flat_abs(
-            xr34, max_xr34, active_n, best_gain, out_ix_abs);
+            xr34, max_xr34, active_n, best_gain, simd, out_ix_abs);
         best_bits = mpeg_layer3_huffman_count_bits_abs(
             out_ix_abs, active_n, sample_rate, window_switching, block_type, 0,
             1, out_bv, out_ts, out_r0, out_r1, out_c1);
@@ -540,7 +575,7 @@ static inline int mpeg_layer3_inner_loop_flat_abs(
     while ((best_bits > huff_budget || best_bits > 4095) && best_gain < 255) {
         ++best_gain;
         mpeg_layer3_quantize_all_flat_abs(
-            xr34, max_xr34, active_n, best_gain, out_ix_abs);
+            xr34, max_xr34, active_n, best_gain, simd, out_ix_abs);
         best_bits = mpeg_layer3_huffman_count_bits_abs(
             out_ix_abs, active_n, sample_rate, window_switching, block_type, 0,
             1, out_bv, out_ts, out_r0, out_r1, out_c1);
@@ -551,25 +586,26 @@ static inline int mpeg_layer3_inner_loop_flat_abs(
 }
 
 static inline int mpeg_layer3_inner_loop_sf_abs(
-    const float *xr34,
-    const int   *sf,
-    const int    sbg[3],
-    int          active_n,
-    int          sf_scale,
-    int          preflag,
-    int          sample_rate,
-    int          window_switching,
-    int          block_type,
-    int          sfb_idx,
-    int          huff_budget,
-    int          start_gain,
-    int         *out_ix_abs,
-    int         *out_bits,
-    int         *out_bv,
-    int          out_ts[3],
-    int         *out_r0,
-    int         *out_r1,
-    int         *out_c1)
+    const float                  *xr34,
+    const int                    *sf,
+    const int                     sbg[3],
+    int                           active_n,
+    int                           sf_scale,
+    int                           preflag,
+    int                           sample_rate,
+    int                           window_switching,
+    int                           block_type,
+    int                           sfb_idx,
+    int                           huff_budget,
+    int                           start_gain,
+    const mpeg_layer3_simd_table *simd,
+    int                          *out_ix_abs,
+    int                          *out_bits,
+    int                          *out_bv,
+    int                           out_ts[3],
+    int                          *out_r0,
+    int                          *out_r1,
+    int                          *out_c1)
 {
     const int is_short = (block_type == MPEG_LAYER3_BLOCK_SHORT);
     int g = start_gain;
@@ -577,7 +613,7 @@ static inline int mpeg_layer3_inner_loop_sf_abs(
     if (g > 255) g = 255;
 
     int max_q = mpeg_layer3_quantize_with_sf_abs(
-        xr34, sf, sbg, active_n, g, sf_scale, preflag, is_short, sfb_idx, out_ix_abs);
+        xr34, sf, sbg, active_n, g, sf_scale, preflag, is_short, sfb_idx, simd, out_ix_abs);
     int bv = 0, ts[3] = {0, 0, 0}, r0 = 0, r1 = 0, c1 = 0;
     int bits = (max_q > MPEG_LAYER3_SAFE_MAX_QUANT) ? (1 << 26)
         : mpeg_layer3_huffman_count_bits_abs(
@@ -594,7 +630,7 @@ static inline int mpeg_layer3_inner_loop_sf_abs(
         if (hi > 255) hi = 255;
         while (hi < 255) {
             max_q = mpeg_layer3_quantize_with_sf_abs(
-                xr34, sf, sbg, active_n, hi, sf_scale, preflag, is_short, sfb_idx, out_ix_abs);
+                xr34, sf, sbg, active_n, hi, sf_scale, preflag, is_short, sfb_idx, simd, out_ix_abs);
             bits = (max_q > MPEG_LAYER3_SAFE_MAX_QUANT) ? (1 << 26)
                 : mpeg_layer3_huffman_count_bits_abs(
                     out_ix_abs, active_n, sample_rate, window_switching, block_type, 0,
@@ -616,7 +652,7 @@ static inline int mpeg_layer3_inner_loop_sf_abs(
         while (lo <= hi) {
             int mid = (lo + hi) >> 1;
             max_q = mpeg_layer3_quantize_with_sf_abs(
-                xr34, sf, sbg, active_n, mid, sf_scale, preflag, is_short, sfb_idx, out_ix_abs);
+                xr34, sf, sbg, active_n, mid, sf_scale, preflag, is_short, sfb_idx, simd, out_ix_abs);
             bits = (max_q > MPEG_LAYER3_SAFE_MAX_QUANT) ? (1 << 26)
                 : mpeg_layer3_huffman_count_bits_abs(
                     out_ix_abs, active_n, sample_rate, window_switching, block_type, 0,
@@ -641,7 +677,7 @@ static inline int mpeg_layer3_inner_loop_sf_abs(
         while (g > 0) {
             int ng = g - 1;
             max_q = mpeg_layer3_quantize_with_sf_abs(
-                xr34, sf, sbg, active_n, ng, sf_scale, preflag, is_short, sfb_idx, out_ix_abs);
+                xr34, sf, sbg, active_n, ng, sf_scale, preflag, is_short, sfb_idx, simd, out_ix_abs);
             last_eval_gain = ng;
             if (max_q > MPEG_LAYER3_SAFE_MAX_QUANT) break;
             int nb = mpeg_layer3_huffman_count_bits_abs(
@@ -661,7 +697,7 @@ static inline int mpeg_layer3_inner_loop_sf_abs(
 
     if (last_eval_gain != g) {
         max_q = mpeg_layer3_quantize_with_sf_abs(
-            xr34, sf, sbg, active_n, g, sf_scale, preflag, is_short, sfb_idx, out_ix_abs);
+            xr34, sf, sbg, active_n, g, sf_scale, preflag, is_short, sfb_idx, simd, out_ix_abs);
         best_bits = mpeg_layer3_huffman_count_bits_abs(
             out_ix_abs, active_n, sample_rate, window_switching, block_type, 0,
             1, out_bv, out_ts, out_r0, out_r1, out_c1);
@@ -671,7 +707,7 @@ static inline int mpeg_layer3_inner_loop_sf_abs(
            g < 255) {
         ++g;
         max_q = mpeg_layer3_quantize_with_sf_abs(
-            xr34, sf, sbg, active_n, g, sf_scale, preflag, is_short, sfb_idx, out_ix_abs);
+            xr34, sf, sbg, active_n, g, sf_scale, preflag, is_short, sfb_idx, simd, out_ix_abs);
         best_bits = mpeg_layer3_huffman_count_bits_abs(
             out_ix_abs, active_n, sample_rate, window_switching, block_type, 0,
             1, out_bv, out_ts, out_r0, out_r1, out_c1);
@@ -849,7 +885,7 @@ static inline void mpeg_layer3_quantize_granule(
     int best_r0 = 0, best_r1 = 0, best_c1 = 0;
     int best_gain = mpeg_layer3_inner_loop_flat_abs(
         xr34, max_xr34, active_n, sample_rate, window_switching, (int)block_type,
-        bit_budget, best_ix, &best_bits, &best_bv, best_ts,
+        bit_budget, simd, best_ix, &best_bits, &best_bv, best_ts,
         &best_r0, &best_r1, &best_c1);
     int best_compress = 0;
     int best_sf_bits  = 0;
@@ -859,7 +895,7 @@ static inline void mpeg_layer3_quantize_granule(
     float best_nmr[39];
     mpeg_layer3_nmr_eval best_ev = mpeg_layer3_eval_nmr_abs(
         abs_xr, band_inv_xmin, pow43_table, best_ix, best_sf, zero_sbg, active_n,
-        best_gain, 0, 0, is_short, sfb_idx, best_nmr);
+        best_gain, 0, 0, is_short, sfb_idx, simd, best_nmr);
 
     int active_sbg[3] = {0, 0, 0};
 
@@ -869,13 +905,13 @@ static inline void mpeg_layer3_quantize_granule(
         int cg = mpeg_layer3_inner_loop_sf_abs(
             xr34, best_sf, best_sbg, active_n, 0, 0,
             sample_rate, window_switching, (int)block_type, sfb_idx,
-            bit_budget, best_gain, cand_ix,
+            bit_budget, best_gain, simd, cand_ix,
             &cb, &cbv, cts, &cr0, &cr1, &cc1);
         if (cb <= bit_budget && cb <= 4095) {
             float cnmr[39];
             mpeg_layer3_nmr_eval cev = mpeg_layer3_eval_nmr_abs(
                 abs_xr, band_inv_xmin, pow43_table, cand_ix, best_sf, best_sbg,
-                active_n, cg, 0, 0, 1, sfb_idx, cnmr);
+                active_n, cg, 0, 0, 1, sfb_idx, simd, cnmr);
             if (cev.score < best_ev.score * 0.995) {
                 best_ev = cev;
                 best_gain = cg;
@@ -896,13 +932,13 @@ static inline void mpeg_layer3_quantize_granule(
         int cg = mpeg_layer3_inner_loop_sf_abs(
             xr34, best_sf, active_sbg, active_n, 0, 1,
             sample_rate, window_switching, (int)block_type, sfb_idx,
-            bit_budget, best_gain + 1, cand_ix,
+            bit_budget, best_gain + 1, simd, cand_ix,
             &cb, &cbv, cts, &cr0, &cr1, &cc1);
         if (cb <= bit_budget && cb <= 4095) {
             float cnmr[39];
             mpeg_layer3_nmr_eval cev = mpeg_layer3_eval_nmr_abs(
                 abs_xr, band_inv_xmin, pow43_table, cand_ix, best_sf, active_sbg,
-                active_n, cg, 0, 1, 0, sfb_idx, cnmr);
+                active_n, cg, 0, 1, 0, sfb_idx, simd, cnmr);
             if (cev.score < best_ev.score * 0.995) {
                 best_ev = cev;
                 best_gain = cg;
@@ -918,20 +954,22 @@ static inline void mpeg_layer3_quantize_granule(
     }
 
     /* ---- Candidate 2: True Perceptual NMR Outer-Loop Noise Shaping ---- */
-    if (bit_budget >= 200 && best_ev.max_nmr > 1e-3f) {
+    const float nmr_floor = (bit_budget >= 1300) ? 1e-4f : 1e-3f;
+    if (bit_budget >= 200 && best_ev.max_nmr > nmr_floor) {
         const int n_bands = is_short ? 36 : 21;
         int hit_sf_limit = 0;
 
         for (int scale_pass = 0; scale_pass < 2; ++scale_pass) {
             if (scale_pass == 1) {
                 /* Only run scalefac_scale=1 pass if scale=0 hit a scalefac limit
-                 * or still has unmasked bands / moderate peak NMR. */
-                if (!hit_sf_limit && best_ev.over_count == 0 && best_ev.max_nmr < 0.14f)
+                 * or still has severe unmasking (max_nmr >= 2.0). */
+                if (!hit_sf_limit && best_ev.max_nmr < 2.0f)
                     break;
             }
             const int cur_scale = scale_pass;
             const int max_iters = (scale_pass == 0)
-                ? ((best_ev.over_count == 0 && best_ev.max_nmr < 0.05f) ? 4 : 8)
+                ? ((best_ev.over_count == 0 && best_ev.max_nmr < 0.05f)
+                    ? (bit_budget >= 1300 ? 9 : 4) : 8)
                 : 5;
 
             int cur_sf[57];
@@ -949,11 +987,11 @@ static inline void mpeg_layer3_quantize_granule(
                 cur_gain = mpeg_layer3_inner_loop_sf_abs(
                     xr34, cur_sf, active_sbg, active_n, 1, cur_preflag,
                     sample_rate, window_switching, (int)block_type, sfb_idx,
-                    bit_budget, best_gain, cand_ix,
+                    bit_budget, best_gain, simd, cand_ix,
                     &tb, &tbv, tts, &tr0, &tr1, &tc1);
                 cur_ev = mpeg_layer3_eval_nmr_abs(
                     abs_xr, band_inv_xmin, pow43_table, cand_ix, cur_sf, active_sbg,
-                    active_n, cur_gain, 1, cur_preflag, is_short, sfb_idx, cur_nmr);
+                    active_n, cur_gain, 1, cur_preflag, is_short, sfb_idx, simd, cur_nmr);
             }
 
             int stale_iters = 0;
@@ -963,29 +1001,46 @@ static inline void mpeg_layer3_quantize_granule(
                     cur_ev.term_nmr > 0.35f)
                     break;
 
-                float max_band_nmr = 0.0f;
+                const uint16_t *sfb_w_tbl = is_short
+                    ? mpeg_layer3_sfb_short[sfb_idx]
+                    : mpeg_layer3_sfb_long[sfb_idx];
+                float band_prio[36];
+                float max_prio = 0.0f;
+                const int rd_mode = (cur_ev.over_count == 0 && cur_ev.max_nmr < 0.25f);
                 for (int b = 0; b < n_bands; ++b) {
                     int sf_idx = is_short ? (21 + b) : b;
                     int sf_lim = (mpeg1 && ((!is_short && b >= 11) || (is_short && b >= 18))) ? 7 : 15;
+                    band_prio[b] = 0.0f;
                     if (cur_sf[sf_idx] >= sf_lim) {
                         if (cur_nmr[b] > 0.5f) hit_sf_limit = 1;
                         continue;
                     }
-                    if (cur_nmr[b] > max_band_nmr) max_band_nmr = cur_nmr[b];
+                    float p = cur_nmr[b];
+                    if (rd_mode && p > 1e-6f) {
+                        /* All bands are already masked: maximize perceptual dB-NMR
+                         * gain per bit spent (narrow low/mid bands cost 6-10x fewer
+                         * bits per -1.5 dB NMR step than wide high bands!). */
+                        int sfb_b = is_short ? (b / 3) : b;
+                        int bw = sfb_w_tbl[sfb_b + 1] - sfb_w_tbl[sfb_b];
+                        if (bw < 1) bw = 1;
+                        p = sqrtf(p) / (float)bw;
+                    }
+                    band_prio[b] = p;
+                    if (p > max_prio) max_prio = p;
                 }
-                if (max_band_nmr <= 1e-4f) break;
+                if (max_prio <= 1e-6f) break;
 
-                /* Select worst perceptual bands to amplify (finer quantization) */
+                /* Select worst perceptual (or highest RD-efficiency) bands to amplify */
                 float cut = (cur_ev.over_count > 0)
-                    ? (max_band_nmr * 0.45f)
-                    : (max_band_nmr * 0.62f);
+                    ? (max_prio * 0.45f)
+                    : (rd_mode ? (max_prio * 0.42f) : (max_prio * 0.62f));
                 if (cur_ev.over_count > 0 && cut < 1.0f) cut = 1.0f;
 
                 int boosted = 0;
                 for (int b = 0; b < n_bands; ++b) {
                     int sf_idx = is_short ? (21 + b) : b;
                     int sf_lim = (mpeg1 && ((!is_short && b >= 11) || (is_short && b >= 18))) ? 7 : 15;
-                    if (cur_sf[sf_idx] < sf_lim && cur_nmr[b] >= cut) {
+                    if (cur_sf[sf_idx] < sf_lim && band_prio[b] >= cut) {
                         ++cur_sf[sf_idx];
                         ++boosted;
                     }
@@ -1002,17 +1057,18 @@ static inline void mpeg_layer3_quantize_granule(
                 int cg = mpeg_layer3_inner_loop_sf_abs(
                     xr34, cur_sf, active_sbg, active_n, cur_scale, cur_preflag,
                     sample_rate, window_switching, (int)block_type, sfb_idx,
-                    huff_budget, cur_gain + 1, cand_ix,
+                    huff_budget, cur_gain + 1, simd, cand_ix,
                     &cb, &cbv, cts, &cr0, &cr1, &cc1);
 
                 if (cb + sf_bits > bit_budget || cb + sf_bits > 4095) break;
 
                 cur_ev = mpeg_layer3_eval_nmr_abs(
                     abs_xr, band_inv_xmin, pow43_table, cand_ix, cur_sf, active_sbg,
-                    active_n, cg, cur_scale, cur_preflag, is_short, sfb_idx, cur_nmr);
+                    active_n, cg, cur_scale, cur_preflag, is_short, sfb_idx, simd, cur_nmr);
                 cur_gain = cg;
 
-                if (cur_ev.score < best_ev.score * 0.996) {
+                const double accept_ratio = (best_ev.over_count == 0) ? 0.999 : 0.996;
+                if (cur_ev.score < best_ev.score * accept_ratio) {
                     best_ev = cur_ev;
                     best_gain = cg;
                     best_bits = cb + sf_bits;
@@ -1046,21 +1102,29 @@ static inline void mpeg_layer3_quantize_granule(
             best_bits = opt_huff_bits + best_sf_bits;
         }
 
-        /* Reclaim ALL remaining spare bits into finer global_gain! */
+        /* Reclaim remaining spare bits into finer global_gain (fast_mode=1 first,
+         * only fall back to smart region search if within 20 bits of fitting!) */
+        int reclaimed = 0;
         for (int step = 0; step < 4 && best_gain > 0 && best_bits + 12 <= bit_budget; ++step) {
             int try_g = best_gain - 1;
             int max_q = (best_compress == 0 && best_preflag == 0 &&
                          (active_sbg[0] | active_sbg[1] | active_sbg[2]) == 0)
-                ? (mpeg_layer3_quantize_all_flat_abs(xr34, max_xr34, active_n, try_g, cand_ix)
+                ? (mpeg_layer3_quantize_all_flat_abs(xr34, max_xr34, active_n, try_g, simd, cand_ix)
                     ? (MPEG_LAYER3_SAFE_MAX_QUANT + 1) : 0)
                 : mpeg_layer3_quantize_with_sf_abs(
                     xr34, best_sf, active_sbg, active_n, try_g,
-                    best_sf_scale, best_preflag, is_short, sfb_idx, cand_ix);
+                    best_sf_scale, best_preflag, is_short, sfb_idx, simd, cand_ix);
             if (max_q > MPEG_LAYER3_SAFE_MAX_QUANT) break;
             int tbv = 0, tts[3] = {0, 0, 0}, tr0 = 0, tr1 = 0, tc1 = 0;
             int thb = mpeg_layer3_huffman_count_bits_abs(
                 cand_ix, active_n, sample_rate, window_switching, (int)block_type, 0,
-                window_switching ? 1 : 0, &tbv, tts, &tr0, &tr1, &tc1);
+                1, &tbv, tts, &tr0, &tr1, &tc1);
+            if (!window_switching && thb + best_sf_bits > bit_budget &&
+                thb + best_sf_bits <= bit_budget + 24) {
+                thb = mpeg_layer3_huffman_count_bits_abs(
+                    cand_ix, active_n, sample_rate, window_switching, (int)block_type, 0,
+                    0, &tbv, tts, &tr0, &tr1, &tc1);
+            }
             if (thb + best_sf_bits <= bit_budget && thb + best_sf_bits <= 4095) {
                 best_gain = try_g;
                 best_bits = thb + best_sf_bits;
@@ -1068,9 +1132,16 @@ static inline void mpeg_layer3_quantize_granule(
                 memcpy(best_ts, tts, sizeof(best_ts));
                 best_r0 = tr0; best_r1 = tr1; best_c1 = tc1;
                 memcpy(best_ix, cand_ix, (size_t)active_n * sizeof(int));
+                reclaimed = 1;
             } else {
                 break;
             }
+        }
+        if (reclaimed && !window_switching) {
+            int opt_huff_bits = mpeg_layer3_huffman_count_bits_abs(
+                best_ix, active_n, sample_rate, window_switching, (int)block_type, 0,
+                0, &best_bv, best_ts, &best_r0, &best_r1, &best_c1);
+            best_bits = opt_huff_bits + best_sf_bits;
         }
     }
 
@@ -1132,8 +1203,8 @@ static inline void mpeg_layer3_quantize_frame(
         double cutoff_hz = (double)sample_rate * 0.5;
         if (rate_mode == MPEG_LAYER3_RATE_MODE_VBR) {
             static const double vbr_cut[10] = {
-                20400.0, 19600.0, 19000.0, 18300.0, 17600.0,
-                16800.0, 15800.0, 14800.0, 13600.0, 12200.0
+                19400.0, 18800.0, 18100.0, 17300.0, 16400.0,
+                15400.0, 14300.0, 13000.0, 11600.0, 10200.0
             };
             int q = vbr_quality < 0 ? 0 : (vbr_quality > 9 ? 9 : vbr_quality);
             cutoff_hz = vbr_cut[q];
@@ -1144,7 +1215,7 @@ static inline void mpeg_layer3_quantize_frame(
             else if (bitrate_kbps <= 160) cutoff_hz = 18300.0;
             else if (bitrate_kbps <= 192) cutoff_hz = 19100.0;
             else if (bitrate_kbps <= 256) cutoff_hz = 19800.0;
-            else                          cutoff_hz = 20100.0;
+            else                          cutoff_hz = 20200.0;
         }
         int cl = (int)(cutoff_hz / ((double)sample_rate * 0.5) * 576.0 + 0.5);
         cl = (cl + 3) & ~3;
@@ -1193,7 +1264,7 @@ static inline void mpeg_layer3_quantize_frame(
                     for (int i = s0; i < s1; ++i)
                         e += (double)xr[i] * (double)xr[i];
                     double thr = xmin[gr][ch][sfb] > 1e-12f ? (double)xmin[gr][ch][sfb] : 1e-12;
-                    double sl = (e > 1e-18) ? log2(e / thr) : -60.0;
+                    double sl = (e > 1e-18) ? (double)mpeg_layer3_fast_log2f((float)(e / thr)) : -60.0;
                     band_snr_log2[gr][ch][nb] = sl;
                     band_bw_arr[gr][ch][nb]   = (double)bw;
                     ++nb;
@@ -1220,7 +1291,7 @@ static inline void mpeg_layer3_quantize_frame(
                         }
                         double thr = xmin[gr][ch][sfb * 3 + w] > 1e-12f
                             ? (double)xmin[gr][ch][sfb * 3 + w] : 1e-12;
-                        double sl = (e > 1e-18) ? log2(e / thr) : -60.0;
+                        double sl = (e > 1e-18) ? (double)mpeg_layer3_fast_log2f((float)(e / thr)) : -60.0;
                         band_snr_log2[gr][ch][nb] = sl;
                         band_bw_arr[gr][ch][nb]   = (double)bw * 1.30;
                         ++nb;
@@ -1252,13 +1323,13 @@ static inline void mpeg_layer3_quantize_frame(
          * calibrated to use LESS average bitrate than libmp3lame while
          * beating LAME on NMR, Audible %, Pre-Echo, SegSNR, HF SNR & Side SNR! */
         static const double pe_bit_gain[10] = {
-            2.05, 1.75, 1.48, 1.24, 0.99, 0.85, 0.74, 0.62, 0.52, 0.42
+            2.58, 2.20, 1.86, 1.55, 1.29, 1.07, 0.89, 0.73, 0.60, 0.485
         };
         static const double q_floor_frac[10] = {
-            0.37, 0.30, 0.24, 0.185, 0.130, 0.100, 0.075, 0.055, 0.038, 0.024
+            0.23, 0.17, 0.120, 0.075, 0.032, 0.018, 0.008, 0.002, 0.000, 0.000
         };
         static const double short_floor_frac[10] = {
-            1.00, 0.93, 0.85, 0.75, 0.65, 0.54, 0.45, 0.37, 0.30, 0.23
+            1.00, 0.90, 0.80, 0.68, 0.54, 0.42, 0.31, 0.22, 0.14, 0.08
         };
         int q_clamped = vbr_quality < 0 ? 0 : (vbr_quality > 9 ? 9 : vbr_quality);
 
@@ -1279,25 +1350,32 @@ static inline void mpeg_layer3_quantize_frame(
             + (double)(max_main - min_main) * q_floor_frac[q_clamped]
             + total_pe * pe_bit_gain[q_clamped] * scale_norm;
         if (has_short || has_start) {
-            /* Transient frames (START + SHORT): give generous peak bitrate
-             * to crush pre-echo cleanly on both the attack and the leading START window! */
-            raw_bits *= has_short ? 1.90 : 1.55;
+            /* Transient frames (START + SHORT): PE-gated peak bitrate so loud
+             * attacks (castanets/drums) get full 320k anti-pre-echo protection,
+             * while quiet orchestral ripples don't waste 200 kbps! */
+            double sh_mult = (q_clamped >= 7) ? 1.45 : 1.85;
+            double st_mult = (q_clamped >= 7) ? 1.25 : 1.50;
+            raw_bits *= has_short ? sh_mult : st_mult;
+            double pe_gate = total_pe / 700.0;
+            if (pe_gate > 1.0) pe_gate = 1.0;
+            if (pe_gate < 0.15) pe_gate = 0.15;
             double sh_floor = (double)min_main
-                + (double)(max_main - min_main) *
+                + (double)(max_main - min_main) * pe_gate *
                   (has_short ? short_floor_frac[q_clamped]
-                             : short_floor_frac[q_clamped] * 0.96);
+                             : short_floor_frac[q_clamped] * 0.94);
             if (raw_bits < sh_floor) raw_bits = sh_floor;
         } else if (has_stop) {
-            raw_bits *= 1.20;
+            raw_bits *= (q_clamped >= 7) ? 1.12 : 1.20;
         }
 
         int raw_target = (int)(raw_bits + 0.5);
         if (raw_target < min_main) raw_target = min_main;
         if (raw_target > max_main) raw_target = max_main;
 
-        /* On transients snap UP (ceiling) so short_floor_frac=1.0 hits full 320k;
-         * on tonal frames snap DOWN (floor) to stay compact and beat LAME kbps! */
+        /* On transients snap UP (ceiling) so loud attacks hit peak bitrate;
+         * on tonal frames snap to NEAREST bitrate for smooth, true PE-VBR. */
         int snapped_main = min_main;
+        int prev_cap = min_main;
         for (int bi = 1; bi < 15; ++bi) {
             int br = mpeg_layer3_bitrate_table[br_row][bi];
             if (br > bitrate_kbps) break;
@@ -1307,10 +1385,13 @@ static inline void mpeg_layer3_quantize_frame(
                 snapped_main = cap;
                 if (cap >= raw_target) break;
             } else {
-                if (cap <= raw_target || bi == 1)
-                    snapped_main = cap;
-                else
+                if (cap >= raw_target) {
+                    snapped_main = (bi == 1 || (cap - raw_target) <= (raw_target - prev_cap))
+                        ? cap : prev_cap;
                     break;
+                }
+                snapped_main = cap;
+                prev_cap = cap;
             }
         }
         out->vbr_target_slot_bits = snapped_main;

@@ -68,7 +68,8 @@ struct mpeg_layer3_decoder {
     uint8_t main_data_window[MPEG_LAYER3_RESERVOIR_SIZE * 2];
 
     /* IMDCT overlap-add state: 32 subbands × 18 samples × 2 channels */
-    float overlap[2][32][18];
+    float    overlap[2][32][18];
+    uint32_t overlap_nonzero_mask[2];
 
     /* Polyphase synthesis filterbank state: 2 channels × 1024-sample ring */
     float synth_buf[2][MPEG_LAYER3_SYNTH_BUF_SIZE];
@@ -132,6 +133,8 @@ void mpeg_layer3_decoder_reset(mpeg_layer3_decoder *dec) {
     dec->reservoir_head  = 0;
     dec->reservoir_bytes = 0;
     memset(dec->overlap,   0, sizeof(dec->overlap));
+    dec->overlap_nonzero_mask[0] = 0u;
+    dec->overlap_nonzero_mask[1] = 0u;
     memset(dec->synth_buf, 0, sizeof(dec->synth_buf));
     dec->synth_pos[0] = 1024;
     dec->synth_pos[1] = 1024;
@@ -211,6 +214,7 @@ int mpeg_layer3_decoder_decode(
 
     for (int gr = 0; gr < n_granules; ++gr) {
         float xr_ch[2][576];            /* frequency lines per channel */
+        int   nonzero_end[2] = {0, 0};
         for (int ch = 0; ch < n_channels; ++ch) {
             int ix[576];                /* Huffman-decoded integers    */
             int *scalefac = scalefac_values[gr][ch];
@@ -223,7 +227,7 @@ int mpeg_layer3_decoder_decode(
                 intensity_pos_invalid[gr][ch]);
 
             /* Step 5 */
-            int nonzero_end = mpeg_layer3_huffman_decode_fast(&main_reader,
+            nonzero_end[ch] = mpeg_layer3_huffman_decode_fast(&main_reader,
                 &dec->side_info, &dec->header, gr, ch, ix,
                 part2_start + (size_t)dec->side_info.gr[gr][ch].part2_3_length);
             size_t part2_3_end =
@@ -235,7 +239,7 @@ int mpeg_layer3_decoder_decode(
                 int nonzero = 0;
                 int max_abs = 0;
                 double quant_energy = 0.0;
-                for (int i = 0; i < nonzero_end; ++i) {
+                for (int i = 0; i < nonzero_end[ch]; ++i) {
                     if (ix[i] != 0) ++nonzero;
                     if (abs(ix[i]) > max_abs) max_abs = abs(ix[i]);
                     quant_energy += (double)ix[i] * (double)ix[i];
@@ -251,33 +255,49 @@ int mpeg_layer3_decoder_decode(
 
             /* Step 6 */
             mpeg_layer3_requantize_limit(&dec->side_info, gr, ch,
-                ix, scalefac, &dec->header, xr_ch[ch], nonzero_end);
+                ix, scalefac, &dec->header, xr_ch[ch], nonzero_end[ch]);
         }
 
         /* Steps 7-12 operate on both channels together */
         /* Step 7: Short-block reorder (if applicable) */
-        for (int ch = 0; ch < n_channels; ++ch)
-            mpeg_layer3_short_block_reorder(
-                &dec->side_info, gr, ch, &dec->header, xr_ch[ch]);
+        for (int ch = 0; ch < n_channels; ++ch) {
+            const mpeg_layer3_granule_side_info *g = &dec->side_info.gr[gr][ch];
+            if (g->window_switching && g->block_type == 2) {
+                mpeg_layer3_short_block_reorder(
+                    &dec->side_info, gr, ch, &dec->header, xr_ch[ch]);
+                nonzero_end[ch] = 576;
+            }
+        }
 
         /* Step 8: Stereo reconstruction (MS + Intensity) */
-        if (n_channels == 2)
-            mpeg_layer3_stereo_reconstruct(
-                &dec->side_info, gr, &dec->header,
-                scalefac_values[gr][1],
-                intensity_pos_invalid[gr][1], xr_ch[0], xr_ch[1]);
+        if (n_channels == 2 &&
+            (dec->header.ms_stereo || dec->header.intensity_stereo)) {
+            int max_nz = nonzero_end[0] > nonzero_end[1] ? nonzero_end[0] : nonzero_end[1];
+            if (dec->header.ms_stereo && !dec->header.intensity_stereo) {
+                mpeg_layer3_ms_stereo_apply(xr_ch[0], xr_ch[1], 0, max_nz);
+            } else {
+                mpeg_layer3_stereo_reconstruct(
+                    &dec->side_info, gr, &dec->header,
+                    scalefac_values[gr][1],
+                    intensity_pos_invalid[gr][1], xr_ch[0], xr_ch[1]);
+            }
+            nonzero_end[0] = max_nz;
+            nonzero_end[1] = max_nz;
+        }
 
-        /* Steps 9-12: per-channel */
+        /* Steps 9-11: per-channel antialias, IMDCT, frequency inversion */
+        float time_samples[2][32][18];
+        int   active_sb[2] = {0, 0};
         for (int ch = 0; ch < n_channels; ++ch) {
             /* Step 9 */
-            mpeg_layer3_antialias_apply(&dec->side_info, gr, ch, xr_ch[ch]);
+            int xr_active_sb = mpeg_layer3_antialias_apply_limit(
+                &dec->side_info, gr, ch, xr_ch[ch], nonzero_end[ch]);
 
-            /* Step 10 + 11 */
-            float time_samples[32][18];
-            mpeg_layer3_imdct_and_windowing(
-                &dec->side_info, gr, ch, xr_ch[ch],
-                dec->overlap[ch], time_samples,
-                &dec->simd);
+            /* Step 10 */
+            active_sb[ch] = mpeg_layer3_imdct_and_windowing_fast(
+                &dec->side_info, gr, ch, xr_ch[ch], xr_active_sb,
+                dec->overlap[ch], &dec->overlap_nonzero_mask[ch],
+                time_samples[ch], &dec->simd);
             if (dec->trace_file) {
                 for (int probe_sb = 0; probe_sb < 32; ++probe_sb)
                     for (int probe_i = 0; probe_i < 18; ++probe_i)
@@ -289,16 +309,26 @@ int mpeg_layer3_decoder_decode(
                             break;
                         }
             }
-            mpeg_layer3_frequency_invert(time_samples);
+            /* Step 11 */
+            mpeg_layer3_frequency_invert_limit(time_samples[ch], active_sb[ch]);
+        }
 
-            /* Step 12 */
-            mpeg_layer3_synthesis_filter_run(
-                time_samples,
-                dec->synth_buf[ch], &dec->synth_pos[ch],
-                pcm_out + (total_samples * n_channels) + ch,
-                n_channels,
+        /* Step 12: Polyphase synthesis filterbank */
+        if (n_channels == 2) {
+            mpeg_layer3_synthesis_filter_run_stereo(
+                time_samples[0], active_sb[0],
+                time_samples[1], active_sb[1],
+                dec->synth_buf[0], &dec->synth_pos[0],
+                dec->synth_buf[1], &dec->synth_pos[1],
+                pcm_out + (total_samples * 2),
                 &dec->simd);
-
+        } else {
+            mpeg_layer3_synthesis_filter_run_active(
+                time_samples[0], active_sb[0],
+                dec->synth_buf[0], &dec->synth_pos[0],
+                pcm_out + total_samples,
+                1,
+                &dec->simd);
         }
         total_samples += MPEG_LAYER3_SAMPLES_PER_GRANULE;
     }

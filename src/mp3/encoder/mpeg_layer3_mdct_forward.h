@@ -226,30 +226,33 @@ static inline void mpeg_layer3_mdct_forward_compute(
     float                       *out_mdct,      /* 576 */
     const mpeg_layer3_simd_table *simd)
 {
-    (void)simd;
-
     const float *w_long = mpeg_layer3_window_get((int)block_type);
     const float inv3 = 1.0f / 3.0f;
 
-    for (int sb = 0; sb < 32; ++sb) {
-        float in36[36];
-        for (int i = 0; i < 18; ++i)
-            in36[i] = overlap[sb][i];
-        for (int i = 0; i < 18; ++i) {
-            float s = subband[i][sb];
-            in36[18 + i] = s;
-            overlap[sb][i] = s;
-        }
-
-        if (block_type == MPEG_LAYER3_BLOCK_SHORT) {
-            for (int w = 0; w < 3; ++w) {
-                float out6[6];
-                mpeg_layer3_mdct12_forward_scalar(in36 + (w + 1) * 6, out6);
-                for (int k = 0; k < 6; ++k)
-                    out_mdct[sb * 18 + w * 6 + k] = out6[k] * inv3;
+    if (block_type != MPEG_LAYER3_BLOCK_SHORT &&
+        simd != NULL && simd->mdct36_forward_32 != NULL) {
+        simd->mdct36_forward_32(subband, overlap, w_long, out_mdct);
+    } else {
+        for (int sb = 0; sb < 32; ++sb) {
+            float in36[36];
+            for (int i = 0; i < 18; ++i)
+                in36[i] = overlap[sb][i];
+            for (int i = 0; i < 18; ++i) {
+                float s = subband[i][sb];
+                in36[18 + i] = s;
+                overlap[sb][i] = s;
             }
-        } else {
-            mpeg_layer3_mdct36_forward_scalar(in36, w_long, out_mdct + sb * 18);
+
+            if (block_type == MPEG_LAYER3_BLOCK_SHORT) {
+                for (int w = 0; w < 3; ++w) {
+                    float out6[6];
+                    mpeg_layer3_mdct12_forward_scalar(in36 + (w + 1) * 6, out6);
+                    for (int k = 0; k < 6; ++k)
+                        out_mdct[sb * 18 + w * 6 + k] = out6[k] * inv3;
+                }
+            } else {
+                mpeg_layer3_mdct36_forward_scalar(in36, w_long, out_mdct + sb * 18);
+            }
         }
     }
 

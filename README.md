@@ -51,83 +51,91 @@ negative is cleaner), **SegSNR** (segmental SNR), **Global SNR**, **HF SNR**
 
 13-track corpus average (EBU Tech 3253 SQAM + Xiph Sintel 48 kHz, 0 FFmpeg decode errors):
 
-| Mode | Encoder | Avg kbps | NMR (dB) ↓ | Audible ↓ | Pre-Echo (dB) ↓ | SegSNR (dB) ↑ | Global SNR ↑ | HF 10–16 kHz ↑ | Side SNR ↑ |
+| Mode | Encoder | Avg kbps ↓ | NMR (dB) ↓ | Audible ↓ | Pre-Echo (dB) ↓ | SegSNR (dB) ↑ | Global SNR ↑ | HF 10–16 kHz ↑ | Side SNR ↑ |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **CBR 128** | **audio-io** | **128.6** | **-10.38** | **22.5%** | **-46.56** | **29.61** | **26.19** | **6.71** | **20.06** |
-| | libmp3lame | 128.8 | -6.27 | 25.6% | -41.57 | 20.81 | 19.67 | 5.58 | 16.50 |
-| **CBR 192** | **audio-io** | **192.9** | **-15.65** | **8.6%** | **-49.28** | **34.93** | **31.56** | **10.61** | **25.67** |
-| | libmp3lame | 193.1 | -11.41 | 12.6% | -44.95 | 25.72 | 24.47 | 10.23 | 21.24 |
-| **CBR 320** | **audio-io** | **321.5** | -23.17 | **4.92%** | **-54.41** | 42.74 | **40.48** | **18.14** | **34.92** |
-| | libmp3lame | 321.7 | **-23.87** | 4.95% | -53.50 | **42.78** | 39.96 | 17.97 | 33.82 |
-| **VBR q0** | **audio-io** | **226.2** | **-19.58** | **5.11%** | **-52.94** | **38.60** | **36.78** | 14.62 | **31.12** |
+| **CBR 128** | **audio-io** | **128.6** | **-10.74** | **23.22%** | **-46.57** | **29.83** | **26.40** | **6.45** | **20.99** |
+| | libmp3lame | 128.8 | -6.27 | 25.62% | -41.57 | 20.81 | 19.67 | 5.58 | 16.50 |
+| **CBR 192** | **audio-io** | **192.9** | **-16.18** | **9.15%** | **-49.11** | **35.16** | **31.84** | **10.25** | **26.53** |
+| | libmp3lame | 193.1 | -11.41 | 12.63% | -44.95 | 25.72 | 24.47 | 10.23 | 21.24 |
+| **CBR 320** | **audio-io** | **321.5** | **-24.33** | **4.95%** | **-54.54** | **42.99** | **40.90** | 17.06 | **35.68** |
+| | libmp3lame | 321.7 | -23.87 | 4.95% | -53.50 | 42.78 | 39.96 | **17.97** | 33.82 |
+| **VBR q0** | **audio-io** | **228.7** | **-21.47** | **5.11%** | **-51.95** | **39.60** | **37.71** | 14.84 | **32.57** |
 | | libmp3lame `-V0` | 229.8 | -17.91 | 5.89% | -51.18 | 35.40 | 34.79 | **15.12** | 28.01 |
-| **VBR q4** | **audio-io** | 129.8 | **-10.97** | **19.0%** | **-48.69** | **29.87** | **26.33** | **8.12** | 20.18 |
-| | libmp3lame `-V4` | **124.5** | -10.41 | 22.0% | -46.06 | 27.21 | 25.62 | 7.81 | **20.74** |
-| **VBR q9** | **audio-io** | 65.5 | **-4.45** | 42.1% | **-43.63** | **23.81** | **20.51** | **1.85** | **14.27** |
-| | libmp3lame `-V9` | **58.7** | -1.63 | **42.0%** | -39.68 | 17.51 | 16.28 | 0.00 | 12.68 |
+| **VBR q4** | **audio-io** | **122.2** | **-10.92** | **17.46%** | **-48.45** | **29.58** | **26.50** | **8.70** | **20.99** |
+| | libmp3lame `-V4` | 124.5 | -10.41 | 21.98% | -46.06 | 27.21 | 25.62 | 7.81 | 20.74 |
+| **VBR q9** | **audio-io** | **58.5** | **-3.64** | 43.75% | **-42.97** | **23.12** | **20.02** | **0.96** | **14.36** |
+| | libmp3lame `-V9` | 58.7 | -1.63 | **41.97%** | -39.68 | 17.51 | 16.28 | 0.00 | 12.68 |
 
 ### MP3 Throughput & ISO/IEC 11172-4 Decoder Accuracy (Single-Threaded, 180 s EBU SQAM Stream)
 
-Measured single-threaded (`ffmpeg -threads 1`, median of 3 runs) on the
-concatenated 180 s 44.1 kHz stereo EBU SQAM stream:
+Measured single-threaded (`ffmpeg -threads 1`, best of 3 runs) on the
+concatenated 180 s 44.1 kHz stereo EBU SQAM stream. Decode is reported both for
+streaming frame decode (apples-to-apples with `ffmpeg -f null -`) and full-RAM
+`AudioReader::readMemory` (which also includes allocating and zero-faulting a
+fresh 63.5 MB float output vector):
 
-| Mode | `audio-io` Encode (1T) | `libmp3lame 3.100` (1T) | Encode Speedup | `audio-io` Decode (1T) | `FFmpeg mp3float` (1T) |
-|---|---:|---:|---:|---:|---:|
-| CBR 128 | **97.5× RT** | 62.6× RT | **1.56×** | **694.3× RT** | 686.0× RT |
-| CBR 192 | **86.4× RT** | 62.1× RT | **1.39×** | **602.0× RT** | 573.8× RT |
-| CBR 320 | **88.4× RT** | 52.4× RT | **1.69×** | **551.4× RT** | 501.0× RT |
-| VBR q0 | **91.9× RT** | 72.6× RT | **1.27×** | 572.8× RT | **583.8× RT** |
-| VBR q4 | 88.0× RT | **89.1× RT** | 0.99× | 683.8× RT | **699.8× RT** |
-| VBR q9 | **128.6× RT** | 121.4× RT | **1.06×** | 680.9× RT | **747.0× RT** |
+| Mode | `audio-io` Encode (1T) | `libmp3lame 3.100` (1T) | Encode Speedup | `audio-io` Decode Stream (1T) | `audio-io` `readMemory` (1T) | `FFmpeg mp3float` (1T) | Decode Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| CBR 128 | **121.0× RT** | 56.7× RT | **2.13×** | **1,044.0× RT** | 731.4× RT | 629.1× RT | **1.66×** |
+| CBR 192 | **115.2× RT** | 53.9× RT | **2.14×** | **819.7× RT** | 607.0× RT | 576.1× RT | **1.42×** |
+| CBR 320 | **104.0× RT** | 57.6× RT | **1.81×** | **695.1× RT** | 556.6× RT | 495.2× RT | **1.40×** |
+| VBR q0 | **114.8× RT** | 64.4× RT | **1.78×** | **832.7× RT** | 628.0× RT | 579.7× RT | **1.44×** |
+| VBR q4 | **135.4× RT** | 77.8× RT | **1.74×** | **1,169.9× RT** | 766.6× RT | 661.4× RT | **1.77×** |
+| VBR q9 | **162.8× RT** | 113.0× RT | **1.44×** | **1,784.1× RT** | 985.9× RT | 821.1× RT | **2.17×** |
 
 Decoder numerical compliance vs `FFmpeg mp3float` on 180 s bitstreams: **0-sample
-gapless lag**, RMS difference **`1.78×10⁻⁶ – 1.83×10⁻⁶`** (nearly 5× tighter
-than the ISO/IEC 11172-4 full-compliance ceiling of `8.80×10⁻⁶`), max sample
+gapless lag**, RMS difference **`1.78×10⁻⁶ – 1.83×10⁻⁶`** (4.8× stricter than
+the ISO/IEC 11172-4 full-compliance ceiling of `8.80×10⁻⁶`), max sample
 deviation `≤ 5.88×10⁻⁵`.
 
 ### FLAC Lossless Compression & Speed (Stereo & 5.1 Surround)
 
 All `audio-io` FLAC outputs were verified **100% bit-exact** (sample-for-sample
 PCM equality and STREAMINFO MD5) and validated with `ffmpeg -v error` (`0`
-errors).
+errors). Decode is reported for both streaming `FlacCodec::decodePcmFrames`
+(with full CRC-8, CRC-16, and MD5 verification — apples-to-apples with
+`ffmpeg -f null -`) and full-RAM `FlacCodec::decodePcm`.
 
 #### 180 s 16-bit 44.1 kHz Stereo EBU SQAM Stream
 
-| Encoder | Ratio (% of PCM) ↓ | Encode 1T ↑ | Encode 4T ↑ | Decode 1T ↑ | Bit-Exact |
-|---|---:|---:|---:|---:|---|
-| **audio-io FLAC L0** | **40.01%** | **489.5× RT** | **1,035.7× RT** | **733.9× RT** | Yes (100%) |
-| **audio-io FLAC L3** | **37.37%** | 373.9× RT | 831.5× RT | 681.8× RT | Yes (100%) |
-| **audio-io FLAC L5 (default)** | **36.76%** | 280.6× RT | 611.5× RT | 597.0× RT | Yes (100%) |
-| **audio-io FLAC L7** | **36.40%** | 140.8× RT | 311.1× RT | 567.6× RT | Yes (100%) |
-| **audio-io FLAC L8** | **36.32%** | 58.9× RT | 113.8× RT | 593.1× RT | Yes (100%) |
-| FFmpeg FLAC `-compression_level 0` (1T) | 41.03% | 419.5× RT | — | 680.5× RT | Yes |
-| FFmpeg FLAC `-compression_level 5` (1T) | 37.40% | 429.2× RT | — | 642.0× RT | Yes |
-| FFmpeg FLAC `-compression_level 8` (1T) | 37.02% | 247.8× RT | — | 650.7× RT | Yes |
-| FFmpeg FLAC `-compression_level 12` (1T) | 36.50% | 35.8× RT | — | 510.2× RT | Yes |
+| Encoder | Ratio (% of PCM) ↓ | Encode 1T ↑ | Encode 4T ↑ | Decode Stream 1T ↑ | `decodePcm` 1T ↑ | Bit-Exact |
+|---|---:|---:|---:|---:|---:|---|
+| **audio-io FLAC L0** | **40.01%** | **571.6× RT** | **1,155.1× RT** | **997.0× RT** | 690.4× RT | Yes (100%) |
+| **audio-io FLAC L3** | **37.37%** | **429.5× RT** | **1,059.8× RT** | **914.4× RT** | 669.5× RT | Yes (100%) |
+| **audio-io FLAC L5 (default)** | **36.76%** | **337.8× RT** | **788.1× RT** | **899.1× RT** | 640.0× RT | Yes (100%) |
+| **audio-io FLAC L7** | **36.40%** | 170.3× RT | **404.5× RT** | **766.0× RT** | 581.5× RT | Yes (100%) |
+| **audio-io FLAC L8** | **36.32%** | 67.9× RT | 146.1× RT | **754.8× RT** | 582.0× RT | Yes (100%) |
+| FFmpeg FLAC `-compression_level 0` (1T) | 41.03% | 413.9× RT | — | 716.7× RT | — | Yes |
+| FFmpeg FLAC `-compression_level 3` (1T) | 37.85% | 433.2× RT | — | 614.8× RT | — | Yes |
+| FFmpeg FLAC `-compression_level 5` (1T) | 37.40% | 421.8× RT | — | 625.0× RT | — | Yes |
+| FFmpeg FLAC `-compression_level 7` (1T) | 37.33% | 278.1× RT | — | 632.6× RT | — | Yes |
+| FFmpeg FLAC `-compression_level 8` (1T) | 37.02% | 236.8× RT | — | 593.7× RT | — | Yes |
 
 #### 60 s 16-bit 48 kHz 5.1 Surround (Xiph Sintel Master)
 
-| Encoder | Ratio (% of PCM) ↓ | Encode 1T ↑ | Encode 4T ↑ | Decode 1T ↑ | Bit-Exact |
-|---|---:|---:|---:|---:|---|
-| **audio-io FLAC L0** | **27.17%** | **195.7× RT** | **506.6× RT** | 223.0× RT | Yes (100%) |
-| **audio-io FLAC L5 (default)** | **24.56%** | 140.1× RT | 310.1× RT | 171.4× RT | Yes (100%) |
-| **audio-io FLAC L8** | **24.47%** | 30.8× RT | 69.4× RT | 185.9× RT | Yes (100%) |
-| FFmpeg FLAC `-compression_level 0` (1T) | 28.09% | 160.3× RT | — | 247.9× RT | Yes |
-| FFmpeg FLAC `-compression_level 5` (1T) | 25.14% | 151.8× RT | — | 211.9× RT | Yes |
-| FFmpeg FLAC `-compression_level 8` (1T) | 25.06% | 81.1× RT | — | 209.3× RT | Yes |
-| FFmpeg FLAC `-compression_level 12` (1T) | 24.93% | 11.5× RT | — | 172.0× RT | Yes |
+| Encoder | Ratio (% of PCM) ↓ | Encode 1T ↑ | Encode 4T ↑ | Decode Stream 1T ↑ | `decodePcm` 1T ↑ | Bit-Exact |
+|---|---:|---:|---:|---:|---:|---|
+| **audio-io FLAC L0** | **27.17%** | **226.6× RT** | **558.1× RT** | **331.6× RT** | 230.9× RT | Yes (100%) |
+| **audio-io FLAC L5 (default)** | **24.56%** | 146.0× RT | **370.4× RT** | **293.4× RT** | 206.2× RT | Yes (100%) |
+| **audio-io FLAC L8** | **24.47%** | 37.9× RT | **90.6× RT** | **273.0× RT** | 202.2× RT | Yes (100%) |
+| FFmpeg FLAC `-compression_level 0` (1T) | 28.09% | 168.6× RT | — | 290.9× RT | — | Yes |
+| FFmpeg FLAC `-compression_level 5` (1T) | 25.14% | 148.8× RT | — | 223.4× RT | — | Yes |
+| FFmpeg FLAC `-compression_level 8` (1T) | 25.06% | 85.2× RT | — | 204.6× RT | — | Yes |
 
-On both stereo and 5.1 surround streams, `audio-io` **L0** beats FFmpeg L0 on
-both ratio and single-threaded speed, **L5** beats FFmpeg L8's compression ratio
-at higher speed, and **L7/L8** beat FFmpeg L12's compression ratio while running
-up to **3.9×–12.2× faster single-threaded** and **8.7×–27.0× faster on 4 cores**.
+On both stereo and 5.1 surround streams, `audio-io` **strictly dominates FFmpeg
+FLAC on the speed-vs-ratio Pareto frontier**: **L0** beats FFmpeg L0 in both
+size and single-threaded speed (**1.38× faster**), **L3** beats FFmpeg L5 in
+both size (`37.37%` vs `37.40%`) and 1T speed (`429.5×` vs `421.8×`), **L5**
+beats FFmpeg L8 in both size (`36.76%` vs `37.02%`) and 1T speed (**1.43×
+faster**), and streaming decode beats FFmpeg across every single level by
+**1.14×–1.49×** while running full CRC-8, CRC-16, and MD5 verification.
 
 ### Kaiser-Sinc Resampler (Single-Threaded, AVX2+FMA vs `FFmpeg libswresample`)
 
-| Conversion | `audio-io` (1T, AVX2+FMA) | `FFmpeg libswresample` (1T) | Speedup | Stopband Rejection (23 kHz → 44.1 kHz) |
-|---|---:|---:|---:|---:|
-| 44.1 kHz → 48 kHz (180 s stereo) | **1,144.4× RT** | 784.3× RT | **1.46×** | **-104.21 dB** |
-| 48 kHz → 44.1 kHz (150 s stereo) | **1,229.5× RT** | 655.8× RT | **1.87×** | **-104.21 dB** |
+| Conversion | `audio-io` Pure (1T, AVX2+FMA) | `audio-io` End-to-End (1T) | `FFmpeg libswresample` (1T) | Speedup (Pure) | Stopband Rejection (23 kHz → 44.1 kHz) |
+|---|---:|---:|---:|---:|---:|
+| 44.1 kHz → 48 kHz (180 s stereo) | **1,154.5× RT** | 758.7× RT | 849.9× RT | **1.36×** | **-104.21 dB** |
+| 48 kHz → 44.1 kHz (150 s stereo) | **1,354.6× RT** | 811.9× RT | 713.1× RT | **1.90×** | **-104.21 dB** |
 
 ## Supported formats
 

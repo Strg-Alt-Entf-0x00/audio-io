@@ -673,18 +673,6 @@ Expected<std::vector<float>, AudioError> Mp3Decoder::decode(
             break;
         }
 
-        if (!reservedOutput && bufSize - offset >= 1024) {
-            const size_t avgFrameBytes = std::max<size_t>(frameHeader.frameBytes, 256);
-            const size_t estimatedFrames = (bufSize - offset) / avgFrameBytes + 4;
-            const size_t samplesPerFrame = static_cast<size_t>(
-                frameHeader.samplesPerChannel * frameHeader.channelCount);
-            if (samplesPerFrame > 0 &&
-                estimatedFrames <= output.max_size() / samplesPerFrame) {
-                output.reserve(estimatedFrames * samplesPerFrame);
-            }
-            reservedOutput = true;
-        }
-
         if (!impl_->gaplessInfoReady) {
             StreamInfo info{};
             auto xingResult = inspectXingHeader(
@@ -708,6 +696,41 @@ Expected<std::vector<float>, AudioError> Mp3Decoder::decode(
                 }
             }
             impl_->gaplessInfoReady = true;
+        }
+
+        if (!reservedOutput && bufSize - offset >= 1024) {
+            size_t estimatedFrames = 0;
+            /* Check if the Xing/Info frame carries an exact frame count */
+            {
+                const uint8_t* const hdr = buf + offset;
+                const int ver = static_cast<int>((hdr[1] >> 3) & 0x3u);
+                const int chMode = static_cast<int>((hdr[3] >> 6) & 0x3u);
+                const size_t crcB = (hdr[1] & 1u) == 0 ? 2 : 0;
+                const size_t siB = ver == 3
+                    ? (chMode == 3 ? 17 : 32)
+                    : (chMode == 3 ? 9 : 17);
+                const size_t xPos = offset + 4 + crcB + siB;
+                if (xPos + 12 <= offset + frameHeader.frameBytes &&
+                    (std::memcmp(buf + xPos, "Xing", 4) == 0 ||
+                     std::memcmp(buf + xPos, "Info", 4) == 0)) {
+                    const uint32_t xFlags = readBigEndian32(buf + xPos + 4);
+                    if ((xFlags & 0x1u) != 0u) {
+                        estimatedFrames =
+                            static_cast<size_t>(readBigEndian32(buf + xPos + 8)) + 2;
+                    }
+                }
+            }
+            if (estimatedFrames == 0) {
+                const size_t estFrameBytes = std::max<size_t>(frameHeader.frameBytes, 64);
+                estimatedFrames = (bufSize - offset) / estFrameBytes + 4;
+            }
+            const size_t samplesPerFrame = static_cast<size_t>(
+                frameHeader.samplesPerChannel * frameHeader.channelCount);
+            if (samplesPerFrame > 0 &&
+                estimatedFrames <= output.max_size() / samplesPerFrame) {
+                output.reserve(estimatedFrames * samplesPerFrame);
+            }
+            reservedOutput = true;
         }
 
         size_t consumed = 0;
@@ -1319,52 +1342,155 @@ Expected<AudioData, AudioError> Mp3Codec::decode(
         return makeUnexpected(infoResult.error());
     }
 
-    Mp3Decoder decoder;
-    auto pcmResult = decoder.decode(bytes.data(), bytes.size());
-    if (!pcmResult) {
-        return makeUnexpected(pcmResult.error());
-    }
-    auto tailResult = decoder.finish();
-    if (!tailResult) {
-        return makeUnexpected(tailResult.error());
-    }
-    pcmResult->insert(pcmResult->end(), tailResult->begin(), tailResult->end());
-
-    if (decoder.channelCount() == 0 || decoder.sampleRateHz() == 0 ||
-        pcmResult->empty() ||
-        pcmResult->size() % static_cast<size_t>(decoder.channelCount()) != 0) {
-        return makeUnexpected(AudioError{"MP3 stream contains no decodable audio", 0});
-    }
-
     StreamInfo info = *infoResult;
-    const size_t channels = static_cast<size_t>(decoder.channelCount());
-    const size_t decodedFrames = pcmResult->size() / channels;
+    size_t offset = 0;
+    if (!skipId3v2(bytes, offset)) {
+        return makeUnexpected(AudioError{"Invalid or truncated ID3v2 tag", 0});
+    }
+
     size_t frontTrim = static_cast<size_t>(info.xingFrameSamples);
     size_t endTrim = 0;
     if (info.hasGaplessInfo) {
         frontTrim += static_cast<size_t>(info.encoderDelaySamples) +
                      static_cast<size_t>(kGaplessDecoderDelaySamples);
-        endTrim = info.encoderPaddingSamples >
-                          kGaplessDecoderDelaySamples
+        endTrim = info.encoderPaddingSamples > kGaplessDecoderDelaySamples
             ? static_cast<size_t>(info.encoderPaddingSamples -
                                   kGaplessDecoderDelaySamples)
             : 0;
     }
-    if (frontTrim > decodedFrames || endTrim > decodedFrames - frontTrim) {
+
+    mpeg_layer3_decoder* rawDec = mpeg_layer3_decoder_create();
+    if (!rawDec) {
+        return makeUnexpected(AudioError{"Could not initialize MP3 decoder", 0});
+    }
+
+    std::vector<float> output;
+    if (info.totalSampleFrames > 0 && info.channelCount > 0) {
+        const size_t expectedFrames =
+            static_cast<size_t>(info.totalSampleFrames) + endTrim;
+        const size_t ch = static_cast<size_t>(info.channelCount);
+        if (expectedFrames <= output.max_size() / ch) {
+            output.reserve(expectedFrames * ch);
+        }
+    }
+
+    const uint8_t* const buf = bytes.data();
+    const size_t bufSize = bytes.size();
+    float framePcm[kPcmPerFrame];
+    int decChannels = 0;
+    int decSampleRate = 0;
+    size_t totalDecodedFrames = 0;
+    size_t remainingFrontTrim = frontTrim;
+
+    while (offset < bufSize) {
+        MpegFrameHeader frameHeader{};
+        while (offset + 4 <= bufSize &&
+               !parseFrameHeader(buf + offset, bufSize - offset, frameHeader)) {
+            ++offset;
+        }
+        if (offset + 4 > bufSize) {
+            offset = bufSize > 3 ? bufSize - 3 : offset;
+            break;
+        }
+        if (frameHeader.frameBytes > bufSize - offset) {
+            break;
+        }
+
+        size_t consumed = 0;
+        int channels = 0;
+        int sampleRate = 0;
+        const size_t available = bufSize - offset;
+        const int decoded = mpeg_layer3_decoder_decode(
+            rawDec,
+            buf + offset, available,
+            &consumed,
+            framePcm,
+            &channels,
+            &sampleRate);
+
+        if (decoded > 0) {
+            if (consumed == 0 || consumed > available ||
+                channels < 1 || channels > 2 ||
+                sampleRate <= 0 ||
+                decoded > static_cast<int>(kPcmPerFrame / channels)) {
+                mpeg_layer3_decoder_destroy(rawDec);
+                return makeUnexpected(AudioError{
+                    "MP3 decoder returned invalid frame dimensions", 0});
+            }
+            if (decChannels != 0 &&
+                (channels != decChannels || sampleRate != decSampleRate)) {
+                mpeg_layer3_decoder_destroy(rawDec);
+                return makeUnexpected(AudioError{
+                    "MP3 stream changes format while decoding", 0});
+            }
+            decChannels = channels;
+            decSampleRate = sampleRate;
+
+            const size_t frameSamples = static_cast<size_t>(decoded);
+            totalDecodedFrames += frameSamples;
+            if (remainingFrontTrim >= frameSamples) {
+                remainingFrontTrim -= frameSamples;
+            } else {
+                const size_t skip = remainingFrontTrim;
+                remainingFrontTrim = 0;
+                const size_t ch = static_cast<size_t>(channels);
+                output.insert(output.end(),
+                              framePcm + skip * ch,
+                              framePcm + frameSamples * ch);
+            }
+            offset += consumed;
+            continue;
+        }
+
+        if (decoded == 0) {
+            if (consumed > 0) {
+                if (consumed > available) {
+                    mpeg_layer3_decoder_destroy(rawDec);
+                    return makeUnexpected(AudioError{
+                        "MP3 decoder consumed beyond the available frame", 0});
+                }
+                offset += consumed;
+                continue;
+            }
+            mpeg_layer3_decoder_destroy(rawDec);
+            return makeUnexpected(AudioError{
+                "MP3 decoder could not decode a complete frame", 0});
+        }
+
+        mpeg_layer3_decoder_destroy(rawDec);
+        return makeUnexpected(AudioError{
+            "MP3 decoder failed with error " + std::to_string(decoded), 0});
+    }
+
+    mpeg_layer3_decoder_destroy(rawDec);
+
+    /* Validate trailing bytes identically to Mp3Decoder::finish() */
+    if (offset < bufSize) {
+        const size_t rem = bufSize - offset;
+        MpegFrameHeader tailHdr{};
+        if (parseFrameHeader(buf + offset, rem, tailHdr) ||
+            (rem >= 2 && buf[offset] == 0xFF && (buf[offset + 1] & 0xE0) == 0xE0)) {
+            return makeUnexpected(AudioError{"Truncated MP3 frame at end of input", 0});
+        }
+    }
+
+    if (decChannels == 0 || decSampleRate == 0 || totalDecodedFrames == 0) {
+        return makeUnexpected(AudioError{"MP3 stream contains no decodable audio", 0});
+    }
+    if (frontTrim > totalDecodedFrames || endTrim > totalDecodedFrames - frontTrim) {
         return makeUnexpected(AudioError{"Invalid Xing/Info trim values", 0});
     }
-    const size_t retainedBegin = frontTrim * channels;
-    const size_t retainedEnd = (decodedFrames - endTrim) * channels;
-    pcmResult->erase(pcmResult->begin(),
-                     pcmResult->begin() + static_cast<std::ptrdiff_t>(retainedBegin));
-    pcmResult->resize(retainedEnd - retainedBegin);
+    const size_t ch = static_cast<size_t>(decChannels);
+    const size_t retainedFrames = totalDecodedFrames - frontTrim - endTrim;
+    if (output.size() > retainedFrames * ch) {
+        output.resize(retainedFrames * ch);
+    }
 
     AudioData result;
-    result.samples = std::move(*pcmResult);
-    info.sampleRateHz = decoder.sampleRateHz();
-    info.channelCount = decoder.channelCount();
-    info.totalSampleFrames = static_cast<int64_t>(
-        result.samples.size() / static_cast<size_t>(info.channelCount));
+    result.samples = std::move(output);
+    info.sampleRateHz = decSampleRate;
+    info.channelCount = decChannels;
+    info.totalSampleFrames = static_cast<int64_t>(retainedFrames);
     result.format = makeAudioFormat(info);
     return result;
 }

@@ -49,11 +49,24 @@ typedef void (*mpeg_layer3_synthesis_window_fn)(
 
 typedef void (*mpeg_layer3_synthesis_filter_18_fn)(
     const float  time_samples[32][18],
+    int          active_sb,
     float       *restrict synth_buf,
     int         *restrict synth_pos,
     const float *restrict filter,
     float       *restrict pcm_out,
     int                   channel_stride);
+
+typedef void (*mpeg_layer3_synthesis_filter_18_stereo_fn)(
+    const float  time_samples_l[32][18],
+    int          active_sb_l,
+    const float  time_samples_r[32][18],
+    int          active_sb_r,
+    float       *restrict synth_buf_l,
+    int         *restrict synth_pos_l,
+    float       *restrict synth_buf_r,
+    int         *restrict synth_pos_r,
+    const float *restrict filter,
+    float       *restrict pcm_out);
 
 /*
  * 36-point IMDCT kernel (long block):
@@ -90,6 +103,37 @@ typedef float (*mpeg_layer3_quantization_error_fn)(
     float                 quantizer_scale,
     float                 reconstruction_factor);
 
+typedef void (*mpeg_layer3_mdct36_forward_32_fn)(
+    const float  subband[18][32],
+    float        overlap[32][18],
+    const float *restrict window,
+    float       *restrict out_mdct);
+
+typedef void (*mpeg_layer3_quantize_flat_abs_fn)(
+    const float *restrict xr34,
+    int                   active_n,
+    float                 istep,
+    int         *restrict out_ix_abs);
+
+typedef int (*mpeg_layer3_quantize_sf_long_abs_fn)(
+    const float    *restrict xr34,
+    const uint16_t *restrict sfb_tbl,
+    const int      *restrict sf,
+    const int      *restrict pretab,
+    const float    *restrict istep_lut,
+    int                      active_n,
+    int                      gain_base,
+    int                      sf_shift,
+    int                      preflag,
+    int            *restrict out_ix_abs);
+
+typedef float (*mpeg_layer3_band_sq_err_fn)(
+    const float *restrict abs_xr,
+    const int   *restrict ix_abs,
+    const float *restrict pow43_table,
+    int                   count,
+    float                 step);
+
 /* ------------------------------------------------------------------ */
 /* Dispatch table                                                     */
 /* ------------------------------------------------------------------ */
@@ -101,10 +145,15 @@ typedef struct {
     mpeg_layer3_synthesis_head_fn synthesis_head;
     mpeg_layer3_synthesis_window_fn synthesis_window;
     mpeg_layer3_synthesis_filter_18_fn synthesis_filter_18;
+    mpeg_layer3_synthesis_filter_18_stereo_fn synthesis_filter_18_stereo;
     mpeg_layer3_imdct36_fn    imdct36;
     mpeg_layer3_imdct12_fn    imdct12;
     mpeg_layer3_pow34_fn      pow34;
     mpeg_layer3_quantization_error_fn quantization_error;
+    mpeg_layer3_mdct36_forward_32_fn  mdct36_forward_32;
+    mpeg_layer3_quantize_flat_abs_fn  quantize_flat_abs;
+    mpeg_layer3_quantize_sf_long_abs_fn quantize_sf_long_abs;
+    mpeg_layer3_band_sq_err_fn        band_sq_err;
 } mpeg_layer3_simd_table;
 
 /* ------------------------------------------------------------------ */
@@ -224,9 +273,19 @@ static inline void mpeg_layer3_simd_table_init(
             t->synthesis_head       = mpeg_layer3_avx2_synthesis_head;
             t->synthesis_window     = mpeg_layer3_avx2_synthesis_window;
 #if MPEG_LAYER3_HAS_AVX2_FMA
-            t->synthesis_filter_18  = mpeg_layer3_avx2_synthesis_filter_18;
+            t->synthesis_filter_18        = mpeg_layer3_avx2_synthesis_filter_18;
+            t->synthesis_filter_18_stereo = mpeg_layer3_avx2_synthesis_filter_18_stereo;
+            t->mdct36_forward_32          = mpeg_layer3_avx2_mdct36_forward_32;
+            t->quantize_flat_abs          = mpeg_layer3_avx2_quantize_flat_abs;
+            t->quantize_sf_long_abs       = mpeg_layer3_avx2_quantize_sf_long_abs;
+            t->band_sq_err                = mpeg_layer3_avx2_band_sq_err;
 #else
-            t->synthesis_filter_18  = NULL;
+            t->synthesis_filter_18        = NULL;
+            t->synthesis_filter_18_stereo = NULL;
+            t->mdct36_forward_32          = NULL;
+            t->quantize_flat_abs          = NULL;
+            t->quantize_sf_long_abs       = NULL;
+            t->band_sq_err                = NULL;
 #endif
             t->imdct36              = mpeg_layer3_avx2_imdct36;
             t->imdct12              = mpeg_layer3_scalar_imdct12;
@@ -238,7 +297,12 @@ static inline void mpeg_layer3_simd_table_init(
             t->synthesis_filterbank = mpeg_layer3_scalar_synthesis_filterbank;
             t->synthesis_head       = mpeg_layer3_sse2_synthesis_head;
             t->synthesis_window     = mpeg_layer3_sse2_synthesis_window;
-            t->synthesis_filter_18  = NULL;
+            t->synthesis_filter_18        = NULL;
+            t->synthesis_filter_18_stereo = NULL;
+            t->mdct36_forward_32          = NULL;
+            t->quantize_flat_abs          = NULL;
+            t->quantize_sf_long_abs       = NULL;
+            t->band_sq_err                = NULL;
             t->imdct36              = mpeg_layer3_scalar_imdct36;
             t->imdct12              = mpeg_layer3_scalar_imdct12;
             t->pow34                = mpeg_layer3_sse2_pow34;
@@ -249,7 +313,12 @@ static inline void mpeg_layer3_simd_table_init(
             t->synthesis_filterbank = mpeg_layer3_scalar_synthesis_filterbank;
             t->synthesis_head       = mpeg_layer3_scalar_synthesis_head;
             t->synthesis_window     = mpeg_layer3_scalar_synthesis_window;
-            t->synthesis_filter_18  = NULL;
+            t->synthesis_filter_18        = NULL;
+            t->synthesis_filter_18_stereo = NULL;
+            t->mdct36_forward_32          = NULL;
+            t->quantize_flat_abs          = NULL;
+            t->quantize_sf_long_abs       = NULL;
+            t->band_sq_err                = NULL;
             t->imdct36              = mpeg_layer3_scalar_imdct36;
             t->imdct12              = mpeg_layer3_scalar_imdct12;
             t->pow34                = mpeg_layer3_scalar_pow34;
