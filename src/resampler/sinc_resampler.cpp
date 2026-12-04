@@ -174,24 +174,24 @@ static bool has_avx2() {
 
 #if defined(AUDIO_IO_HAS_AVX2)
 void resampler_process_mono_avx2(
-    const float* padded_input,
-    const float* poly_table,
+    const float* __restrict padded_input,
+    const float* __restrict poly_table,
     size_t out_frames,
     int L,
     int M,
     uint64_t start_out_frame,
     uint64_t physical_origin,
-    float* output) noexcept;
+    float* __restrict output) noexcept;
 
 void resampler_process_stereo_avx2(
-    const float* padded_interleaved,
-    const float* poly_table,
+    const float* __restrict padded_interleaved,
+    const float* __restrict poly_table,
     size_t out_frames,
     int L,
     int M,
     uint64_t start_out_frame,
     uint64_t physical_origin,
-    float* output) noexcept;
+    float* __restrict output) noexcept;
 #endif
 
 // ============================================================================

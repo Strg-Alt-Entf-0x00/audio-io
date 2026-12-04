@@ -3,32 +3,57 @@ REM audio-io-1.0.0 build script
 REM Windows-native only, MSVC required
 
 setlocal enabledelayedexpansion
-
-REM Force English compiler output
-set VSLANG=1033
-set PreferredUILang=en-US
+cd /d "%~dp0"
+if errorlevel 1 (
+    echo [ERROR] Could not switch to the project directory.
+    exit /b 1
+)
 
 REM Parse arguments
-set BUILD_CONFIG=Release
-set CLEAN_BUILD=0
+set "BUILD_CONFIG=Release"
+set "CLEAN_BUILD=0"
 
-if "%1"=="clean" (
-    set CLEAN_BUILD=1
+if /I "%~1"=="clean" (
+    set "CLEAN_BUILD=1"
     shift
 )
 
-if "%1"=="debug" (
-    set BUILD_CONFIG=Debug
+if /I "%~1"=="debug" (
+    set "BUILD_CONFIG=Debug"
+    shift
+)
+
+if not "%~1"=="" (
+    echo Usage: %~nx0 [clean] [debug]
+    exit /b 2
 )
 
 REM Clean old build if requested
-if %CLEAN_BUILD%==1 (
+if "%CLEAN_BUILD%"=="1" (
     echo [audio-io] Cleaning old build...
-    if exist build rmdir /s /q build
-    if exist install rmdir /s /q install
-    if exist package rmdir /s /q package
+    for %%D in (build install package) do (
+        if exist "%%D" (
+            rmdir /s /q "%%D"
+            if exist "%%D" (
+                echo [ERROR] Could not remove %%D.
+                exit /b 1
+            )
+        )
+    )
     echo [audio-io] Clean complete.
     exit /b 0
+)
+
+where.exe cmake >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] CMake was not found in PATH.
+    exit /b 1
+)
+
+where.exe cpack >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] CPack was not found in PATH.
+    exit /b 1
 )
 
 echo ========================================
@@ -38,25 +63,36 @@ echo Configuration: %BUILD_CONFIG%
 echo.
 
 REM Create build and log directories
-if not exist build mkdir build
-if not exist .logs mkdir .logs
+if not exist "build\" mkdir "build"
+if errorlevel 1 (
+    echo [ERROR] Could not create the build directory.
+    exit /b 1
+)
+if not exist ".logs\" mkdir ".logs"
+if errorlevel 1 (
+    echo [ERROR] Could not create the log directory.
+    exit /b 1
+)
 
 REM Timestamp for log file
-for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd_HH-mm-ss"') do set TS=%%i
-set LOG=.logs\%TS%_build.log
+for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd_HH-mm-ss-fff"') do set "TS=%%i"
+if not defined TS (
+    echo [ERROR] Could not create a timestamp for the build log.
+    exit /b 1
+)
+set "LOG=.logs\%TS%_build.log"
 
 REM Configure CMake
-echo [1/4] Configuring CMake...
+echo [1/5] Configuring CMake...
 echo [LOG] %LOG%
-cmake -B build -G "Visual Studio 18 2026" -A x64 ^
+cmake -S . -B build -A x64 ^
     -DCMAKE_BUILD_TYPE=%BUILD_CONFIG% ^
-    -DCMAKE_INSTALL_PREFIX=%CD%\install ^
-    -DCMAKE_VS_GLOBALS="PreferredUILang=en-US" ^
+    "-DCMAKE_INSTALL_PREFIX=%CD%\install" ^
     -DAUDIO_IO_BUILD_TESTS=ON ^
     -DAUDIO_IO_BUILD_TOOLS=ON ^
     -DAUDIO_IO_BUILD_EXAMPLES=ON > "%LOG%" 2>&1
 
-if %ERRORLEVEL% NEQ 0 (
+if errorlevel 1 (
     echo [ERROR] CMake configuration failed. Check %LOG%
     exit /b 1
 )
@@ -65,22 +101,34 @@ echo [OK] CMake configured
 
 REM Build
 echo.
-echo [2/4] Building audio-io...
-cmake --build build --config %BUILD_CONFIG% -j %NUMBER_OF_PROCESSORS% >> "%LOG%" 2>&1
+echo [2/5] Building audio-io...
+cmake --build build --config %BUILD_CONFIG% --parallel >> "%LOG%" 2>&1
 
-if %ERRORLEVEL% NEQ 0 (
+if errorlevel 1 (
     echo [ERROR] Build failed. Check %LOG%
     exit /b 1
 )
 
 echo [OK] Build successful
 
+REM Test
+echo.
+echo [3/5] Running tests...
+ctest --test-dir build -C %BUILD_CONFIG% --output-on-failure >> "%LOG%" 2>&1
+
+if errorlevel 1 (
+    echo [ERROR] Tests failed. Check %LOG%
+    exit /b 1
+)
+
+echo [OK] Tests passed
+
 REM Install
 echo.
-echo [3/4] Installing to install\...
+echo [4/5] Installing to install\...
 cmake --install build --config %BUILD_CONFIG% >> "%LOG%" 2>&1
 
-if %ERRORLEVEL% NEQ 0 (
+if errorlevel 1 (
     echo [ERROR] Installation failed. Check %LOG%
     exit /b 1
 )
@@ -89,11 +137,15 @@ echo [OK] Installation successful
 
 REM Package
 echo.
-echo [4/4] Packaging release archive...
+echo [5/5] Packaging ZIP archive...
 if not exist package mkdir package
+if errorlevel 1 (
+    echo [ERROR] Could not create the package directory.
+    exit /b 1
+)
 cpack --config build\CPackConfig.cmake -C %BUILD_CONFIG% -B "%CD%\package" >> "%LOG%" 2>&1
 
-if %ERRORLEVEL% NEQ 0 (
+if errorlevel 1 (
     echo [ERROR] Packaging failed. Check %LOG%
     exit /b 1
 )

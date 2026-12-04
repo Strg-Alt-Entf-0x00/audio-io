@@ -18,6 +18,9 @@
 #if defined(_MSC_VER)
 #  include <intrin.h>
 #endif
+#if defined(_WIN32)
+#  include <windows.h>
+#endif
 
 /* Max quantized magnitude in MP3: 15 + (2^13 - 1) = 8206 */
 #define MPEG_LAYER3_REQ_POW43_MAX 8207
