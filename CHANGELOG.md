@@ -10,28 +10,35 @@ until a version is formally released.
 - Native WAV/RF64, MP3 (MPEG-1/2/2.5 Layer III), and FLAC/Ogg-FLAC encoders and
   decoders with zero external runtime codec dependencies.
 - High-quality MP3 encoder psychoacoustic pipeline: Schroeder Bark spreading,
-  calibrated Terhardt ATH, Binaural Masking Level Difference (BMLD) M/S stereo
-  coupling, dynamic per-frame M/S vs L/R selection, polyphase-aligned 3-zone
-  transient detection, short-block `subblock_gain` pre-echo suppression,
-  rate-distortion water-filling bit allocation, perceptual NMR outer-loop noise
-  shaping with RD band-width weighting, AVX2+FMA 8-subband forward MDCT-36 /
-  scalefactor quantization / distortion kernels, and 511-byte ISO bit reservoir
-  across both CBR and VBR modes (`104×–163× RT` 1T — `1.44×–2.14×` faster than
+  ISO 226 high-frequency ATH curve, Johnston Spectral Flatness Measure (SFM)
+  tonality, short-block critical-band Bark-span normalization, Binaural Masking
+  Level Difference (BMLD) M/S stereo coupling, dynamic per-frame M/S vs L/R
+  selection, polyphase-aligned 3-zone transient detection, RMS-gated short-block
+  `subblock_gain` pre-echo suppression, rate-distortion water-filling bit
+  allocation, SFB21/HF-protected perceptual NMR outer-loop noise shaping with
+  `bw^0.75` RD priority, AVX2+FMA 8-subband forward MDCT-36 / scalefactor
+  quantization / distortion kernels, and 511-byte ISO bit reservoir across both
+  CBR and VBR modes (`108×–161× RT` 1T — `1.43×–2.20×` faster than
   `libmp3lame 3.100`).
 - High-speed MP3 decoder with 2-level O(1) Huffman lookup tables, branchless
   64-bit BSWAP bitstream reader, end-to-end zero-subband skipping across
   M/S, antialias, IMDCT36, and batched AVX2+FMA Lee DCT-32 + fused stereo
   interleaved polyphase synthesis, achieving ISO/IEC 11172-4 compliance
-  (`1.8×10⁻⁶` RMS vs FFmpeg `mp3float`) at `695×–1,784× RT` streaming 1T
-  (`1.40×–2.17×` faster than `FFmpeg mp3float`).
+  (`1.8×10⁻⁶` RMS vs FFmpeg `mp3float`) at `641×–1,633× RT` streaming 1T
+  (`1.28×–1.99×` faster than `FFmpeg mp3float`).
 - Runtime-dispatched AVX2+FMA / SSE2 / scalar SIMD kernels for MP3, FLAC
-  encoder LPC autocorrelation / exact integer residuals / fused 8-byte sliced
-  CRC-16 + MD5 / AVX2 stereo decorrelation, and zero-copy 64-tap Kaiser-windowed
-  sinc resampling (`1,155×–1,355× RT` 1T, `-104.21 dB` stopband).
+  encoder 8-lag unrolled LPC autocorrelation / 16-sample exact integer
+  residuals / fused 8-byte sliced CRC-16 + MD5 / AVX2 stereo decorrelation, and
+  zero-copy 64-tap Kaiser-windowed sinc resampling (`1,264×–1,394× RT` 1T,
+  `-104.21 dB` stopband).
 - Native FLAC and Ogg-FLAC support with configurable compression levels `0–8`
-  (default `5`), multi-threaded encoding, 1–8 channel surround support, MD5
-  verification, and streaming decode up to `997× RT` stereo / `332× RT` 5.1
-  surround (`1.14×–1.49×` faster than FFmpeg FLAC).
+  (default `5`, `L8` accelerated `2.0×` via 8-lag AVX2+FMA autocorrelation,
+  16-sample residual unrolling, and targeted 14-bit QLP refinement),
+  multi-threaded encoding (up to `1,482× RT` 4T), 1–8 channel surround support,
+  MD5 verification, **100% IETF RFC 9639 conformance** (`64/64` subset streams
+  passed with full CRC-8/CRC-16/MD5, `11/11` faulty streams cleanly rejected),
+  and streaming decode up to `1,056× RT` stereo / `344× RT` 5.1 surround
+  (`1.18×–1.56×` faster than FFmpeg FLAC).
 - RF64 (`ds64`) 64-bit WAV decoding, `AudioFormat::channelMask` speaker-layout
   preservation, and unity-peak-safe ITU-R BS.775 multi-channel downmixing
   (`3.0`–`7.1` → Stereo/Mono).
@@ -49,8 +56,9 @@ until a version is formally released.
   packaging, and 15-suite CTest coverage including optional external-corpus
   testing via `AUDIO_IO_CORPUS_DIR`.
 - Reproducible benchmark tables in `README.md` comparing `audio-io` against
-  `libmp3lame 3.100` and `FFmpeg 4.4.2` on the EBU Tech 3253 SQAM and Xiph
-  Sintel 48 kHz (stereo + 5.1 surround) corpus.
+  `libmp3lame 3.100` and `FFmpeg 4.4.2` across the EBU Tech 3253 SQAM, Xiph
+  Sintel 48 kHz (stereo + 5.1 surround), and 20-track adversarial killer-sample
+  corpora.
 
 ### Changed
 

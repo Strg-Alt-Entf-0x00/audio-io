@@ -39,10 +39,16 @@ static inline float mpeg_layer3_ath_db(float f_hz) {
     float f = f_hz * 0.001f;   /* kHz */
     if (f < 0.02f) f = 0.02f;
     if (f > 22.0f) f = 22.0f;
-    float f2 = f * f;
-    float t = 3.64f * powf(f, -0.8f)
-            - 6.5f  * expf(-0.6f * (f - 3.3f) * (f - 3.3f))
+    float f_core = (f <= 12.0f) ? f : 12.0f;
+    float f2 = f_core * f_core;
+    float t = 3.64f * powf(f_core, -0.8f)
+            - 6.5f  * expf(-0.6f * (f_core - 3.3f) * (f_core - 3.3f))
             + 0.001f * f2 * f2;
+    /* Terhardt's 0.001*f^4 diverges unphysically above 12 kHz (+130 dB at 19 kHz).
+     * Follow ISO 226 young-adult HF threshold slope (+2.5 dB/kHz) above 12 kHz. */
+    if (f > 12.0f) {
+        t += 3.2f * (f - 12.0f);
+    }
     return t;
 }
 
@@ -66,6 +72,7 @@ typedef struct {
     float    ath_short[9][13];       /* calibrated short-window ATH in MDCT domain */
     float    spread_long[9][22][22]; /* Bark spreading matrix (long SFBs) */
     float    spread_short[9][13][13];/* Bark spreading matrix (short SFBs) */
+    float    inv_bark_span_short[9][13]; /* 1 / critical-band width for short SFBs */
     int      bin_start[9][22];       /* FFT bin bounds per long SFB */
     int      bin_end[9][22];
 } mpeg_layer3_psy_tables;
@@ -132,9 +139,7 @@ static inline void mpeg_layer3_psy_build_tables(void)
             bark_l[sfb] = (double)mpeg_layer3_hz_to_bark((float)center_hz);
 
             /* MDCT Parseval calibration: 0 dBFS sine (~96 dB SPL) produces
-             * total MDCT band energy scaling with band width; apply a gentle
-             * -2 dB HF refinement above 9 kHz so 10-16 kHz harmonics stay crisp
-             * without over-allocating bits to ultrasonic noise. */
+             * total MDCT band energy scaling with band width. */
             double ath_db = (double)mpeg_layer3_ath_db((float)center_hz);
             double ath_lin = pow(10.0, (ath_db - 103.0) * 0.1) * (double)(s1 - s0);
             if (ath_lin < 1e-13) ath_lin = 1e-13;
@@ -165,8 +170,21 @@ static inline void mpeg_layer3_psy_build_tables(void)
         for (int sfb = 0; sfb < 13; ++sfb) {
             int s0 = mpeg_layer3_sfb_short[r][sfb];
             int s1 = mpeg_layer3_sfb_short[r][sfb + 1];
-            double center_hz = ((double)(s0 + s1) * 0.25) * sr / 192.0;
+            double lo_hz = (double)s0 * 0.5 * sr / 192.0;
+            double hi_hz = (double)s1 * 0.5 * sr / 192.0;
+            double center_hz = 0.5 * (lo_hz + hi_hz);
+            double b_lo = (double)mpeg_layer3_hz_to_bark((float)lo_hz);
+            double b_hi = (double)mpeg_layer3_hz_to_bark((float)hi_hz);
             bark_s[sfb] = (double)mpeg_layer3_hz_to_bark((float)center_hz);
+
+            /* Low short SFBs (sfb 0..4) pack 2.0-4.4 Bark into a single band,
+             * whereas sfb 8..12 span ~1.0 Bark. Normalize per-critical-band
+             * masking energy by Bark span so broadband noise (applause) never
+             * overestimates low/mid-band masking by +4 to +6 dB! */
+            double span = b_hi - b_lo;
+            if (span < 1.0) span = 1.0;
+            if (span > 4.5) span = 4.5;
+            t->inv_bark_span_short[r][sfb] = (float)(1.0 / span);
 
             double ath_db = (double)mpeg_layer3_ath_db((float)center_hz);
             double ath_lin = pow(10.0, (ath_db - 103.0) * 0.1) * (double)(s1 - s0);
@@ -303,6 +321,18 @@ static inline void mpeg_layer3_psycho_power_spectrum(
 /* Supports both long blocks (22 bands) and short blocks (13x3 bands) */
 /* ------------------------------------------------------------------ */
 
+static inline float mpeg_layer3_psy_fast_log2f(float x)
+{
+    uint32_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    float e = (float)((int)(bits >> 23) - 127);
+    uint32_t mb = (bits & 0x007FFFFFu) | 0x3F800000u;
+    float m;
+    memcpy(&m, &mb, sizeof(m));
+    float d = m - 1.0f;
+    return e + d * (1.33333337f - 0.33333334f * d);
+}
+
 static inline void mpeg_layer3_psychoacoustic_compute_ex(
     const float            *pcm_buf,
     int                     pcm_read_pos,
@@ -357,10 +387,13 @@ static inline void mpeg_layer3_psychoacoustic_compute_ex(
                 for (int j = 0; j < 13; ++j)
                     spread_e += sp[j] * band_e[w][j];
 
-                /* Strict tonal/noise masking offset: ~22 dB tonal, ~10 dB noise */
+                /* Strict tonal/noise masking offset (~22 dB tonal, ~10 dB noise)
+                 * normalized by each short SFB's critical-band (Bark) width so
+                 * wide low/mid short bands (sfb 0..4, 2.0-4.4 Bark) never
+                 * overestimate masking on dense broadband signals like applause. */
                 float mask_ratio = 0.10f * (1.0f - band_ton[w][sfb]) +
                                    0.0063f * band_ton[w][sfb];
-                float thresh = spread_e * mask_ratio;
+                float thresh = spread_e * mask_ratio * t->inv_bark_span_short[sfb_idx][sfb];
 
                 /* Anti-pre-echo protection: if next sub-window is much louder,
                  * tighten this quiet sub-window's threshold by 2x so noise never
@@ -392,6 +425,7 @@ static inline void mpeg_layer3_psychoacoustic_compute_ex(
     for (int sfb = 0; sfb < 22; ++sfb) {
         int b0 = t->bin_start[sfb_idx][sfb];
         int b1 = t->bin_end[sfb_idx][sfb];
+        int n = b1 - b0;
         float fe = 0.0f;
         float peak = 0.0f;
         for (int b = b0; b < b1; ++b) {
@@ -410,10 +444,25 @@ static inline void mpeg_layer3_psychoacoustic_compute_ex(
         mdct_e[sfb] = me;
         tot_mdct += (double)me;
 
-        int n = b1 - b0;
         float mean = fe / (float)(n > 0 ? n : 1);
-        float crest = (mean > 1e-18f) ? (peak / mean) : 1.0f;
-        float alpha = (n > 1) ? ((crest - 1.0f) / (float)(n - 1)) : 0.7f;
+        float alpha = 0.7f;
+        if (n >= 4 && mean > 1e-18f) {
+            /* Johnston Spectral Flatness Measure (SFM): accurately detects
+             * multiple narrow tonal partials inside a single wide SFB
+             * (bells, harpsichord, glockenspiel) while staying ~0 on noise. */
+            float floor_p = mean * 1e-5f + 1e-22f;
+            float sum_log2 = 0.0f;
+            for (int b = b0; b < b1; ++b)
+                sum_log2 += mpeg_layer3_psy_fast_log2f(power[b] + floor_p);
+            float log2_gm = sum_log2 / (float)n;
+            float log2_am = mpeg_layer3_psy_fast_log2f(mean + floor_p);
+            float sfm_db = 3.0103f * (log2_gm - log2_am);
+            /* Hann-windowed white noise has E[SFM] ~ -3.0 dB; tonal partials <= -25 dB */
+            alpha = (sfm_db + 3.0f) * (-1.0f / 26.0f);
+        } else if (n > 1) {
+            float crest = (mean > 1e-18f) ? (peak / mean) : 1.0f;
+            alpha = (crest - 1.0f) / (float)(n - 1);
+        }
         if (alpha < 0.0f) alpha = 0.0f;
         if (alpha > 1.0f) alpha = 1.0f;
         band_ton[sfb] = alpha;

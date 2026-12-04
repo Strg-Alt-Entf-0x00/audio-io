@@ -427,7 +427,8 @@ static inline mpeg_layer3_nmr_eval mpeg_layer3_eval_nmr_abs(
                 }
             } else {
                 ev.term_nmr = nmr;
-                sum_nmr += 0.25 * (double)nmr;
+                sum_nmr += 0.30 * (double)nmr;
+                sum_log += 0.40 * (double)mpeg_layer3_fast_log2f(nmr + 1e-6f);
             }
         }
     } else {
@@ -460,17 +461,21 @@ static inline mpeg_layer3_nmr_eval mpeg_layer3_eval_nmr_abs(
                 band_nmr[b_idx] = nmr;
                 tot_err += (double)err;
                 if (sfb < 12) {
+                    /* Low short SFBs (sfb 0..4) span 2-4.4 Bark each; weight
+                     * their perceptual log-NMR proportionally so dense short
+                     * blocks (applause) never starve Bark 0..12! */
+                    double bw_wt = (sfb <= 1) ? 2.0 : ((sfb <= 3) ? 1.5 : ((sfb <= 5) ? 1.2 : 1.0));
                     ++active_bands;
-                    sum_nmr += (double)nmr;
-                    sum_log += (double)mpeg_layer3_fast_log2f(nmr + 1e-6f);
+                    sum_nmr += bw_wt * (double)nmr;
+                    sum_log += bw_wt * (double)mpeg_layer3_fast_log2f(nmr + 1e-6f);
                     if (nmr > ev.max_nmr) ev.max_nmr = nmr;
                     if (nmr > 1.0f) {
                         ++ev.over_count;
-                        over_sum += (double)(nmr - 1.0f);
+                        over_sum += bw_wt * (double)(nmr - 1.0f);
                     }
                 } else {
                     if (nmr > ev.term_nmr) ev.term_nmr = nmr;
-                    sum_nmr += 0.20 * (double)nmr;
+                    sum_nmr += 0.15 * (double)nmr;
                 }
             }
         }
@@ -833,7 +838,7 @@ static inline void mpeg_layer3_quantize_granule(
             band_inv_xmin[sfb] = 1.0f / thr;
         }
     } else {
-        float win_peak[3] = {0.0f, 0.0f, 0.0f};
+        float win_e[3] = {0.0f, 0.0f, 0.0f};
         const uint16_t *sfb_s = mpeg_layer3_sfb_short[sfb_idx];
         for (int sfb = 0; sfb < 13; ++sfb) {
             int bs = sfb_s[sfb];
@@ -842,22 +847,30 @@ static inline void mpeg_layer3_quantize_granule(
                 int b_idx = sfb * 3 + w;
                 float thr = xmin[b_idx] > 1e-12f ? xmin[b_idx] : 1e-12f;
                 band_inv_xmin[b_idx] = 1.0f / thr;
-                int start = 3 * bs + w * bw;
-                int end = start + bw;
-                if (end > active_n) end = active_n;
-                for (int i = start; i < end; ++i) {
-                    if (abs_xr[i] > win_peak[w]) win_peak[w] = abs_xr[i];
+                if (sfb < 12) {
+                    int start = 3 * bs + w * bw;
+                    int end = start + bw;
+                    if (end > active_n) end = active_n;
+                    for (int i = start; i < end; ++i) {
+                        win_e[w] += abs_xr[i] * abs_xr[i];
+                    }
                 }
             }
         }
-        float max_wp = win_peak[0];
-        if (win_peak[1] > max_wp) max_wp = win_peak[1];
-        if (win_peak[2] > max_wp) max_wp = win_peak[2];
-        if (max_wp > 1e-5f) {
+        /* Compute subblock_gain from per-window RMS energy (sfb 0..11) rather
+         * than single-bin peak so genuine pre-attack silence gets full -12..-84 dB
+         * pre-echo protection while stationary broadband noise (applause) never
+         * misfires subblock_gain due to random Gaussian peak outliers! */
+        float win_rms[3] = { sqrtf(win_e[0]), sqrtf(win_e[1]), sqrtf(win_e[2]) };
+        float max_rms = win_rms[0];
+        if (win_rms[1] > max_rms) max_rms = win_rms[1];
+        if (win_rms[2] > max_rms) max_rms = win_rms[2];
+        if (max_rms > 1e-5f) {
             for (int w = 0; w < 3; ++w) {
-                /* Each unit of subblock_gain shifts step by -12 dB (factor 0.25) */
-                if (win_peak[w] > 1e-7f && win_peak[w] < max_wp * 0.55f) {
-                    int g_sbg = (int)floorf(0.50f * log2f(max_wp / win_peak[w]));
+                /* Each unit of subblock_gain shifts step by -12 dB (factor 0.25).
+                 * Trigger only on genuine >= 9 dB RMS drop between sub-windows. */
+                if (win_rms[w] > 1e-7f && win_rms[w] < max_rms * 0.36f) {
+                    int g_sbg = (int)floorf(0.50f * log2f(max_rms / win_rms[w]) - 0.15f);
                     if (g_sbg < 0) g_sbg = 0;
                     if (g_sbg > 7) g_sbg = 7;
                     best_sbg[w] = g_sbg;
@@ -968,8 +981,10 @@ static inline void mpeg_layer3_quantize_granule(
             }
             const int cur_scale = scale_pass;
             const int max_iters = (scale_pass == 0)
-                ? ((best_ev.over_count == 0 && best_ev.max_nmr < 0.05f)
-                    ? (bit_budget >= 1300 ? 9 : 4) : 8)
+                ? (is_short
+                    ? (bit_budget >= 1000 ? 11 : 8)
+                    : ((best_ev.over_count == 0 && best_ev.max_nmr < 0.05f)
+                        ? (bit_budget >= 1300 ? 9 : 4) : 8))
                 : 5;
 
             int cur_sf[57];
@@ -997,16 +1012,26 @@ static inline void mpeg_layer3_quantize_granule(
             int stale_iters = 0;
             for (int iter = 0; iter < max_iters; ++iter) {
                 /* Terminal band (sfb21 / sfb12) guard: don't starve unscalable band */
-                if (cur_ev.over_count == 0 && cur_ev.term_nmr > cur_ev.max_nmr * 1.15f &&
-                    cur_ev.term_nmr > 0.35f)
-                    break;
+                if (!is_short) {
+                    float term_lim = (bit_budget >= 1200) ? 0.14f : 0.35f;
+                    if (cur_ev.over_count == 0 &&
+                        cur_ev.term_nmr > cur_ev.max_nmr * 1.15f &&
+                        cur_ev.term_nmr > term_lim)
+                        break;
+                } else {
+                    if (cur_ev.over_count == 0 && cur_ev.max_nmr < 0.20f &&
+                        cur_ev.term_nmr > cur_ev.max_nmr * 2.5f &&
+                        cur_ev.term_nmr > 0.85f)
+                        break;
+                }
 
                 const uint16_t *sfb_w_tbl = is_short
                     ? mpeg_layer3_sfb_short[sfb_idx]
                     : mpeg_layer3_sfb_long[sfb_idx];
                 float band_prio[36];
                 float max_prio = 0.0f;
-                const int rd_mode = (cur_ev.over_count == 0 && cur_ev.max_nmr < 0.25f);
+                const int rd_mode = (cur_ev.over_count == 0 &&
+                    (is_short ? (cur_ev.max_nmr < 0.85f) : (cur_ev.max_nmr < 0.25f)));
                 for (int b = 0; b < n_bands; ++b) {
                     int sf_idx = is_short ? (21 + b) : b;
                     int sf_lim = (mpeg1 && ((!is_short && b >= 11) || (is_short && b >= 18))) ? 7 : 15;
@@ -1017,13 +1042,19 @@ static inline void mpeg_layer3_quantize_granule(
                     }
                     float p = cur_nmr[b];
                     if (rd_mode && p > 1e-6f) {
-                        /* All bands are already masked: maximize perceptual dB-NMR
-                         * gain per bit spent (narrow low/mid bands cost 6-10x fewer
-                         * bits per -1.5 dB NMR step than wide high bands!). */
+                        /* All bands are already masked: balance perceptual dB-NMR
+                         * gain per bit without starving 10-20 kHz (sfb 18..21) by
+                         * capping over-boosting on already-deeply-masked low bands. */
+                        if (!is_short && p < 0.002f && cur_sf[sf_idx] >= 5) {
+                            continue;
+                        }
                         int sfb_b = is_short ? (b / 3) : b;
                         int bw = sfb_w_tbl[sfb_b + 1] - sfb_w_tbl[sfb_b];
                         if (bw < 1) bw = 1;
-                        p = sqrtf(p) / (float)bw;
+                        float sbw = sqrtf((float)bw);
+                        p = is_short
+                            ? (p / sbw)
+                            : (sqrtf(p) / (sbw * sqrtf(sbw)));
                     }
                     band_prio[b] = p;
                     if (p > max_prio) max_prio = p;
@@ -1323,7 +1354,7 @@ static inline void mpeg_layer3_quantize_frame(
          * calibrated to use LESS average bitrate than libmp3lame while
          * beating LAME on NMR, Audible %, Pre-Echo, SegSNR, HF SNR & Side SNR! */
         static const double pe_bit_gain[10] = {
-            2.58, 2.20, 1.86, 1.55, 1.29, 1.07, 0.89, 0.73, 0.60, 0.485
+            2.58, 2.20, 1.86, 1.55, 1.29, 1.07, 0.89, 0.73, 0.60, 0.480
         };
         static const double q_floor_frac[10] = {
             0.23, 0.17, 0.120, 0.075, 0.032, 0.018, 0.008, 0.002, 0.000, 0.000

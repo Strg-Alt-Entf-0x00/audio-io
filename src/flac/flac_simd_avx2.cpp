@@ -90,6 +90,66 @@ void autocorrelationAvx2Fma(
     }
 
     unsigned lag = 0;
+    for (; lag + 7 <= maxOrder; lag += 8) {
+        double s[8]{};
+        const size_t start = static_cast<size_t>(lag) + 7;
+        for (size_t k = 0; k < 7; ++k) {
+            const size_t idx = static_cast<size_t>(lag) + k;
+            if (idx >= n) break;
+            const double x = windowed[idx];
+            for (size_t l = 0; l <= k; ++l) {
+                s[l] += x * windowed[k - l];
+            }
+        }
+
+        __m256d acc0 = _mm256_setzero_pd();
+        __m256d acc1 = _mm256_setzero_pd();
+        __m256d acc2 = _mm256_setzero_pd();
+        __m256d acc3 = _mm256_setzero_pd();
+        __m256d acc4 = _mm256_setzero_pd();
+        __m256d acc5 = _mm256_setzero_pd();
+        __m256d acc6 = _mm256_setzero_pd();
+        __m256d acc7 = _mm256_setzero_pd();
+
+        size_t j = start;
+        for (; j + 3 < n; j += 4) {
+            const __m256d x = _mm256_loadu_pd(windowed + j);
+            const double* base = windowed + j - lag;
+            acc0 = _mm256_fmadd_pd(x, _mm256_loadu_pd(base),     acc0);
+            acc1 = _mm256_fmadd_pd(x, _mm256_loadu_pd(base - 1), acc1);
+            acc2 = _mm256_fmadd_pd(x, _mm256_loadu_pd(base - 2), acc2);
+            acc3 = _mm256_fmadd_pd(x, _mm256_loadu_pd(base - 3), acc3);
+            acc4 = _mm256_fmadd_pd(x, _mm256_loadu_pd(base - 4), acc4);
+            acc5 = _mm256_fmadd_pd(x, _mm256_loadu_pd(base - 5), acc5);
+            acc6 = _mm256_fmadd_pd(x, _mm256_loadu_pd(base - 6), acc6);
+            acc7 = _mm256_fmadd_pd(x, _mm256_loadu_pd(base - 7), acc7);
+        }
+        s[0] += hsum256_pd(acc0);
+        s[1] += hsum256_pd(acc1);
+        s[2] += hsum256_pd(acc2);
+        s[3] += hsum256_pd(acc3);
+        s[4] += hsum256_pd(acc4);
+        s[5] += hsum256_pd(acc5);
+        s[6] += hsum256_pd(acc6);
+        s[7] += hsum256_pd(acc7);
+
+        for (; j < n; ++j) {
+            const double x = windowed[j];
+            const double* base = windowed + j - lag;
+            s[0] += x * base[0];
+            s[1] += x * base[-1];
+            s[2] += x * base[-2];
+            s[3] += x * base[-3];
+            s[4] += x * base[-4];
+            s[5] += x * base[-5];
+            s[6] += x * base[-6];
+            s[7] += x * base[-7];
+        }
+        for (unsigned l = 0; l < 8; ++l) {
+            ac[lag + l] = s[l];
+        }
+    }
+
     for (; lag + 3 <= maxOrder; lag += 4) {
         double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
         const size_t start = static_cast<size_t>(lag) + 3;
@@ -169,6 +229,51 @@ void computeLpcResidualsAvx2(
         __m256i qVec[32];
         for (unsigned c = 0; c < order; ++c) {
             qVec[c] = _mm256_set1_epi32(static_cast<int32_t>(q[c]));
+        }
+        for (; i + 15 < n; i += 16) {
+            __m256i a0 = _mm256_setzero_si256();
+            __m256i a1 = _mm256_setzero_si256();
+            __m256i b0 = _mm256_setzero_si256();
+            __m256i b1 = _mm256_setzero_si256();
+            unsigned c = 0;
+            for (; c + 1 < order; c += 2) {
+                const int32_t* p0 = samples32 + i - 1 - c;
+                const int32_t* p1 = p0 - 1;
+                a0 = _mm256_add_epi32(a0, _mm256_mullo_epi32(
+                    qVec[c],     _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0))));
+                b0 = _mm256_add_epi32(b0, _mm256_mullo_epi32(
+                    qVec[c],     _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + 8))));
+                a1 = _mm256_add_epi32(a1, _mm256_mullo_epi32(
+                    qVec[c + 1], _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1))));
+                b1 = _mm256_add_epi32(b1, _mm256_mullo_epi32(
+                    qVec[c + 1], _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + 8))));
+            }
+            if (c < order) {
+                const int32_t* p0 = samples32 + i - 1 - c;
+                a0 = _mm256_add_epi32(a0, _mm256_mullo_epi32(
+                    qVec[c], _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0))));
+                b0 = _mm256_add_epi32(b0, _mm256_mullo_epi32(
+                    qVec[c], _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + 8))));
+            }
+            const __m256i predA = _mm256_srai_epi32(_mm256_add_epi32(a0, a1), shift);
+            const __m256i predB = _mm256_srai_epi32(_mm256_add_epi32(b0, b1), shift);
+            const __m256i resA = _mm256_sub_epi32(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(samples32 + i)), predA);
+            const __m256i resB = _mm256_sub_epi32(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(samples32 + i + 8)), predB);
+
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(out + i - order),
+                _mm256_cvtepi32_epi64(_mm256_castsi256_si128(resA)));
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(out + i - order + 4),
+                _mm256_cvtepi32_epi64(_mm256_extracti128_si256(resA, 1)));
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(out + i - order + 8),
+                _mm256_cvtepi32_epi64(_mm256_castsi256_si128(resB)));
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(out + i - order + 12),
+                _mm256_cvtepi32_epi64(_mm256_extracti128_si256(resB, 1)));
         }
         for (; i + 7 < n; i += 8) {
             __m256i acc0 = _mm256_setzero_si256();

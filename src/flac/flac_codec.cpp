@@ -104,6 +104,8 @@ static_assert(kFlacMaximumBlockSize == std::numeric_limits<uint16_t>::max());
 struct StreamInfo {
     uint16_t minimumBlockSize = 0;
     uint16_t maximumBlockSize = 0;
+    uint32_t minimumFrameSize = 0;
+    uint32_t maximumFrameSize = 0;
     uint32_t sampleRate = 0;
     uint8_t channels = 0;
     uint8_t bitsPerSample = 0;
@@ -1290,7 +1292,7 @@ bool validateCueSheet(const uint8_t* data, size_t size) {
         || (isCompactDisc && leadIn < 88200)) {
         return false;
     }
-    if (isCompactDisc) {
+    if (isCompactDisc && data[0] != 0) {
         for (size_t i = 0; i < 13; ++i) {
             if (data[i] < '0' || data[i] > '9') return false;
         }
@@ -1582,6 +1584,8 @@ Expected<bool, FlacError> parseMetadataBlock(
             static_cast<uint16_t>((data[0] << 8) | data[1]);
         parsed.streamInfo.maximumBlockSize =
             static_cast<uint16_t>((data[2] << 8) | data[3]);
+        parsed.streamInfo.minimumFrameSize = readBe24(data + 4);
+        parsed.streamInfo.maximumFrameSize = readBe24(data + 7);
         const uint64_t packed = readBe64(data + 10);
         parsed.streamInfo.sampleRate = static_cast<uint32_t>((packed >> 44) & 0xFFFFF);
         parsed.streamInfo.channels = static_cast<uint8_t>(((packed >> 41) & 0x7) + 1);
@@ -1591,6 +1595,9 @@ Expected<bool, FlacError> parseMetadataBlock(
                     parsed.streamInfo.md5.begin());
         if (parsed.streamInfo.minimumBlockSize < 16
             || parsed.streamInfo.maximumBlockSize < parsed.streamInfo.minimumBlockSize
+            || (parsed.streamInfo.minimumFrameSize != 0
+                && parsed.streamInfo.maximumFrameSize != 0
+                && parsed.streamInfo.maximumFrameSize < parsed.streamInfo.minimumFrameSize)
             || parsed.streamInfo.sampleRate == 0
             || parsed.streamInfo.bitsPerSample < 4
             || parsed.streamInfo.bitsPerSample > 32) {
@@ -2970,8 +2977,8 @@ bool chooseRicePlanFast(
         }
     }
     if (bestEstCost == std::numeric_limits<uint64_t>::max()) return false;
-    /* Fast rejection if even estimated cost is far above budget. */
-    if (bestEstCost > maxAllowedBits + (residualCount >> 2) + 256) return false;
+    /* Fast rejection if even estimated cost is far above budget (~3% safety slack). */
+    if (bestEstCost > maxAllowedBits + (residualCount >> 5) + 128) return false;
 
     auto evaluateExact = [&](unsigned p, unsigned method, RicePlan& plan) -> bool {
         const size_t partCount = size_t{1} << p;
@@ -3306,9 +3313,9 @@ constexpr FlacLevelProfile profileForLevel(int level) noexcept {
     case 4: return {1, {8,  0,  0}, 1, 0.000, false, 5, 1, 1, 100};
     case 5: return {1, {10, 0,  0}, 1, 0.005, false, 5, 2, 2, 120};
     case 6: return {1, {12, 0,  0}, 2, 0.005, false, 6, 2, 2,  80};
-    case 7: return {2, {12, 16, 0}, 2, 0.008, false, 6, 2, 3,  40};
+    case 7: return {2, {12, 16, 0}, 2, 0.006, false, 6, 2, 3,  45};
     default: // level 8
-            return {3, {12, 16, 16}, 3, 0.015, true,  6, 2, 4,   1};
+            return {3, {12, 16, 16}, 2, 0.010, true,  6, 2, 4,  25};
     }
 }
 
@@ -3517,6 +3524,9 @@ void planSubframe(
         const double invN = 1.0 / static_cast<double>(n);
         const double bitsPerOrder = static_cast<double>(effBitDepth + basePrecision);
 
+        std::array<double, 32> bestLpcFloatCoeffs{};
+        unsigned bestLpcOrder = 0;
+
         for (size_t winIdx = 0; winIdx < profile.windowCount; ++winIdx) {
             const unsigned capOrder = profile.windowMaxOrder[winIdx];
             if (capOrder == 0) continue;
@@ -3574,24 +3584,38 @@ void planSubframe(
                 if (predErr <= ac[0] * 1.0e-12) break;
             }
 
-            const unsigned evalOrders = std::min<unsigned>(profile.topMdlOrders, 3u);
+            /* On secondary apodization windows, evaluate the top MDL order (and
+             * 2nd only when tightly tied) to avoid redundant residual/Rice passes. */
+            const unsigned evalOrders = std::min<unsigned>(
+                (winIdx == 0) ? profile.topMdlOrders : std::min<unsigned>(profile.topMdlOrders, 2u),
+                3u);
             for (unsigned ci = 0; ci < evalOrders; ++ci) {
                 const unsigned ord = candOrders[ci];
                 if (ord == 0) break;
-                if (ci > 0 && candScores[ci] > candScores[0] + profile.mdlTolFactor * static_cast<double>(n)) {
+                const double tol = (winIdx == 0)
+                    ? profile.mdlTolFactor
+                    : (profile.mdlTolFactor * 0.5);
+                if (ci > 0 && candScores[ci] > candScores[0] + tol * static_cast<double>(n)) {
                     break;
                 }
-                tryLpcCandidate(
-                    samples, samples32, n, effBitDepth, wastedBits,
-                    allCoeffs[ord].data() + 1, ord, basePrecision,
-                    profile, useAvx2, scratch, best);
-                if (profile.tryExtraQlpPrecision && effBitDepth <= 16) {
-                    tryLpcCandidate(
+                if (tryLpcCandidate(
                         samples, samples32, n, effBitDepth, wastedBits,
-                        allCoeffs[ord].data() + 1, ord, 14u,
-                        profile, useAvx2, scratch, best);
+                        allCoeffs[ord].data() + 1, ord, basePrecision,
+                        profile, useAvx2, scratch, best)) {
+                    bestLpcOrder = ord;
+                    std::copy_n(allCoeffs[ord].data() + 1, ord, bestLpcFloatCoeffs.begin());
                 }
             }
+        }
+
+        /* Refine ONLY the winning LPC predictor with 14-bit QLP precision at L8
+         * instead of re-evaluating 14-bit precision across every losing candidate! */
+        if (profile.tryExtraQlpPrecision && effBitDepth <= 16
+            && best.kind == SubframeKind::Lpc && bestLpcOrder >= 4) {
+            tryLpcCandidate(
+                samples, samples32, n, effBitDepth, wastedBits,
+                bestLpcFloatCoeffs.data(), bestLpcOrder, 14u,
+                profile, useAvx2, scratch, best);
         }
     }
 }
@@ -4059,9 +4083,7 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encodePcm(
             };
 
             unsigned evalCount = 1;
-            if (levelProfile.stereoMaxPairs >= 4) {
-                evalCount = 4;
-            } else if (levelProfile.stereoMaxPairs > 1) {
+            if (levelProfile.stereoMaxPairs > 1) {
                 const uint64_t tolerance = std::max<uint64_t>(
                     128, estimatedBits[order[0]] / levelProfile.stereoTolDivisor);
                 for (unsigned idx = 1; idx < levelProfile.stereoMaxPairs; ++idx) {
@@ -4408,6 +4430,15 @@ Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
             return makeUnexpected(error("FLAC frame CRC-16 mismatch"));
         }
         offset = bits.byteOffset();
+        const size_t frameByteSize = offset - frameStart;
+        if (parsed.streamInfo.maximumFrameSize != 0
+            && frameByteSize > parsed.streamInfo.maximumFrameSize) {
+            return makeUnexpected(error("FLAC frame exceeds STREAMINFO maximum frame size"));
+        }
+        if (parsed.streamInfo.minimumFrameSize != 0
+            && frameByteSize < parsed.streamInfo.minimumFrameSize) {
+            return makeUnexpected(error("FLAC frame is smaller than STREAMINFO minimum frame size"));
+        }
 
         const size_t nBlock = static_cast<size_t>(blockSize);
         const int64_t minimumSample = -(int64_t{1} << (bitDepth - 1));
