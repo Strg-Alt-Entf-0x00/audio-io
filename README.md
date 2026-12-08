@@ -326,7 +326,7 @@ When adding the source tree to another CMake project:
 include(FetchContent)
 FetchContent_Declare(audio_io
     GIT_REPOSITORY https://github.com/Strg-Alt-Entf-0x00/audio-io.git
-    GIT_TAG 49a94713627d1ea0273f7404751786ac700e63b5
+    GIT_TAG main
 )
 FetchContent_MakeAvailable(audio_io)
 
