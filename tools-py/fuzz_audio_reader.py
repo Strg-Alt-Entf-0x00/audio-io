@@ -1,6 +1,6 @@
 import argparse
-import os
 import random
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -14,6 +14,11 @@ def main():
     args = parser.parse_args()
 
     cli = Path(args.cli).resolve()
+    if not cli.is_file():
+        parser.error("--cli must point to an existing audio-io CLI executable")
+    if args.iterations <= 0:
+        parser.error("--iterations must be greater than zero")
+
     rng = random.Random(args.seed)
     crashes = []
     temp_dir = Path(tempfile.mkdtemp(prefix="audio-io-fuzz-"))
@@ -38,12 +43,14 @@ def main():
                 timeout=3,
                 check=False,
             )
-            if result.returncode < 0:
+            # Windows reports structured exception codes (for example
+            # 0xC0000005 for access violations) as positive process exit codes.
+            if result.returncode < 0 or result.returncode >= 0xC0000000:
                 crashes.append({
                     "index": index,
                     "suffix": suffix,
                     "bytes": size,
-                    "signal": -result.returncode,
+                    "exit_code": result.returncode,
                     "path": str(path),
                 })
         except subprocess.TimeoutExpired:
@@ -68,9 +75,11 @@ def main():
         "seed": args.seed,
         "crashes_or_timeouts": len(crashes),
         "examples": crashes[:20],
+        "repro_directory": str(temp_dir) if crashes else None,
     })
     if crashes:
         raise SystemExit(1)
+    shutil.rmtree(temp_dir)
 
 
 if __name__ == "__main__":

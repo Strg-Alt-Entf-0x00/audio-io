@@ -761,6 +761,18 @@ custom local corpus, configure with
 `-DAUDIO_IO_CORPUS_DIR=<path>`; relative paths are resolved from the repository
 root. The other tests use synthetic data and do not require a corpus.
 
+For additional black-box malformed-file coverage, build `audio-io-cli` and run:
+
+```sh
+python tools-py/fuzz_audio_reader.py \
+  --cli build/tools/Release/audio-io-cli.exe --iterations 2000
+```
+
+This is deterministic seeded random-input testing, not
+coverage-guided fuzzing. A clean run removes its temporary files; a crash or
+timeout preserves the generated corpus path printed in the report. Windows
+exception status codes are treated as crashes.
+
 ## Installation and packages
 
 A local installation contains the public SDK layout:

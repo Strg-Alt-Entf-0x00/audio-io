@@ -4,11 +4,14 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -25,6 +28,101 @@ bool samePcm(const audio_io::flac::FlacPcmAudio& left,
         && left.format.bitDepth == right.format.bitDepth
         && left.format.totalSampleFrames == right.format.totalSampleFrames
         && left.samples == right.samples;
+}
+
+bool verifyInvalidUtf8VorbisCommentRecovery() {
+    using namespace audio_io;
+    using namespace audio_io::flac;
+
+    FlacPcmAudio source;
+    source.format.sampleRateHz = 48000;
+    source.format.channelCount = 1;
+    source.format.bitDepth = 16;
+    source.format.totalSampleFrames = 32;
+    source.samples.resize(32);
+    for (size_t i = 0; i < source.samples.size(); ++i) {
+        source.samples[i] = static_cast<int32_t>(i * 257) - 4096;
+    }
+
+    FlacMetadata tags;
+    tags.comment = "legacy \xC2\xA9";
+    FlacCodec codec;
+    auto encoded = codec.encodePcm(source, &tags);
+    if (!encoded) return false;
+
+    auto& bytes = *encoded;
+    if (bytes.size() < 8 || std::memcmp(bytes.data(), "fLaC", 4) != 0) {
+        return false;
+    }
+    auto readLe32 = [&](size_t offset, uint32_t& value) {
+        if (offset > bytes.size() || bytes.size() - offset < 4) return false;
+        value = static_cast<uint32_t>(bytes[offset])
+            | (static_cast<uint32_t>(bytes[offset + 1]) << 8)
+            | (static_cast<uint32_t>(bytes[offset + 2]) << 16)
+            | (static_cast<uint32_t>(bytes[offset + 3]) << 24);
+        return true;
+    };
+
+    size_t blockOffset = 4;
+    bool lastBlock = false;
+    bool corruptedComment = false;
+    while (!lastBlock) {
+        if (blockOffset > bytes.size() || bytes.size() - blockOffset < 4) {
+            return false;
+        }
+        const uint8_t header = bytes[blockOffset];
+        lastBlock = (header & 0x80) != 0;
+        const uint8_t blockType = header & 0x7F;
+        const size_t blockLength = (static_cast<size_t>(bytes[blockOffset + 1]) << 16)
+            | (static_cast<size_t>(bytes[blockOffset + 2]) << 8)
+            | bytes[blockOffset + 3];
+        const size_t dataOffset = blockOffset + 4;
+        if (blockLength > bytes.size() - dataOffset) return false;
+
+        if (blockType == 4) {
+            size_t cursor = dataOffset;
+            uint32_t vendorLength = 0;
+            if (!readLe32(cursor, vendorLength)) return false;
+            cursor += 4;
+            const size_t blockEnd = dataOffset + blockLength;
+            if (cursor > blockEnd || vendorLength > blockEnd - cursor) return false;
+            cursor += vendorLength;
+            uint32_t commentCount = 0;
+            if (!readLe32(cursor, commentCount)) return false;
+            cursor += 4;
+
+            for (uint32_t i = 0; i < commentCount; ++i) {
+                uint32_t commentLength = 0;
+                if (!readLe32(cursor, commentLength)) return false;
+                cursor += 4;
+                if (cursor > blockEnd || commentLength > blockEnd - cursor) return false;
+                constexpr std::string_view kLegacyCopyright = "legacy \xC2\xA9";
+                const std::string_view entry(
+                    reinterpret_cast<const char*>(bytes.data() + cursor),
+                    commentLength);
+                const size_t valueOffset = entry.find(kLegacyCopyright);
+                if (entry.starts_with("COMMENT=")
+                    && valueOffset != std::string_view::npos) {
+                    const size_t copyrightOffset = cursor + valueOffset + 7;
+                    bytes[copyrightOffset] = 0xA9;
+                    bytes[copyrightOffset + 1] = ' ';
+                    corruptedComment = true;
+                    break;
+                }
+                cursor += commentLength;
+            }
+            if (corruptedComment) break;
+        }
+
+        blockOffset = dataOffset + blockLength;
+    }
+    if (!corruptedComment) return false;
+
+    AudioReader reader;
+    auto metadata = reader.readMetadata(std::span<const uint8_t>(bytes));
+    auto decoded = reader.readMemory(std::span<const uint8_t>(bytes));
+    return metadata && metadata->comment == "legacy \xEF\xBF\xBD "
+        && decoded && decoded->samples.size() == source.samples.size();
 }
 
 bool readOptionalFixtureDirectory(const char* variableName,
@@ -316,6 +414,8 @@ int main() {
 
     bool passed = true;
     FlacCodec codec;
+    passed &= require(verifyInvalidUtf8VorbisCommentRecovery(),
+                      "invalid UTF-8 FLAC comments recover without losing audio");
     passed &= require(verifyExternalMetadataInputs(),
                       "external FLAC metadata is readable through the public API");
     passed &= require(verifyRateChannelMatrix(codec),

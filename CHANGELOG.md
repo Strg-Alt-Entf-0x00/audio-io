@@ -3,6 +3,16 @@
 Notable project changes are recorded here. Changes remain under `Unreleased`
 until a version is formally released.
 
+## [Unreleased]
+
+### Changed
+
+- FLAC Vorbis comment reading now replaces invalid UTF-8 bytes in vendor and
+  comment values so legacy text does not prevent decoding otherwise valid audio.
+  Metadata writes continue to require valid UTF-8.
+- The random audio-reader fuzz runner now recognizes positive Windows NTSTATUS
+  crash codes and keeps its temporary corpus when a crash or timeout is found.
+
 ## [1.0.0]
 
 ### Added

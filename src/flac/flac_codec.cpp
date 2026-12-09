@@ -560,6 +560,38 @@ bool isValidUtf8(std::string_view text) {
     return true;
 }
 
+std::string sanitizeUtf8(std::string_view text) {
+    if (isValidUtf8(text)) return std::string(text);
+
+    constexpr std::string_view replacement = "\xEF\xBF\xBD";
+    std::string sanitized;
+    sanitized.reserve(text.size());
+    size_t offset = 0;
+    while (offset < text.size()) {
+        const uint8_t first = static_cast<uint8_t>(text[offset]);
+        if (first <= 0x7F) {
+            sanitized.push_back(static_cast<char>(first));
+            ++offset;
+            continue;
+        }
+
+        unsigned sequenceLength = 0;
+        if (first >= 0xC2 && first <= 0xDF) sequenceLength = 2;
+        else if (first >= 0xE0 && first <= 0xEF) sequenceLength = 3;
+        else if (first >= 0xF0 && first <= 0xF4) sequenceLength = 4;
+
+        if (sequenceLength != 0 && sequenceLength <= text.size() - offset
+            && isValidUtf8(text.substr(offset, sequenceLength))) {
+            sanitized.append(text.substr(offset, sequenceLength));
+            offset += sequenceLength;
+        } else {
+            sanitized.append(replacement);
+            ++offset;
+        }
+    }
+    return sanitized;
+}
+
 uint32_t readLe32(const uint8_t* data) {
     return static_cast<uint32_t>(data[0])
         | (static_cast<uint32_t>(data[1]) << 8)
@@ -1471,8 +1503,9 @@ bool readVorbisComments(const uint8_t* data, size_t size, FlacMetadata& metadata
         return true;
     };
 
-    if (!readString(metadata.vorbisVendor) || !isValidUtf8(metadata.vorbisVendor)
+    if (!readString(metadata.vorbisVendor)
         || offset > size || size - offset < 4) return false;
+    metadata.vorbisVendor = sanitizeUtf8(metadata.vorbisVendor);
     const uint32_t count = readLe32(data + offset);
     offset += 4;
     if (count > kMaxVorbisComments || count > (size - offset) / 4) return false;
@@ -1501,8 +1534,8 @@ bool readVorbisComments(const uint8_t* data, size_t size, FlacMetadata& metadata
         std::transform(key.begin(), key.end(), key.begin(), [](unsigned char ch) {
             return static_cast<char>(std::toupper(ch));
         });
-        const std::string value = entry.substr(equals + 1);
-        if (!isValidUtf8(value)) return false;
+        const std::string value = sanitizeUtf8(
+            std::string_view(entry).substr(equals + 1));
         auto preserveAdditional = [&] {
             metadata.additionalComments.push_back(
                 FlacVorbisComment{std::move(name), value});
