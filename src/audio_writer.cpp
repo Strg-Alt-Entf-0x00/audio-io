@@ -483,13 +483,12 @@ Expected<bool, AudioError> updateMetadataLossless(
         if (metadata.bwf.hasData) return makeUnexpected(AudioError{"FLAC does not support BWF metadata", 0});
         if (input.size() < 8 || std::memcmp(input.data(), "fLaC", 4) != 0)
             return makeUnexpected(AudioError{"Not a native FLAC stream", 0});
-        if (!metadata.coverArtData.empty() || !metadata.coverArtMimeType.empty())
-            return makeUnexpected(AudioError{"Lossless FLAC cover-art replacement is not available", 0});
         struct Block { uint8_t type; std::vector<uint8_t> data; };
         std::vector<Block> blocks;
         size_t pos = 4;
         bool last = false;
         bool sawComments = false;
+        bool wrotePicture = false;
         while (!last) {
             if (pos + 4 > input.size()) return makeUnexpected(AudioError{"Truncated FLAC metadata", 0});
             const uint8_t header = input[pos];
@@ -500,7 +499,21 @@ Expected<bool, AudioError> updateMetadataLossless(
             if (len > input.size() - pos) return makeUnexpected(AudioError{"Truncated FLAC metadata block", 0});
             Block block{type, std::vector<uint8_t>(input.begin() + static_cast<std::ptrdiff_t>(pos), input.begin() + static_cast<std::ptrdiff_t>(pos + len))};
             pos += len;
-            if (type == 4) {
+            if (type == 6) {
+                if (metadata.coverArtData.empty()) continue;
+                if (!wrotePicture) {
+                    block.data.clear();
+                    auto putBe=[&](uint32_t v){ block.data.push_back(uint8_t(v>>24)); block.data.push_back(uint8_t(v>>16)); block.data.push_back(uint8_t(v>>8)); block.data.push_back(uint8_t(v)); };
+                    const std::string mime=metadata.coverArtMimeType.empty()?"image/jpeg":metadata.coverArtMimeType;
+                    putBe(3); putBe(static_cast<uint32_t>(mime.size())); block.data.insert(block.data.end(),mime.begin(),mime.end());
+                    putBe(0); putBe(0); putBe(0); putBe(0); putBe(0);
+                    if(metadata.coverArtData.size()>UINT32_MAX)return makeUnexpected(AudioError{"FLAC cover art too large",0});
+                    putBe(static_cast<uint32_t>(metadata.coverArtData.size())); block.data.insert(block.data.end(),metadata.coverArtData.begin(),metadata.coverArtData.end());
+                    wrotePicture=true;
+                } else {
+                    continue;
+                }
+            } else if (type == 4) {
                 if (sawComments) return makeUnexpected(AudioError{"Multiple FLAC Vorbis comment blocks", 0});
                 sawComments = true;
                 auto& d = block.data;
@@ -558,6 +571,16 @@ Expected<bool, AudioError> updateMetadataLossless(
             }
             auto streamInfo = std::find_if(blocks.begin(),blocks.end(),[](const Block& b){return b.type==0;});
             blocks.insert(streamInfo == blocks.end() ? blocks.begin() : std::next(streamInfo), std::move(comments));
+        }
+        if (!metadata.coverArtData.empty() && !wrotePicture) {
+            Block picture{6,{}};
+            auto putBe=[&](uint32_t v){ picture.data.push_back(uint8_t(v>>24)); picture.data.push_back(uint8_t(v>>16)); picture.data.push_back(uint8_t(v>>8)); picture.data.push_back(uint8_t(v)); };
+            const std::string mime=metadata.coverArtMimeType.empty()?"image/jpeg":metadata.coverArtMimeType;
+            putBe(3); putBe(static_cast<uint32_t>(mime.size())); picture.data.insert(picture.data.end(),mime.begin(),mime.end());
+            putBe(0); putBe(0); putBe(0); putBe(0); putBe(0);
+            if(metadata.coverArtData.size()>UINT32_MAX)return makeUnexpected(AudioError{"FLAC cover art too large",0});
+            putBe(static_cast<uint32_t>(metadata.coverArtData.size())); picture.data.insert(picture.data.end(),metadata.coverArtData.begin(),metadata.coverArtData.end());
+            blocks.push_back(std::move(picture));
         }
         output.insert(output.end(), {'f','L','a','C'});
         for (size_t i=0;i<blocks.size();++i) {
