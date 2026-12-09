@@ -16,6 +16,11 @@
 
 namespace audio_io {
 
+// Rewrites container metadata while copying encoded audio frames unchanged.
+AUDIO_IO_API Expected<bool, AudioError> updateMetadataLossless(
+    const std::filesystem::path& filePath,
+    const AudioMetadata& metadata);
+
 enum class Mp3RateMode : uint8_t {
     ConstantBitrate = 0,
     VariableBitrate = 1,

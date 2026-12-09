@@ -38,6 +38,7 @@ struct AUDIO_IO_API AudioMetadata {
     std::string album;
     std::string genre;
     std::string comment;
+    std::string lyrics; // UTF-8 plaintext, LRC, or Enhanced-LRC
     
     // Extended metadata
     int year;               // Recording year (0 = unknown)
@@ -65,6 +66,7 @@ struct AUDIO_IO_API AudioMetadata {
                album.empty() && 
                genre.empty() &&
                comment.empty() &&
+               lyrics.empty() &&
                year == 0 &&
                trackNumber == 0 &&
                coverArtData.empty() &&

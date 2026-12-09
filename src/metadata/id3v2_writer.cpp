@@ -236,6 +236,20 @@ Expected<std::vector<uint8_t>, std::string> Id3v2Writer::prependTag(
         writeCommentFrame(frames, *encoded);
     }
 
+    if (!metadata.lyrics.empty()) {
+        auto encoded = encodeUtf8AsUtf16Le(metadata.lyrics);
+        if (!encoded) return makeUnexpected(encoded.error());
+        constexpr size_t overhead = 18;
+        if (!accountFrame(encoded->size(), overhead)) {
+            return makeUnexpected(std::string("ID3v2 tag exceeds the supported size"));
+        }
+        const uint32_t contentSize = static_cast<uint32_t>(overhead - 10 + encoded->size());
+        frames.insert(frames.end(), {'U','S','L','T'});
+        writeUint32BE(frames, contentSize);
+        frames.insert(frames.end(), {0, 0, 1, 'u', 'n', 'd', 0xFF, 0xFE, 0, 0});
+        frames.insert(frames.end(), encoded->begin(), encoded->end());
+    }
+
     if (metadata.year > 0) {
         if (!appendTextFrame("TYER", std::to_string(metadata.year))) {
             return makeUnexpected(encodingError);

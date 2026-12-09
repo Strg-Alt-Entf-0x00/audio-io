@@ -191,6 +191,32 @@ std::optional<std::vector<uint8_t>> RiffInfoWriter::insertMetadataChunks(
         return std::nullopt;
     }
 
+    // Replace an earlier LIST/INFO block instead of adding duplicate fields
+    // that different readers may interpret in different orders.
+    std::vector<uint8_t> base = wav;
+    std::vector<uint8_t> prefix;
+    prefix.insert(prefix.end(), wav.begin(), wav.begin() + 12);
+    size_t cursor = 12;
+    while (cursor < dataHeaderOffset) {
+        if (cursor + 8 > dataHeaderOffset) return std::nullopt;
+        const uint32_t chunkSize = uint32_t(wav[cursor+4]) | (uint32_t(wav[cursor+5]) << 8)
+            | (uint32_t(wav[cursor+6]) << 16) | (uint32_t(wav[cursor+7]) << 24);
+        const size_t paddedSize = static_cast<size_t>(chunkSize) + (chunkSize & 1u);
+        if (paddedSize > dataHeaderOffset - cursor - 8) return std::nullopt;
+        const bool oldInfo = std::memcmp(wav.data()+cursor,"LIST",4)==0 && chunkSize>=4
+            && std::memcmp(wav.data()+cursor+8,"INFO",4)==0;
+        if (!oldInfo) prefix.insert(prefix.end(),wav.begin()+static_cast<std::ptrdiff_t>(cursor),
+                                    wav.begin()+static_cast<std::ptrdiff_t>(cursor+8+paddedSize));
+        cursor += 8 + paddedSize;
+    }
+    prefix.insert(prefix.end(),wav.begin()+static_cast<std::ptrdiff_t>(dataHeaderOffset),wav.end());
+    if (prefix.size() != wav.size()) {
+        if (wav.size() - prefix.size() > originalRiffSize) return std::nullopt;
+        patchUint32LE(prefix,4,originalRiffSize-static_cast<uint32_t>(wav.size()-prefix.size()));
+        base = std::move(prefix);
+        if (!findDataChunk(base,dataHeaderOffset,dataEnd,dataSize,originalRiffSize)) return std::nullopt;
+    }
+
     const bool addDataPadding =
         (dataSize & 1u) != 0 &&
         dataEnd == static_cast<size_t>(originalRiffSize) + 8;
@@ -198,15 +224,15 @@ std::optional<std::vector<uint8_t>> RiffInfoWriter::insertMetadataChunks(
         static_cast<uint64_t>(metadataChunks.size()) +
         static_cast<uint64_t>(addDataPadding ? 1 : 0);
     if (addedSize > (std::numeric_limits<uint32_t>::max)() - originalRiffSize ||
-        addedSize > (std::numeric_limits<size_t>::max)() - wav.size()) {
+        addedSize > (std::numeric_limits<size_t>::max)() - base.size()) {
         return std::nullopt;
     }
 
     std::vector<uint8_t> result;
-    result.reserve(wav.size() + static_cast<size_t>(addedSize));
-    result.insert(result.end(), wav.begin(), wav.begin() + dataHeaderOffset);
+    result.reserve(base.size() + static_cast<size_t>(addedSize));
+    result.insert(result.end(), base.begin(), base.begin() + dataHeaderOffset);
     result.insert(result.end(), metadataChunks.begin(), metadataChunks.end());
-    result.insert(result.end(), wav.begin() + dataHeaderOffset, wav.end());
+    result.insert(result.end(), base.begin() + dataHeaderOffset, base.end());
     if (addDataPadding) result.push_back(0);
     patchUint32LE(
         result, 4, originalRiffSize + static_cast<uint32_t>(addedSize));

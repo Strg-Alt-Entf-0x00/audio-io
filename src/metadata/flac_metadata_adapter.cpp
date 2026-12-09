@@ -20,6 +20,7 @@ Expected<flac::FlacMetadata, AudioError> toFlacMetadata(
     result.album = metadata.album;
     result.genre = metadata.genre;
     result.comment = metadata.comment;
+    result.lyrics = metadata.lyrics;
     result.year = metadata.year;
     result.trackNumber = metadata.trackNumber;
     result.durationMs = metadata.durationMs;
@@ -40,6 +41,7 @@ Expected<AudioMetadata, AudioError> fromFlacMetadata(
     result.album = metadata.album;
     result.genre = metadata.genre;
     result.comment = metadata.comment;
+    result.lyrics = metadata.lyrics;
     result.year = metadata.year;
     result.trackNumber = metadata.trackNumber;
     if (metadata.durationMs > 0

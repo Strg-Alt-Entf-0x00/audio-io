@@ -2251,6 +2251,41 @@ void test_wav_metadata_roundtrip(TestResults& results) {
     results.pass(name);
 }
 
+void test_lossless_lyrics_metadata(TestResults& results) {
+    const char* name = "Lossless MP3 lyrics metadata update";
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "audio_io_lossless_lyrics.mp3";
+    const std::wstring widePath = path.wstring();
+    const std::vector<uint8_t> originalAudio = {0xFF,0xFB,0x90,0x64,0x11,0x22,0x33,0x44};
+    if (!writeBytesToFile(widePath.c_str(), originalAudio)) {
+        results.fail(name, "Could not create fixture");
+        return;
+    }
+    AudioMetadata update;
+    update.title = "After";
+    update.lyrics = "[00:01.00] <00:01.00>Wort";
+    auto changed = updateMetadataLossless(path, update);
+    if (!changed) {
+        deleteFile(widePath.c_str());
+        results.fail(name, changed.error().message.c_str());
+        return;
+    }
+    AudioReader reader;
+    auto tags = reader.readMetadata(path);
+    std::ifstream in(path, std::ios::binary);
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    deleteFile(widePath.c_str());
+    if (!tags || tags->title != "After" || tags->lyrics != update.lyrics || bytes.size() < 10) {
+        results.fail(name, "Updated title or lyrics could not be read back");
+        return;
+    }
+    const size_t offset = 10 + ((size_t(bytes[6])<<21)|(size_t(bytes[7])<<14)|(size_t(bytes[8])<<7)|bytes[9]);
+    if (offset > bytes.size() || !std::equal(originalAudio.begin(), originalAudio.end(), bytes.begin()+static_cast<std::ptrdiff_t>(offset))) {
+        results.fail(name, "Encoded MP3 payload changed");
+        return;
+    }
+    results.pass(name);
+}
+
 // ============================================================================
 // Test 10: Edge Case - Zero-length audio
 // ============================================================================
@@ -2305,6 +2340,7 @@ int main() {
 
     // Metadata
     test_wav_metadata_roundtrip(results);
+    test_lossless_lyrics_metadata(results);
 
     // Edge cases
     test_zero_length_wav(results);

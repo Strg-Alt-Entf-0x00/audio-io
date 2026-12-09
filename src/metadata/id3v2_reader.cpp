@@ -352,6 +352,26 @@ std::optional<AudioMetadata> Id3v2Reader::readFromMemory(const uint8_t* data, si
             metadata.genre = parseTextFrame(frameData, frameHeader.size);
         } else if (frameId == "COMM") {
             metadata.comment = parseCommentFrame(frameData, frameHeader.size);
+        } else if (frameId == "USLT" && frameHeader.size >= 4) {
+            const auto encoding = static_cast<TextEncoding>(frameData[0]);
+            if (frameData[0] <= 3) {
+                const size_t terminatorSize = (encoding == TextEncoding::UTF16_BOM ||
+                    encoding == TextEncoding::UTF16_BE) ? 2 : 1;
+                size_t descriptorStart = 4; // encoding + three-byte language
+                size_t textStart = descriptorStart;
+                while (textStart + terminatorSize <= frameHeader.size) {
+                    const bool terminator = terminatorSize == 1
+                        ? frameData[textStart] == 0
+                        : frameData[textStart] == 0 && frameData[textStart + 1] == 0;
+                    if (terminator) break;
+                    textStart += terminatorSize == 1 ? 1 : 2;
+                }
+                if (textStart + terminatorSize <= frameHeader.size) {
+                    textStart += terminatorSize;
+                    metadata.lyrics = decodeText(frameData + textStart,
+                        frameHeader.size - static_cast<uint32_t>(textStart), encoding);
+                }
+            }
         } else if (frameId == "TLEN") {
             std::string durationStr = parseTextFrame(frameData, frameHeader.size);
             if (!durationStr.empty()) {

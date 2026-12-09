@@ -67,6 +67,7 @@ struct FlacMetadata {
     std::string album;
     std::string genre;
     std::string comment;
+    std::string lyrics;
     int year = 0;
     int trackNumber = 0;
     int64_t durationMs = 0;

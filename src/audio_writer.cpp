@@ -4,9 +4,11 @@
 
 #include "audio_io/audio_writer.h"
 #include "io/file_writer.h"
+#include "io/file_reader.h"
 #include "metadata/id3v2_writer.h"
 #include "metadata/riff_info_writer.h"
 #include "metadata/flac_metadata_adapter.h"
+#include "metadata/id3v2_reader.h"
 #include "audio_io/flac.h"
 #include "mp3/mpeg_layer3_codec.h"
 #include <algorithm>
@@ -22,6 +24,15 @@
 #include <new>
 #include <stdexcept>
 #include <utility>
+#include <atomic>
+#include <cstdio>
+#include <system_error>
+#ifdef _WIN32
+#define NOMINMAX
+#include <Windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace audio_io {
 namespace {
@@ -38,6 +49,43 @@ std::string lowercaseExtension(const std::filesystem::path& filePath) {
     std::transform(extension.begin(), extension.end(), extension.begin(),
         [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     return extension;
+}
+
+Expected<bool, AudioError> replaceFileAtomically(
+    const std::filesystem::path& path, std::span<const uint8_t> bytes) {
+    static std::atomic<uint64_t> sequence{0};
+    auto temp = path;
+    temp += ".tmp.";
+#ifdef _WIN32
+    temp += std::to_string(GetCurrentProcessId());
+#else
+    temp += std::to_string(static_cast<unsigned long long>(::getpid()));
+#endif
+    temp += "." + std::to_string(sequence.fetch_add(1));
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out) return makeUnexpected(AudioError{"Could not create temporary metadata file", errno});
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.flush();
+        if (!out) {
+            out.close();
+            std::error_code ignored;
+            std::filesystem::remove(temp, ignored);
+            return makeUnexpected(AudioError{"Could not flush temporary metadata file", errno});
+        }
+    }
+#ifdef _WIN32
+    if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const int error = static_cast<int>(GetLastError());
+#else
+    if (std::rename(temp.string().c_str(), path.string().c_str()) != 0) {
+        const int error = errno;
+#endif
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
+        return makeUnexpected(AudioError{"Could not atomically replace metadata file", error});
+    }
+    return true;
 }
 
 uint32_t defaultChannelMaskForChannels(int channelCount) {
@@ -359,6 +407,169 @@ Expected<std::vector<uint8_t>, AudioError> encodeWavInternal(
 }
 
 } // namespace
+
+Expected<bool, AudioError> updateMetadataLossless(
+    const std::filesystem::path& filePath, const AudioMetadata& metadata) {
+    auto read = io::readEntireFile(filePath);
+    if (!read) return makeUnexpected(read.error());
+    const auto& input = *read;
+    const std::string ext = lowercaseExtension(filePath);
+    std::vector<uint8_t> output;
+
+    if (ext == "mp3") {
+        size_t audioOffset = 0;
+        size_t oldTagEnd = 0;
+        size_t audioEnd = input.size();
+        if (input.size() >= 10 && std::memcmp(input.data(), "ID3", 3) == 0) {
+            const uint8_t* h = input.data();
+            if ((h[6] | h[7] | h[8] | h[9]) & 0x80) {
+                return makeUnexpected(AudioError{"Invalid ID3 synchsafe tag size", 0});
+            }
+            const size_t tagSize = (size_t(h[6]) << 21) | (size_t(h[7]) << 14)
+                | (size_t(h[8]) << 7) | h[9];
+            audioOffset = 10 + tagSize + ((h[5] & 0x10) ? 10 : 0);
+            if (audioOffset > input.size()) return makeUnexpected(AudioError{"Truncated ID3 tag", 0});
+            oldTagEnd = 10 + tagSize;
+        }
+        if (audioEnd >= audioOffset + 128 && std::memcmp(input.data() + audioEnd - 128, "TAG", 3) == 0)
+            audioEnd -= 128;
+        std::vector<uint8_t> raw(input.begin() + static_cast<std::ptrdiff_t>(audioOffset),
+                                 input.begin() + static_cast<std::ptrdiff_t>(audioEnd));
+        auto tagged = metadata::Id3v2Writer::prependTag(raw, metadata);
+        if (!tagged) return makeUnexpected(AudioError{tagged.error(), 0});
+        if (oldTagEnd >= 10 && (input[3] == 3 || input[3] == 4) && oldTagEnd > 10) {
+            if (input[5] & 0xC0) return makeUnexpected(AudioError{"Cannot safely preserve ID3 extended-header or unsynchronised tags", 0});
+            std::vector<uint8_t> unknownFrames;
+            size_t cursor = 10;
+            const auto isKnown = [](const std::string& id) {
+                static const std::vector<std::string> ids = {"TIT2","TPE1","TALB","TCON","COMM","TYER","TDRC","TRCK","TLEN","APIC","USLT"};
+                return std::find(ids.begin(), ids.end(), id) != ids.end();
+            };
+            while (cursor + 10 <= oldTagEnd) {
+                if (input[cursor] == 0) break;
+                const std::string id(reinterpret_cast<const char*>(input.data()+cursor),4);
+                const uint32_t n = input[3] == 4
+                    ? (uint32_t(input[cursor+4]&0x7F)<<21)|(uint32_t(input[cursor+5]&0x7F)<<14)|(uint32_t(input[cursor+6]&0x7F)<<7)|(input[cursor+7]&0x7F)
+                    : (uint32_t(input[cursor+4])<<24)|(uint32_t(input[cursor+5])<<16)|(uint32_t(input[cursor+6])<<8)|input[cursor+7];
+                if (n > oldTagEnd - cursor - 10) return makeUnexpected(AudioError{"Invalid ID3 frame while preserving unknown tags", 0});
+                if (!isKnown(id)) {
+                    if (input[3] == 3) unknownFrames.insert(unknownFrames.end(),input.begin()+static_cast<std::ptrdiff_t>(cursor),input.begin()+static_cast<std::ptrdiff_t>(cursor+10+n));
+                    else {
+                        unknownFrames.insert(unknownFrames.end(),input.begin()+static_cast<std::ptrdiff_t>(cursor),input.begin()+static_cast<std::ptrdiff_t>(cursor+4));
+                        unknownFrames.push_back(uint8_t(n>>24)); unknownFrames.push_back(uint8_t(n>>16));
+                        unknownFrames.push_back(uint8_t(n>>8)); unknownFrames.push_back(uint8_t(n));
+                        unknownFrames.insert(unknownFrames.end(),input.begin()+static_cast<std::ptrdiff_t>(cursor+8),input.begin()+static_cast<std::ptrdiff_t>(cursor+10+n));
+                    }
+                }
+                cursor += 10+n;
+            }
+            if (tagged->size() >= 10 && !unknownFrames.empty()) {
+                const uint32_t oldSize=(uint32_t((*tagged)[6])<<21)|(uint32_t((*tagged)[7])<<14)|(uint32_t((*tagged)[8])<<7)|(*tagged)[9];
+                if (unknownFrames.size() > 0x0FFFFFFF-oldSize) return makeUnexpected(AudioError{"ID3 tag exceeds synchsafe size limit",0});
+                tagged->insert(tagged->begin()+static_cast<std::ptrdiff_t>(10+oldSize),unknownFrames.begin(),unknownFrames.end());
+                const uint32_t n=oldSize+static_cast<uint32_t>(unknownFrames.size());
+                (*tagged)[6]=uint8_t(n>>21)&0x7F; (*tagged)[7]=uint8_t(n>>14)&0x7F;
+                (*tagged)[8]=uint8_t(n>>7)&0x7F; (*tagged)[9]=uint8_t(n)&0x7F;
+            }
+        }
+        output = std::move(tagged.value());
+        if (audioEnd < input.size()) output.insert(output.end(), input.begin() + static_cast<std::ptrdiff_t>(audioEnd), input.end());
+    } else if (ext == "wav" || ext == "wave") {
+        if (!metadata.lyrics.empty()) return makeUnexpected(AudioError{"RIFF INFO has no standard lyrics field", 0});
+        auto updated = metadata::RiffInfoWriter::insertMetadataChunks(input, metadata);
+        if (!updated) return makeUnexpected(AudioError{"Unsupported or malformed WAV chunk layout", 0});
+        output = std::move(*updated);
+    } else if (ext == "flac") {
+        if (metadata.bwf.hasData) return makeUnexpected(AudioError{"FLAC does not support BWF metadata", 0});
+        if (input.size() < 8 || std::memcmp(input.data(), "fLaC", 4) != 0)
+            return makeUnexpected(AudioError{"Not a native FLAC stream", 0});
+        if (!metadata.coverArtData.empty() || !metadata.coverArtMimeType.empty())
+            return makeUnexpected(AudioError{"Lossless FLAC cover-art replacement is not available", 0});
+        struct Block { uint8_t type; std::vector<uint8_t> data; };
+        std::vector<Block> blocks;
+        size_t pos = 4;
+        bool last = false;
+        bool sawComments = false;
+        while (!last) {
+            if (pos + 4 > input.size()) return makeUnexpected(AudioError{"Truncated FLAC metadata", 0});
+            const uint8_t header = input[pos];
+            last = (header & 0x80) != 0;
+            const uint8_t type = header & 0x7F;
+            const size_t len = (size_t(input[pos + 1]) << 16) | (size_t(input[pos + 2]) << 8) | input[pos + 3];
+            pos += 4;
+            if (len > input.size() - pos) return makeUnexpected(AudioError{"Truncated FLAC metadata block", 0});
+            Block block{type, std::vector<uint8_t>(input.begin() + static_cast<std::ptrdiff_t>(pos), input.begin() + static_cast<std::ptrdiff_t>(pos + len))};
+            pos += len;
+            if (type == 4) {
+                if (sawComments) return makeUnexpected(AudioError{"Multiple FLAC Vorbis comment blocks", 0});
+                sawComments = true;
+                auto& d = block.data;
+                size_t at = 0;
+                auto readLe = [&](uint32_t& v) {
+                    if (at + 4 > d.size()) return false;
+                    v = uint32_t(d[at]) | (uint32_t(d[at+1]) << 8) | (uint32_t(d[at+2]) << 16) | (uint32_t(d[at+3]) << 24); at += 4; return true;
+                };
+                uint32_t vendorLen = 0, count = 0;
+                if (!readLe(vendorLen) || vendorLen > d.size() - at) return makeUnexpected(AudioError{"Invalid FLAC Vorbis vendor", 0});
+                std::vector<uint8_t> comments(d.begin() + static_cast<std::ptrdiff_t>(at), d.end());
+                at += vendorLen;
+                if (!readLe(count) || count > 65536) return makeUnexpected(AudioError{"Invalid FLAC Vorbis comments", 0});
+                std::vector<std::pair<std::string,std::string>> entries;
+                for (uint32_t i=0; i<count; ++i) {
+                    uint32_t n=0; if (!readLe(n) || n > d.size()-at) return makeUnexpected(AudioError{"Invalid FLAC Vorbis entry",0});
+                    std::string e(reinterpret_cast<const char*>(d.data()+at), n); at += n;
+                    const size_t eq=e.find('='); if (eq!=std::string::npos) entries.emplace_back(e.substr(0,eq),e.substr(eq+1));
+                }
+                if (at != d.size()) return makeUnexpected(AudioError{"Trailing bytes in FLAC Vorbis comments",0});
+                const std::vector<std::pair<std::string,std::string>> replacements = {
+                    {"TITLE",metadata.title},{"ARTIST",metadata.artist},{"ALBUM",metadata.album},
+                    {"GENRE",metadata.genre},{"COMMENT",metadata.comment},{"LYRICS",metadata.lyrics},
+                    {"DATE",metadata.year > 0 ? std::to_string(metadata.year) : std::string{}},
+                    {"TRACKNUMBER",metadata.trackNumber > 0 ? std::to_string(metadata.trackNumber) : std::string{}}};
+                for (const auto& [key,value] : replacements) {
+                    std::erase_if(entries,[&](const auto& e){ std::string k=e.first; std::transform(k.begin(),k.end(),k.begin(),[](unsigned char c){return char(std::toupper(c));}); return k==key; });
+                    if (!value.empty()) entries.emplace_back(key,value);
+                }
+                d.clear();
+                auto putLe=[&](uint32_t v){ for(int j=0;j<4;++j)d.push_back(uint8_t(v>>(8*j))); };
+                putLe(vendorLen); d.insert(d.end(), comments.begin(), comments.begin()+vendorLen); putLe(static_cast<uint32_t>(entries.size()));
+                for (const auto& [key,value] : entries) { const size_t n=key.size()+1+value.size(); if(n>UINT32_MAX)return makeUnexpected(AudioError{"FLAC comment too large",0}); putLe(static_cast<uint32_t>(n)); d.insert(d.end(),key.begin(),key.end()); d.push_back('='); d.insert(d.end(),value.begin(),value.end()); }
+            }
+            blocks.push_back(std::move(block));
+        }
+        if (!sawComments && !metadata.isEmpty()) {
+            Block comments{4, {}};
+            auto putLe = [&](uint32_t v) { for (int j=0;j<4;++j) comments.data.push_back(uint8_t(v>>(8*j))); };
+            constexpr char vendor[] = "audio-io";
+            putLe(sizeof(vendor)-1);
+            comments.data.insert(comments.data.end(), vendor, vendor + sizeof(vendor)-1);
+            std::vector<std::pair<std::string,std::string>> entries;
+            const std::pair<const char*, const std::string*> fields[] = {
+                {"TITLE",&metadata.title},{"ARTIST",&metadata.artist},{"ALBUM",&metadata.album},
+                {"GENRE",&metadata.genre},{"COMMENT",&metadata.comment},{"LYRICS",&metadata.lyrics}};
+            for (const auto& [key,value] : fields) if (!value->empty()) entries.emplace_back(key,*value);
+            if (metadata.year > 0) entries.emplace_back("DATE",std::to_string(metadata.year));
+            if (metadata.trackNumber > 0) entries.emplace_back("TRACKNUMBER",std::to_string(metadata.trackNumber));
+            putLe(static_cast<uint32_t>(entries.size()));
+            for (const auto& [key,value] : entries) {
+                const size_t n=key.size()+1+value.size(); if(n>UINT32_MAX)return makeUnexpected(AudioError{"FLAC comment too large",0});
+                putLe(static_cast<uint32_t>(n)); comments.data.insert(comments.data.end(),key.begin(),key.end());
+                comments.data.push_back('='); comments.data.insert(comments.data.end(),value.begin(),value.end());
+            }
+            auto streamInfo = std::find_if(blocks.begin(),blocks.end(),[](const Block& b){return b.type==0;});
+            blocks.insert(streamInfo == blocks.end() ? blocks.begin() : std::next(streamInfo), std::move(comments));
+        }
+        output.insert(output.end(), {'f','L','a','C'});
+        for (size_t i=0;i<blocks.size();++i) {
+            const auto& b=blocks[i]; if(b.data.size()>0xFFFFFF)return makeUnexpected(AudioError{"FLAC metadata block too large",0});
+            output.push_back(uint8_t(b.type | (i+1==blocks.size()?0x80:0))); output.push_back(uint8_t(b.data.size()>>16)); output.push_back(uint8_t(b.data.size()>>8)); output.push_back(uint8_t(b.data.size())); output.insert(output.end(),b.data.begin(),b.data.end());
+        }
+        output.insert(output.end(),input.begin()+static_cast<std::ptrdiff_t>(pos),input.end());
+    } else {
+        return makeUnexpected(AudioError{"Supported formats are MP3, native FLAC, and WAV", 0});
+    }
+    return replaceFileAtomically(filePath, output);
+}
 
 // Encode PCM to MP3 (with optional metadata)
 Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeMp3(

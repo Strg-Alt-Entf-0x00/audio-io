@@ -1151,7 +1151,8 @@ bool isValidVorbisCommentName(std::string_view name) {
 Expected<std::vector<uint8_t>, FlacError> makeVorbisComments(const FlacMetadata& metadata) {
     if (!isValidUtf8(metadata.title) || !isValidUtf8(metadata.artist)
         || !isValidUtf8(metadata.album) || !isValidUtf8(metadata.genre)
-        || !isValidUtf8(metadata.comment) || !isValidUtf8(metadata.vorbisVendor)) {
+        || !isValidUtf8(metadata.comment) || !isValidUtf8(metadata.lyrics)
+        || !isValidUtf8(metadata.vorbisVendor)) {
         return makeUnexpected(error("FLAC Vorbis comment values must be valid UTF-8"));
     }
     for (const FlacVorbisComment& comment : metadata.additionalComments) {
@@ -1176,6 +1177,7 @@ Expected<std::vector<uint8_t>, FlacError> makeVorbisComments(const FlacMetadata&
     count += !metadata.comment.empty();
     count += metadata.year > 0;
     count += metadata.trackNumber > 0;
+    count += !metadata.lyrics.empty();
     if (metadata.additionalComments.size()
         > std::numeric_limits<uint32_t>::max() - count) {
         return makeUnexpected(error("Too many FLAC Vorbis comments"));
@@ -1214,6 +1216,10 @@ Expected<std::vector<uint8_t>, FlacError> makeVorbisComments(const FlacMetadata&
                 block, "TRACKNUMBER", std::to_string(metadata.trackNumber))) {
             return makeUnexpected(error("FLAC Vorbis comments exceed metadata block limit"));
         }
+    }
+    if (!metadata.lyrics.empty()
+        && !appendVorbisComment(block, "LYRICS", metadata.lyrics)) {
+        return makeUnexpected(error("FLAC Vorbis comments exceed metadata block limit"));
     }
     for (const FlacVorbisComment& comment : metadata.additionalComments) {
         if (!appendVorbisComment(block, comment.name, comment.value)) {
@@ -1478,6 +1484,7 @@ bool readVorbisComments(const uint8_t* data, size_t size, FlacMetadata& metadata
     bool haveComment = false;
     bool haveYear = false;
     bool haveTrackNumber = false;
+    int lyricsPriority = 0;
     for (uint32_t i = 0; i < count; ++i) {
         std::string entry;
         if (!readString(entry)) return false;
@@ -1553,6 +1560,15 @@ bool readVorbisComments(const uint8_t* data, size_t size, FlacMetadata& metadata
                     metadata.trackNumber = track;
                     haveTrackNumber = true;
                 }
+            } else {
+                preserveAdditional();
+            }
+        } else if (key == "SYNCEDLYRICS" || key == "LYRICS" || key == "UNSYNCEDLYRICS") {
+            const int priority = key == "SYNCEDLYRICS" ? 3 : key == "LYRICS" ? 2 : 1;
+            if (priority > lyricsPriority) {
+                if (lyricsPriority > 0) preserveAdditional();
+                metadata.lyrics = value;
+                lyricsPriority = priority;
             } else {
                 preserveAdditional();
             }
@@ -3799,9 +3815,9 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encodePcm(
         comments = std::move(commentsResult.value());
         hasComments = !metadata->title.empty() || !metadata->artist.empty()
             || !metadata->album.empty() || !metadata->genre.empty()
-            || !metadata->comment.empty() || metadata->year > 0
+            || !metadata->comment.empty() || !metadata->lyrics.empty() || metadata->year > 0
             || metadata->trackNumber > 0
-            || !metadata->additionalComments.empty()
+            || !metadata->additionalComments.empty() || !metadata->lyrics.empty()
             || metadata->vorbisVendor != "audio-io FLAC";
         hasPicture = metadata->pictureBlocks.empty()
             && !metadata->coverArtData.empty();
