@@ -482,6 +482,49 @@ The float-sample API expects interleaved normalized PCM. MP3 and FLAC reject
 non-finite samples. MP3 samples outside the representable range are clipped to
 `[-1, 1]`.
 
+### AudioTranscoder
+
+`AudioTranscoder` provides single-file and ordered batch conversion. It writes
+to a temporary sibling file and publishes the completed output only after
+encoding succeeds. Existing destinations are rejected by default; replacement
+must be requested explicitly. Output formats are WAV, MP3, native FLAC,
+Ogg-FLAC, and Ogg-Vorbis. Input support follows `AudioReader`, including
+optional registered decoder backends.
+
+Automatic mode streams compatible WAV, MP3, FLAC, and Ogg-Vorbis inputs when
+metadata and conversion options permit it. Other conversions use a bounded
+buffered path, which supports metadata, channel conversion, and the same
+resampler as `AudioReader`. `maxBufferedBytes` limits the estimated peak memory
+for this path; zero disables that limit. The estimate includes the source file,
+decoded input PCM, and output PCM/encoding buffers, but is not a process-wide
+memory quota. Metadata fields not represented by an output format cannot be
+preserved by that format; successful results report those omissions in
+`result.warning`.
+
+```cpp
+#include <audio_io/audio_transcoder.h>
+
+audio_io::AudioTranscoder transcoder;
+audio_io::AudioTranscodeRequest request;
+request.sourcePath = "input.flac";
+request.destinationPath = "output.mp3";
+request.options.outputFormat = audio_io::AudioTranscodeOutputFormat::Mp3;
+request.options.mp3.bitrateKbps = 192;
+
+auto result = transcoder.transcode(request);
+if (result.status != audio_io::AudioTranscodeStatus::Succeeded) {
+    // Handle result.message
+}
+```
+
+Batch conversion processes requests in order and returns a result for each
+request, continuing after individual failures. A `std::stop_token` supports
+cooperative cancellation: streaming checks it between chunks, while buffered
+decode and encode operations can only observe cancellation between phases.
+Progress callbacks run synchronously on the calling thread and receive a
+terminal `Completed`, `Failed`, or `Cancelled` stage for each processed job.
+Exceptions thrown by a progress callback propagate to the caller.
+
 ### AudioData
 
 ```cpp

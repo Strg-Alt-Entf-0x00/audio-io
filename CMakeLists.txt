@@ -98,11 +98,13 @@ add_library(audio-io ${AUDIO_IO_LIB_TYPE}
     include/audio_io/codec_backend.h
     include/audio_io/live_stream.h
     include/audio_io/audio_stream.h
+    include/audio_io/audio_transcoder.h
     include/audio_io/expected.h
     include/audio_io/export.h
     src/audio_reader.cpp
     src/audio_writer.cpp
     src/audio_stream.cpp
+    src/audio_transcoder.cpp
     src/live_stream.cpp
 
     # Runtime CPU/SIMD dispatch
