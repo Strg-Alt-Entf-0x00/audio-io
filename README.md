@@ -35,10 +35,6 @@ surround), and 20-track adversarial killer-sample corpora.
 | Metadata & Synced Lyrics | ID3v2.3/2.4 (`APIC`, `USLT`, binary `SYLT`), RIFF/RF64 INFO + BWF v0/v1, Vorbis comments + PICTURE + SEEKTABLE, iTunes MP4 tags, LRC `[mm:ss.xx]` parser/formatter, and lyrics-safe lossless rewriting via `MetadataWritePolicy` |
 | Streaming | Unified cross-platform `AudioStream` (WAV/RF64, MP3, FLAC, Ogg-Vorbis) and O(1)-RAM `AudioWriteStream` (WAV, MP3, FLAC, Ogg-Vorbis) on Windows, Linux, and macOS |
 
-See `/ai-docs/README.md` for architecture notes, ARM64/NEON SIMD handoff specs,
-Windows WMF / macOS AudioToolbox guides, Opus roadmap, patent/license dossier,
-and integration examples.
-
 ## Benchmarks
 
 All benchmarks below were measured on Linux x86_64 (4 vCPUs with AVX2+FMA,
@@ -703,7 +699,7 @@ src/
 tests/                # 19 CTest suites (WAV, MP3, FLAC, Ogg, Vorbis, Containers, Live, Resampler)
 tools/                # audio-io-cli, codec_benchmark, resampler_inspector, mp3 probes
 examples/             # read_audio_file, stream_and_resample
-ai-docs/              # Architecture report, ARM64/NEON spec, WMF/AudioToolbox, Opus, Licensing, SinfonAI guide
+cmake/                # CMake package config and Windows DLL copy helper
 
 build.bat
 CMakeLists.txt

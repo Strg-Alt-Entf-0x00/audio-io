@@ -112,7 +112,7 @@ Expected<AudioData, AudioError> decodeOggOpusMemory(std::span<const uint8_t> dat
     auto decoder = CodecBackendRegistry::instance().createDecoder(CodecId::Opus);
     if (!decoder) {
         return makeUnexpected(AudioError{
-            "No Opus codec backend registered (see ai-docs/OPUS_CLEANROOM_BLUEPRINT.md)", 0});
+            "No Opus codec backend registered; register an ICodecBackend for CodecId::Opus via CodecBackendRegistry", 0});
     }
     ogg::OggStreamDemuxer demuxer;
     auto fed = demuxer.feed(data);

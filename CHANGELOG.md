@@ -43,8 +43,7 @@ until a version is formally released.
   `MetadataWritePolicy` for lyrics-safe `updateMetadataLossless()` across MP3,
   FLAC, WAV, Ogg-Vorbis, and Ogg-Opus.
 - **Centralized runtime CPU/SIMD feature probe (`src/common/cpu_features.h`)**
-  with ready-to-use ARM32/ARM64 NEON hooks and a 6-document engineering handoff
-  suite under `/ai-docs/`.
+  with x86/x64 AVX2/FMA detection and ARM32/ARM64 NEON dispatch hooks.
 - **4 new CTest suites** (`ogg-container`, `vorbis-codec`, `containers-and-backend`,
   `live-streaming` — 19 suites total, verified clean under ASan + UBSan).
 
