@@ -14,8 +14,11 @@ package/
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
+CTestTestfile.cmake
+CPackConfig.cmake
+CPackSourceConfig.cmake
+DartConfiguration.tcl
 Makefile
-*.cmake
 
 # ============================================================================
 # Compiled Objects, Libraries, and Executables
@@ -96,4 +99,3 @@ Desktop.ini
 # ============================================================================
 !/.gitignore
 !/.gitattributes
-!/cmake/*.cmake
