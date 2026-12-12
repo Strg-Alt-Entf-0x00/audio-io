@@ -81,6 +81,11 @@ class AUDIO_IO_API CodecBackendRegistry {
 public:
     static CodecBackendRegistry& instance();
 
+    CodecBackendRegistry(const CodecBackendRegistry&) = delete;
+    CodecBackendRegistry& operator=(const CodecBackendRegistry&) = delete;
+    CodecBackendRegistry(CodecBackendRegistry&&) = delete;
+    CodecBackendRegistry& operator=(CodecBackendRegistry&&) = delete;
+
     void registerBackend(std::shared_ptr<ICodecBackend> backend);
     void unregisterBackend(const std::string& backendName);
     std::vector<std::string> registeredBackendNames() const;
@@ -93,6 +98,7 @@ public:
 
 private:
     CodecBackendRegistry();
+    ~CodecBackendRegistry();
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

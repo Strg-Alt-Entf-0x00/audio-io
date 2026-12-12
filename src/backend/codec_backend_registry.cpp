@@ -26,6 +26,8 @@ CodecBackendRegistry::CodecBackendRegistry() : impl_(std::make_unique<Impl>()) {
 #endif
 }
 
+CodecBackendRegistry::~CodecBackendRegistry() = default;
+
 CodecBackendRegistry& CodecBackendRegistry::instance() {
     static CodecBackendRegistry registry;
     return registry;
