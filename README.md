@@ -1,20 +1,24 @@
 # audio-io
 
-audio-io is a C++20 library for reading, writing, and processing WAV, MP3, and
-FLAC audio. It includes native MP3 and FLAC codec implementations.
+audio-io is a C++20 library for reading, writing, transcoding, and live-streaming
+WAV/RF64, MP3, FLAC/Ogg-FLAC, and Ogg-Vorbis audio, plus clean-room ADTS/MP4/M4A
+container demuxing/muxing and an optional pluggable OS codec backend registry.
 
-The codec implementations do not require external runtime codec libraries.
-File I/O uses Windows-specific implementations on Windows and standard C++
-file I/O on other platforms.
+All core codecs (WAV/RF64, MP3, FLAC, Ogg, Vorbis I) are 100% clean-room
+implementations with zero external runtime codec dependencies. File I/O uses
+Windows-specific implementations on Windows and standard C++ file I/O on other
+platforms.
 
 ## Project status
 
-Version `1.0.0` is release-ready. All 15 CTest suites plus extended feature
-tests pass with zero warnings under `-Wall -Wextra -Wpedantic -Werror` (both
-AVX2+FMA and portable fallback builds), the FLAC decoder passes **100% of the
-IETF RFC 9639 official conformance testbench** (`64/64` subset streams with
-full CRC-8/CRC-16/MD5 verification and `11/11` faulty streams cleanly rejected),
-and all 134 MP3 and FLAC benchmark bitstreams validate cleanly with zero FFmpeg
+Version `1.1.0` is release-ready. All **19 CTest suites** pass with zero
+warnings under `-Wall -Wextra -Wpedantic -Werror` (both AVX2+FMA and portable
+non-AVX2 builds) and **zero errors or memory leaks under ASan + UBSan**. The
+FLAC decoder passes **100% of the IETF RFC 9639 official conformance testbench**
+(`64/64` subset streams with full CRC-8/CRC-16/MD5 verification and `11/11`
+faulty streams cleanly rejected), the clean-room Vorbis I decoder & encoder match
+FFmpeg/`libvorbis` to float32 machine epsilon (`2.8×10⁻⁸ – 3.2×10⁻⁸` RMS), and
+all 134 MP3 and FLAC benchmark bitstreams validate cleanly with zero FFmpeg
 decode errors across the EBU Tech 3253 SQAM, Xiph Sintel 48 kHz (stereo and 5.1
 surround), and 20-track adversarial killer-sample corpora.
 
@@ -23,14 +27,17 @@ surround), and 20-track adversarial killer-sample corpora.
 | WAV / RF64 read and write | Production-ready (8/16/24/32-bit PCM, 32/64-bit IEEE float, RF64 `ds64`, 1–8 ch with `dwChannelMask`, TPDF dithering) |
 | MP3 read | Production-ready native MPEG-1/2/2.5 Layer III decoder (AVX2+FMA / SSE2 / scalar, 2-level O(1) Huffman LUTs, ISO/IEC 11172-4 compliant RMS `1.8×10⁻⁶`) |
 | MP3 write | Production-ready native CBR, ABR, and VBR encoder with ISO 226 HF ATH, Johnston SFM tonality, BMLD M/S stereo, RMS `subblock_gain` pre-echo guard, SFB21/HF-aware NMR noise shaping, 511-byte bit reservoir, and incremental chunked `Mp3StreamEncoder` |
-| FLAC read and write | Production-ready native FLAC and Ogg-FLAC (levels `0–8`, 8-lag AVX2+FMA LPC kernels, 1–8 ch surround, 100% bit-exact, **100% RFC 9639 subset & faulty conformance**, multi-threaded encoder, MD5 verification) |
-| Resampling | Production-ready 64-tap Kaiser-windowed sinc resampler (zero-copy AVX2+FMA / scalar, `-104.21 dB` stopband rejection) |
-| Surround & downmix | Preserves `WAVE_FORMAT_EXTENSIBLE` / FLAC `channelMask` (1–8 ch) with peak-safe ITU-R BS.775 downmix (`3.0`–`7.1` → Stereo/Mono) |
-| Metadata & detection | ID3v2.3 + `APIC` cover art (MP3), RIFF/RF64 INFO + BWF v0/v1 (WAV), Vorbis comments + PICTURE + SEEKTABLE (FLAC), magic-byte container sniffing & in-memory `std::span` API |
-| Streaming | Unified cross-platform `AudioStream` (incremental WAV/RF64/MP3 + bounded-queue FLAC) and `AudioWriteStream` (WAV/MP3/FLAC) on Windows, Linux, and macOS |
+| FLAC read and write | Production-ready native FLAC and Ogg-FLAC (levels `0–8`, 8-lag AVX2+FMA LPC kernels, 1–8 ch surround, 100% bit-exact, **100% RFC 9639 subset & faulty conformance**, multi-threaded encoder, O(1)-RAM `FlacStreamEncoder`, live frame decoding, MD5 verification) |
+| Ogg & Vorbis I read and write | Production-ready clean-room RFC 3533 Ogg demuxer/muxer (incl. chained radio streams) + full Vorbis I decoder (`2.8×10⁻⁸` RMS vs FFmpeg/`libvorbis`, 1–8 ch, `247× RT`) and clean-room dual-block/Floor-1/polar-coupled Vorbis I encoder (`109×–316× RT`, `3.2×10⁻⁸` self-vs-FFmpeg RMS) |
+| Live Internet Radio (RX & TX) | Production-ready network-free `LiveAudioDecoder` & `LiveAudioEncoder` with Shoutcast/Icecast ICY in-band metadata demuxing, Chained-Ogg track switching, and incremental WAV/MP3/FLAC/Ogg-Vorbis/ADTS streaming (`357× RT` Ogg-Vorbis RX) |
+| ADTS / MP4 / M4A / Opus containers & OS backends | Clean-room ADTS framer, ISO-BMFF MP4/M4A demuxer, iTunes `ilst` tag reader, fast-start M4A muxer, Ogg-Opus container/tag support, and thread-safe `CodecBackendRegistry` with optional Windows Media Foundation MFT backend (`AUDIO_IO_ENABLE_WMF`) |
+| Resampling & Surround | Production-ready 64-tap Kaiser-windowed sinc resampler (zero-copy AVX2+FMA / scalar, `-104.21 dB` stopband rejection) + peak-safe ITU-R BS.775 downmix (`3.0`–`7.1` → Stereo/Mono) |
+| Metadata & Synced Lyrics | ID3v2.3/2.4 (`APIC`, `USLT`, binary `SYLT`), RIFF/RF64 INFO + BWF v0/v1, Vorbis comments + PICTURE + SEEKTABLE, iTunes MP4 tags, LRC `[mm:ss.xx]` parser/formatter, and lyrics-safe lossless rewriting via `MetadataWritePolicy` |
+| Streaming | Unified cross-platform `AudioStream` (WAV/RF64, MP3, FLAC, Ogg-Vorbis) and O(1)-RAM `AudioWriteStream` (WAV, MP3, FLAC, Ogg-Vorbis) on Windows, Linux, and macOS |
 
-The codec scope is WAV/RF64, MP3, and FLAC/Ogg-FLAC. MP4/M4A/AAC support is not
-planned.
+See `/ai-docs/README.md` for architecture notes, ARM64/NEON SIMD handoff specs,
+Windows WMF / macOS AudioToolbox guides, Opus roadmap, patent/license dossier,
+and integration examples.
 
 ## Benchmarks
 
@@ -168,6 +175,12 @@ faster**), **L8** compresses `0.69%` smaller than FFmpeg L8 while reaching
 |---|---:|---:|---:|---:|---:|
 | 44.1 kHz → 48 kHz (180 s stereo) | **1,264.2× RT** | 805.7× RT | 849.9× RT | **1.49×** | **-104.21 dB** |
 | 48 kHz → 44.1 kHz (150 s stereo) | **1,393.7× RT** | 820.2× RT | 713.1× RT | **1.95×** | **-104.21 dB** |
+
+### Clean-Room Vorbis I & Live Streaming Benchmarks (Single-Threaded, GCC 12 `-O2`)
+
+- **Decoder accuracy vs FFmpeg (`libvorbis` sources):** `2.78×10⁻⁸ – 3.17×10⁻⁸` RMS (`-150` to `-151 dB`, float32 machine epsilon) across mono, stereo (`q0`, `q5`, `q9`), and 5.1 surround with exact EOS granule frame counts.
+- **Encoder interoperability:** Every encoded `.ogg` stream decodes cleanly with `ffmpeg -v error` (`0` errors/warnings) with `3.22×10⁻⁸ – 3.26×10⁻⁸` self-vs-FFmpeg RMS across mono and polar-coupled stereo (`q=0.10`, `0.50`, `0.85`).
+- **Sustained 30 s 48 kHz stereo throughput (1T):** Vorbis encode `108.7× RT` (up to `316× RT` mono), Vorbis decode `247.0× RT`, O(1)-RAM `FlacStreamEncoder` L5 `128.0× RT`, `LiveAudioDecoder` Ogg-Vorbis 4 KB chunks `357.4× RT`.
 
 ## Supported formats
 
@@ -345,10 +358,12 @@ target_link_libraries(app PRIVATE audio-io::audio-io)
 
 | Option | Default for a top-level build | Description |
 |---|---:|---|
-| `AUDIO_IO_BUILD_TESTS` | `ON` | Build test executables |
+| `AUDIO_IO_BUILD_SHARED` | `ON` | Build `audio-io` as a shared library (`OFF` = static) |
+| `AUDIO_IO_BUILD_TESTS` | `ON` | Build test executables (19 CTest targets) |
 | `AUDIO_IO_BUILD_TOOLS` | `ON` | Build the converter and developer tools |
 | `AUDIO_IO_BUILD_EXAMPLES` | `ON` | Build the example programs |
 | `AUDIO_IO_ENABLE_AVX2` | `ON` | Build isolated AVX2/FMA kernels when supported; turn off for fallback validation |
+| `AUDIO_IO_ENABLE_WMF` | `OFF` | Enable optional Windows Media Foundation MFT backend (AAC/HE-AAC/WMA on Windows) |
 
 The three build-component options above default to `OFF` when audio-io is
 included as a subproject. `AUDIO_IO_ENABLE_AVX2` remains enabled by default
@@ -366,6 +381,11 @@ The installed public headers are:
 - `include/audio_io/audio_metadata.h`
 - `include/audio_io/audio_stream.h`
 - `include/audio_io/flac.h`
+- `include/audio_io/ogg.h`
+- `include/audio_io/vorbis.h`
+- `include/audio_io/containers.h`
+- `include/audio_io/codec_backend.h`
+- `include/audio_io/live_stream.h`
 - `include/audio_io/expected.h`
 - `include/audio_io/export.h`
 
@@ -636,14 +656,15 @@ Options:
   FLAC/Ogg-FLAC bit depth (4–32)
 - `--vbr <0-9>`: Encode MP3 in VBR mode (`0` = highest quality, `9` = smallest)
 - `--flac-level <0-8>`: FLAC compression level (`0` = fastest, `5` = default, `8` = best)
+- `--vorbis-quality <q>`: Ogg-Vorbis quality (`-0.1` to `1.0`, default `0.5`)
 - `--rate <Hz>`: Resample output to target sample rate
 - `--channels <1|2>`: Convert channels (stereo ↔ mono or surround ITU-R BS.775 downmix)
 - `--overwrite`: Overwrite output file if it already exists
 
-Supported output extensions are `.wav`, `.wave`, `.mp3`, `.flac`, `.oga`, and
-`.ogg`. Without `--quality` or `--vbr`, `AudioWriter::writeFile()` defaults
-apply: 192 kbit/s for MP3 and 16-bit for WAV/FLAC. Common metadata (including
-cover art for MP3 and FLAC) is forwarded automatically.
+Supported output extensions are `.wav`, `.wave`, `.mp3`, `.flac`, `.oga` (Ogg-FLAC),
+and `.ogg` (Ogg-Vorbis). Without `--quality` or `--vbr`, `AudioWriter::writeFile()`
+defaults apply: 192 kbit/s for MP3, 16-bit for WAV/FLAC, and `q=0.5` for Ogg-Vorbis.
+Common metadata (including cover art and lyrics) is forwarded automatically.
 
 ## Project structure
 
@@ -655,6 +676,11 @@ include/audio_io/
 ├── audio_metadata.h
 ├── audio_stream.h
 ├── flac.h
+├── ogg.h
+├── vorbis.h
+├── containers.h
+├── codec_backend.h
+├── live_stream.h
 ├── expected.h
 └── export.h
 
@@ -662,37 +688,22 @@ src/
 ├── audio_reader.cpp
 ├── audio_writer.cpp
 ├── audio_stream.cpp
+├── live_stream.cpp
+├── common/           # Runtime CPUID / SIMD feature probe
+├── container/        # Ogg (RFC 3533), ADTS, ISO-BMFF MP4/M4A, ICY
+├── backend/          # CodecBackendRegistry & optional Windows WMF MFT
 ├── io/
 ├── resampler/
-├── metadata/
+├── metadata/         # ID3v2 (+SYLT), RIFF/BWF, FLAC/Vorbis comments, LRC
 ├── wave/
 ├── flac/
+├── vorbis/           # Clean-room Vorbis I decoder, encoder & fast MDCT
 └── mp3/
 
-tests/
-├── wave/
-│   └── test_wav_codec.cpp
-├── mp3/
-│   ├── test_encoder.cpp
-│   ├── test_encoder_roundtrip.cpp
-│   └── test_planar_conversion.cpp
-├── flac/
-│   ├── test_flac_codec.cpp
-│   └── test_flac_integration.cpp
-└── integration/
-    ├── test_public_api.cpp
-    └── test_streaming.cpp
-
-tools/
-├── audio_converter.cpp
-├── codec_benchmark.cpp
-├── resampler_inspector.cpp
-├── mp3_decoder_probe.cpp
-└── mp3_decoder_probe_wav.cpp
-
-examples/
-├── read_audio_file.cpp
-└── stream_and_resample.cpp
+tests/                # 19 CTest suites (WAV, MP3, FLAC, Ogg, Vorbis, Containers, Live, Resampler)
+tools/                # audio-io-cli, codec_benchmark, resampler_inspector, mp3 probes
+examples/             # read_audio_file, stream_and_resample
+ai-docs/              # Architecture report, ARM64/NEON spec, WMF/AudioToolbox, Opus, Licensing, SinfonAI guide
 
 build.bat
 CMakeLists.txt

@@ -3,6 +3,11 @@
 // Cross-platform, C++20
 
 #include "audio_io/audio_reader.h"
+#include "audio_io/ogg.h"
+#include "audio_io/vorbis.h"
+#include "audio_io/containers.h"
+#include "audio_io/codec_backend.h"
+#include "io/file_reader.h"
 #include "resampler/sinc_resampler.h"
 #include "wave/wave_decoder.h"
 #include "mp3/mpeg_layer3_codec.h"
@@ -22,6 +27,330 @@
 
 namespace audio_io {
 namespace {
+
+uint32_t defaultChannelMaskForCount(int channels) {
+    switch (channels) {
+        case 1: return 0x04u;
+        case 2: return 0x03u;
+        case 3: return 0x07u;
+        case 4: return 0x33u;
+        case 5: return 0x37u;
+        case 6: return 0x3Fu;
+        case 7: return 0x70Fu;
+        case 8: return 0x63Fu;
+        default: return 0u;
+    }
+}
+
+Expected<AudioFormat, AudioError> readOggOpusFormat(std::span<const uint8_t> data) {
+    ogg::OggStreamDemuxer demuxer;
+    auto count = demuxer.feed(data);
+    if (!count) return makeUnexpected(count.error());
+    ogg::OggPacket pkt;
+    bool foundHead = false;
+    AudioFormat fmt{};
+    uint32_t targetSerial = 0;
+    uint16_t preSkip = 0;
+    uint64_t lastGranule = 0;
+    while (demuxer.popPacket(pkt)) {
+        if (!foundHead && pkt.isBos && pkt.codec == CodecId::Opus) {
+            if (pkt.data.size() < 19 || std::memcmp(pkt.data.data(), "OpusHead", 8) != 0) {
+                return makeUnexpected(AudioError{"Invalid OpusHead packet", 0});
+            }
+            targetSerial = pkt.serialNumber;
+            fmt.fileFormat = FileFormat::OggOpus;
+            fmt.containerFormat = ContainerFormat::Ogg;
+            fmt.codecId = CodecId::Opus;
+            fmt.sampleRateHz = 48000;
+            fmt.channelCount = static_cast<int>(pkt.data[9]);
+            fmt.channelMask = defaultChannelMaskForCount(fmt.channelCount);
+            fmt.sampleFormat = SampleFormat::Float32;
+            fmt.bitDepth = 32;
+            fmt.isVbr = true;
+            preSkip = static_cast<uint16_t>(pkt.data[10]) |
+                      (static_cast<uint16_t>(pkt.data[11]) << 8);
+            foundHead = true;
+        } else if (foundHead && pkt.serialNumber == targetSerial) {
+            if (pkt.granulePosition != ~uint64_t{0} && pkt.granulePosition > lastGranule) {
+                lastGranule = pkt.granulePosition;
+            }
+        }
+    }
+    if (!foundHead) {
+        return makeUnexpected(AudioError{"Missing OpusHead packet in Ogg stream", 0});
+    }
+    if (lastGranule > preSkip) {
+        fmt.totalSampleFrames = static_cast<int64_t>(lastGranule - preSkip);
+    }
+    return fmt;
+}
+
+Expected<AudioMetadata, AudioError> readOggOpusMetadata(std::span<const uint8_t> data) {
+    ogg::OggStreamDemuxer demuxer;
+    auto count = demuxer.feed(data);
+    if (!count) return makeUnexpected(count.error());
+    ogg::OggPacket pkt;
+    uint32_t targetSerial = 0;
+    bool foundHead = false;
+    while (demuxer.popPacket(pkt)) {
+        if (!foundHead && pkt.isBos && pkt.codec == CodecId::Opus) {
+            targetSerial = pkt.serialNumber;
+            foundHead = true;
+        } else if (foundHead && pkt.serialNumber == targetSerial &&
+                   pkt.data.size() >= 8 && std::memcmp(pkt.data.data(), "OpusTags", 8) == 0) {
+            auto parsed = ogg::parseVorbisCommentPacket(pkt.data, ogg::VorbisCommentFraming::Opus);
+            if (!parsed) return makeUnexpected(parsed.error());
+            return parsed->metadata;
+        }
+    }
+    return AudioMetadata{};
+}
+
+Expected<AudioData, AudioError> decodeOggOpusMemory(std::span<const uint8_t> data) {
+    auto fmtRes = readOggOpusFormat(data);
+    if (!fmtRes) return makeUnexpected(fmtRes.error());
+    auto decoder = CodecBackendRegistry::instance().createDecoder(CodecId::Opus);
+    if (!decoder) {
+        return makeUnexpected(AudioError{
+            "No Opus codec backend registered (see ai-docs/OPUS_CLEANROOM_BLUEPRINT.md)", 0});
+    }
+    ogg::OggStreamDemuxer demuxer;
+    auto fed = demuxer.feed(data);
+    if (!fed) return makeUnexpected(fed.error());
+
+    ogg::OggPacket pkt;
+    bool initialized = false;
+    uint32_t targetSerial = 0;
+    uint16_t preSkip = 0;
+    uint64_t lastGranule = 0;
+    std::vector<float> allSamples;
+    while (demuxer.popPacket(pkt)) {
+        if (!initialized && pkt.isBos && pkt.codec == CodecId::Opus) {
+            if (pkt.data.size() < 19) {
+                return makeUnexpected(AudioError{"Truncated OpusHead", 0});
+            }
+            targetSerial = pkt.serialNumber;
+            preSkip = static_cast<uint16_t>(pkt.data[10]) |
+                      (static_cast<uint16_t>(pkt.data[11]) << 8);
+            PacketDecoderConfig cfg;
+            cfg.codec = CodecId::Opus;
+            cfg.sampleRateHz = 48000;
+            cfg.channelCount = static_cast<int>(pkt.data[9]);
+            cfg.extradata = pkt.data;
+            auto initRes = decoder->initialize(cfg);
+            if (!initRes) return makeUnexpected(initRes.error());
+            initialized = true;
+        } else if (initialized && pkt.serialNumber == targetSerial) {
+            if (pkt.packetNumber == 1 && pkt.data.size() >= 8 &&
+                std::memcmp(pkt.data.data(), "OpusTags", 8) == 0) {
+                continue;
+            }
+            if (pkt.granulePosition != ~uint64_t{0}) {
+                lastGranule = pkt.granulePosition;
+            }
+            auto decoded = decoder->decodePacket(pkt.data);
+            if (!decoded) return makeUnexpected(decoded.error());
+            allSamples.insert(allSamples.end(), decoded->begin(), decoded->end());
+        }
+    }
+    auto flushed = decoder->flush();
+    if (!flushed) return makeUnexpected(flushed.error());
+    allSamples.insert(allSamples.end(), flushed->begin(), flushed->end());
+
+    const size_t ch = static_cast<size_t>(std::max(1, fmtRes->channelCount));
+    const size_t skipSamples = std::min(allSamples.size(), static_cast<size_t>(preSkip) * ch);
+    if (skipSamples > 0) {
+        allSamples.erase(allSamples.begin(),
+                         allSamples.begin() + static_cast<std::ptrdiff_t>(skipSamples));
+    }
+    if (lastGranule > preSkip) {
+        const size_t maxSamples = static_cast<size_t>(lastGranule - preSkip) * ch;
+        if (allSamples.size() > maxSamples) {
+            allSamples.resize(maxSamples);
+        }
+    }
+
+    AudioData out;
+    out.format = *fmtRes;
+    out.format.totalSampleFrames = static_cast<int64_t>(allSamples.size() / ch);
+    out.samples = std::move(allSamples);
+    return out;
+}
+
+Expected<AudioFormat, AudioError> readM4aFormatMemory(std::span<const uint8_t> data) {
+    auto infoRes = containers::readMp4TrackInfo(data);
+    if (!infoRes) return makeUnexpected(infoRes.error());
+    AudioFormat fmt{};
+    fmt.fileFormat = FileFormat::M4a;
+    fmt.containerFormat = ContainerFormat::Mp4;
+    fmt.codecId = infoRes->codec;
+    fmt.sampleRateHz = infoRes->sampleRateHz;
+    fmt.channelCount = infoRes->channelCount;
+    fmt.channelMask = defaultChannelMaskForCount(infoRes->channelCount);
+    fmt.sampleFormat = SampleFormat::Float32;
+    fmt.bitDepth = infoRes->bitDepth > 0 ? infoRes->bitDepth : 16;
+    fmt.bitrateKbps = infoRes->bitrateKbps;
+    fmt.isVbr = true;
+    if (infoRes->timescale > 0 && infoRes->sampleRateHz > 0) {
+        fmt.totalSampleFrames = static_cast<int64_t>(
+            (static_cast<double>(infoRes->durationTicks) /
+             static_cast<double>(infoRes->timescale)) *
+            static_cast<double>(infoRes->sampleRateHz));
+    }
+    return fmt;
+}
+
+Expected<AudioData, AudioError> decodeM4aMemory(std::span<const uint8_t> data) {
+    auto demuxRes = containers::demuxMp4Audio(data);
+    if (!demuxRes) return makeUnexpected(demuxRes.error());
+    const auto& track = demuxRes->track;
+
+    if (track.codec == CodecId::Mp3) {
+        std::vector<uint8_t> mp3Stream;
+        for (const auto& p : demuxRes->packets) {
+            mp3Stream.insert(mp3Stream.end(), p.data.begin(), p.data.end());
+        }
+        mp3::Mp3Codec mp3Codec;
+        auto decoded = mp3Codec.decode(mp3Stream);
+        if (!decoded) return makeUnexpected(decoded.error());
+        decoded->format.containerFormat = ContainerFormat::Mp4;
+        decoded->format.codecId = CodecId::Mp3;
+        return decoded;
+    }
+
+    auto decoder = CodecBackendRegistry::instance().createDecoder(track.codec);
+    if (!decoder) {
+        return makeUnexpected(AudioError{
+            "No codec backend registered for M4A codec '" + track.fourcc +
+                "' (enable WMF on Windows, AudioToolbox on macOS, or register an ICodecBackend)",
+            0});
+    }
+    PacketDecoderConfig cfg;
+    cfg.codec = track.codec;
+    cfg.sampleRateHz = track.sampleRateHz;
+    cfg.channelCount = track.channelCount;
+    cfg.channelMask = defaultChannelMaskForCount(track.channelCount);
+    cfg.extradata = track.extradata;
+    auto initRes = decoder->initialize(cfg);
+    if (!initRes) return makeUnexpected(initRes.error());
+
+    std::vector<float> allSamples;
+    for (const auto& p : demuxRes->packets) {
+        auto dec = decoder->decodePacket(p.data);
+        if (!dec) return makeUnexpected(dec.error());
+        allSamples.insert(allSamples.end(), dec->begin(), dec->end());
+    }
+    auto flushed = decoder->flush();
+    if (!flushed) return makeUnexpected(flushed.error());
+    allSamples.insert(allSamples.end(), flushed->begin(), flushed->end());
+
+    AudioData out;
+    out.format = decoder->outputFormat();
+    if (out.format.sampleRateHz <= 0) out.format.sampleRateHz = track.sampleRateHz;
+    if (out.format.channelCount <= 0) out.format.channelCount = track.channelCount;
+    out.format.fileFormat = FileFormat::M4a;
+    out.format.containerFormat = ContainerFormat::Mp4;
+    out.format.codecId = track.codec;
+    out.format.sampleFormat = SampleFormat::Float32;
+    out.format.channelMask = defaultChannelMaskForCount(out.format.channelCount);
+    const size_t ch = static_cast<size_t>(std::max(1, out.format.channelCount));
+    out.format.totalSampleFrames = static_cast<int64_t>(allSamples.size() / ch);
+    out.samples = std::move(allSamples);
+    return out;
+}
+
+Expected<AudioFormat, AudioError> readAdtsFormatMemory(std::span<const uint8_t> data) {
+    containers::AdtsStreamFramer framer;
+    auto fed = framer.feed(data);
+    if (!fed) return makeUnexpected(fed.error());
+    containers::AdtsFrame frame;
+    if (!framer.popFrame(frame)) {
+        return makeUnexpected(AudioError{"No valid ADTS AAC frames found", 0});
+    }
+    size_t frameCount = 1;
+    size_t totalBytes = frame.fullFrame.size();
+    containers::AdtsFrame extra;
+    while (framer.popFrame(extra)) {
+        ++frameCount;
+        totalBytes += extra.fullFrame.size();
+    }
+    AudioFormat fmt{};
+    fmt.fileFormat = FileFormat::AacAdts;
+    fmt.containerFormat = ContainerFormat::Adts;
+    fmt.codecId = CodecId::Aac;
+    fmt.sampleRateHz = frame.header.sampleRateHz;
+    fmt.channelCount = frame.header.channelCount;
+    fmt.channelMask = defaultChannelMaskForCount(frame.header.channelCount);
+    fmt.sampleFormat = SampleFormat::Float32;
+    fmt.bitDepth = 32;
+    fmt.isVbr = true;
+    fmt.totalSampleFrames = static_cast<int64_t>(frameCount * 1024u);
+    if (fmt.sampleRateHz > 0 && fmt.totalSampleFrames > 0) {
+        const double sec = static_cast<double>(fmt.totalSampleFrames) /
+                           static_cast<double>(fmt.sampleRateHz);
+        if (sec > 0.0) {
+            fmt.bitrateKbps = static_cast<int>((static_cast<double>(totalBytes) * 8.0) /
+                                               (sec * 1000.0));
+        }
+    }
+    return fmt;
+}
+
+Expected<AudioData, AudioError> decodeAdtsMemory(std::span<const uint8_t> data) {
+    auto decoder = CodecBackendRegistry::instance().createDecoder(CodecId::Aac);
+    if (!decoder) {
+        return makeUnexpected(AudioError{
+            "No AAC codec backend registered (enable WMF on Windows, AudioToolbox on macOS, or register an ICodecBackend)",
+            0});
+    }
+    containers::AdtsStreamFramer framer;
+    auto fed = framer.feed(data);
+    if (!fed) return makeUnexpected(fed.error());
+    containers::AdtsFrame frame;
+    bool initialized = false;
+    AudioFormat fmt{};
+    std::vector<float> allSamples;
+    while (framer.popFrame(frame)) {
+        if (!initialized) {
+            PacketDecoderConfig cfg;
+            cfg.codec = CodecId::Aac;
+            cfg.sampleRateHz = frame.header.sampleRateHz;
+            cfg.channelCount = frame.header.channelCount;
+            cfg.channelMask = defaultChannelMaskForCount(frame.header.channelCount);
+            cfg.extradata = containers::buildAacAudioSpecificConfig(
+                frame.header.audioObjectType,
+                frame.header.sampleRateHz,
+                frame.header.channelCount);
+            auto initRes = decoder->initialize(cfg);
+            if (!initRes) return makeUnexpected(initRes.error());
+            fmt = decoder->outputFormat();
+            if (fmt.sampleRateHz <= 0) fmt.sampleRateHz = frame.header.sampleRateHz;
+            if (fmt.channelCount <= 0) fmt.channelCount = frame.header.channelCount;
+            initialized = true;
+        }
+        auto dec = decoder->decodePacket(frame.rawAacPayload);
+        if (!dec) return makeUnexpected(dec.error());
+        allSamples.insert(allSamples.end(), dec->begin(), dec->end());
+    }
+    if (!initialized) {
+        return makeUnexpected(AudioError{"No valid ADTS AAC frames found", 0});
+    }
+    auto flushed = decoder->flush();
+    if (!flushed) return makeUnexpected(flushed.error());
+    allSamples.insert(allSamples.end(), flushed->begin(), flushed->end());
+
+    AudioData out;
+    out.format = fmt;
+    out.format.fileFormat = FileFormat::AacAdts;
+    out.format.containerFormat = ContainerFormat::Adts;
+    out.format.codecId = CodecId::Aac;
+    out.format.sampleFormat = SampleFormat::Float32;
+    out.format.channelMask = defaultChannelMaskForCount(out.format.channelCount);
+    const size_t ch = static_cast<size_t>(std::max(1, out.format.channelCount));
+    out.format.totalSampleFrames = static_cast<int64_t>(allSamples.size() / ch);
+    out.samples = std::move(allSamples);
+    return out;
+}
 
 AudioFormat makeFlacAudioFormat(const flac::FlacFormat& flacFormat) {
     AudioFormat format{};
@@ -91,7 +420,11 @@ FileFormat detectFormatFromExtension(const std::filesystem::path& filePath) {
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (ext == "wav" || ext == "wave") return FileFormat::Wave;
     if (ext == "mp3")                  return FileFormat::Mp3;
-    if (ext == "flac" || ext == "oga" || ext == "ogg") return FileFormat::Flac;
+    if (ext == "flac" || ext == "oga") return FileFormat::Flac;
+    if (ext == "ogg")                  return FileFormat::OggVorbis;
+    if (ext == "opus")                 return FileFormat::OggOpus;
+    if (ext == "m4a" || ext == "mp4")  return FileFormat::M4a;
+    if (ext == "aac")                  return FileFormat::AacAdts;
     return FileFormat::Unknown;
 }
 
@@ -192,7 +525,11 @@ FileFormat AudioReader::detectFormat(std::span<const uint8_t> headerBytes) {
         return FileFormat::Flac;
     }
     if (n >= 4 && std::memcmp(p, "OggS", 4) == 0) {
-        return FileFormat::Flac;
+        const FileFormat oggFmt = ogg::detectOggFileFormat(headerBytes);
+        return oggFmt != FileFormat::Unknown ? oggFmt : FileFormat::Flac;
+    }
+    if (containers::isMp4Container(headerBytes)) {
+        return FileFormat::M4a;
     }
     if (p[0] == 'I' && p[1] == 'D' && p[2] == '3') {
         return FileFormat::Mp3;
@@ -212,6 +549,22 @@ FileFormat AudioReader::detectFormat(std::span<const uint8_t> headerBytes) {
             }
         } else if (off == 0 && frameLen <= n) {
             return FileFormat::Mp3;
+        }
+    }
+
+    // Check for raw MPEG-2/4 ADTS AAC frames (layer == 0, never collides with MP3)
+    for (size_t off = 0; off + 7 <= scanLimit; ++off) {
+        if (p[off] == 0xFF && (p[off + 1] & 0xF6u) == 0xF0u) {
+            auto hdr = containers::parseAdtsHeader(headerBytes.subspan(off));
+            if (hdr && hdr->frameLength >= hdr->headerLength) {
+                if (off + hdr->frameLength + 7 <= n) {
+                    auto nextHdr = containers::parseAdtsHeader(
+                        headerBytes.subspan(off + hdr->frameLength));
+                    if (nextHdr) return FileFormat::AacAdts;
+                } else if (off == 0 && hdr->frameLength <= n) {
+                    return FileFormat::AacAdts;
+                }
+            }
         }
     }
 
@@ -362,9 +715,22 @@ Expected<AudioFormat, AudioError> AudioReader::readFormat(const std::filesystem:
         case FileFormat::Wave: return readWaveFormat(filePath);
         case FileFormat::Mp3:  return readMp3Format(filePath);
         case FileFormat::Flac: return readFlacFormat(filePath);
+        case FileFormat::OggVorbis: {
+            vorbis::VorbisCodec codec;
+            return codec.readFormat(filePath);
+        }
+        case FileFormat::OggOpus:
+        case FileFormat::M4a:
+        case FileFormat::AacAdts: {
+            auto bytes = io::readEntireFile(filePath);
+            if (!bytes) return makeUnexpected(bytes.error());
+            if (format == FileFormat::OggOpus) return readOggOpusFormat(*bytes);
+            if (format == FileFormat::M4a) return readM4aFormatMemory(*bytes);
+            return readAdtsFormatMemory(*bytes);
+        }
         default:
             return makeUnexpected(AudioError{
-                "Unsupported audio file format (supported: WAV, MP3, FLAC)", 0});
+                "Unsupported audio file format (supported: WAV, MP3, FLAC, Ogg-Vorbis, Ogg-Opus, M4A, AAC-ADTS)", 0});
     }
 }
 
@@ -385,9 +751,19 @@ Expected<AudioFormat, AudioError> AudioReader::readFormat(std::span<const uint8_
             if (!result) return makeUnexpected(toAudioError(result.error()));
             return makeFlacAudioFormat(*result);
         }
+        case FileFormat::OggVorbis: {
+            vorbis::VorbisCodec codec;
+            return codec.readFormat(data);
+        }
+        case FileFormat::OggOpus:
+            return readOggOpusFormat(data);
+        case FileFormat::M4a:
+            return readM4aFormatMemory(data);
+        case FileFormat::AacAdts:
+            return readAdtsFormatMemory(data);
         default:
             return makeUnexpected(AudioError{
-                "Unrecognized audio buffer format (supported: WAV, MP3, FLAC)", 0});
+                "Unrecognized audio buffer format (supported: WAV, MP3, FLAC, Ogg-Vorbis, Ogg-Opus, M4A, AAC-ADTS)", 0});
     }
 }
 
@@ -398,12 +774,27 @@ Expected<AudioData, AudioError> AudioReader::readFile(
     FileFormat fmt = detectFileFormat(filePath);
 
     Expected<AudioData, AudioError> result = makeUnexpected(
-        AudioError{"Unsupported audio file format (supported: WAV, MP3, FLAC)", 0});
+        AudioError{"Unsupported audio file format (supported: WAV, MP3, FLAC, Ogg-Vorbis, Ogg-Opus, M4A, AAC-ADTS)", 0});
 
     switch (fmt) {
         case FileFormat::Wave: result = readWaveFile(filePath); break;
         case FileFormat::Mp3:  result = readMp3File(filePath);  break;
         case FileFormat::Flac: result = readFlacFile(filePath); break;
+        case FileFormat::OggVorbis: {
+            vorbis::VorbisCodec codec;
+            result = codec.decode(filePath);
+            break;
+        }
+        case FileFormat::OggOpus:
+        case FileFormat::M4a:
+        case FileFormat::AacAdts: {
+            auto bytes = io::readEntireFile(filePath);
+            if (!bytes) return makeUnexpected(bytes.error());
+            if (fmt == FileFormat::OggOpus) result = decodeOggOpusMemory(*bytes);
+            else if (fmt == FileFormat::M4a) result = decodeM4aMemory(*bytes);
+            else result = decodeAdtsMemory(*bytes);
+            break;
+        }
         default: return result;
     }
 
@@ -431,7 +822,7 @@ Expected<AudioData, AudioError> AudioReader::readMemory(
 {
     const FileFormat fmt = detectFormat(data);
     Expected<AudioData, AudioError> result = makeUnexpected(
-        AudioError{"Unrecognized audio buffer format (supported: WAV, MP3, FLAC)", 0});
+        AudioError{"Unrecognized audio buffer format (supported: WAV, MP3, FLAC, Ogg-Vorbis, Ogg-Opus, M4A, AAC-ADTS)", 0});
 
     switch (fmt) {
         case FileFormat::Wave: {
@@ -457,6 +848,20 @@ Expected<AudioData, AudioError> AudioReader::readMemory(
             }
             break;
         }
+        case FileFormat::OggVorbis: {
+            vorbis::VorbisCodec codec;
+            result = codec.decode(data);
+            break;
+        }
+        case FileFormat::OggOpus:
+            result = decodeOggOpusMemory(data);
+            break;
+        case FileFormat::M4a:
+            result = decodeM4aMemory(data);
+            break;
+        case FileFormat::AacAdts:
+            result = decodeAdtsMemory(data);
+            break;
         default:
             return result;
     }
@@ -551,6 +956,27 @@ Expected<AudioMetadata, AudioError> AudioReader::readMetadata(std::span<const ui
             metadata = std::move(*converted);
             break;
         }
+        case FileFormat::OggVorbis: {
+            vorbis::VorbisCodec codec;
+            auto res = codec.readMetadata(data);
+            if (!res) return makeUnexpected(res.error());
+            metadata = std::move(*res);
+            break;
+        }
+        case FileFormat::OggOpus: {
+            auto res = readOggOpusMetadata(data);
+            if (!res) return makeUnexpected(res.error());
+            metadata = std::move(*res);
+            break;
+        }
+        case FileFormat::M4a: {
+            auto res = containers::readMp4Metadata(data);
+            if (!res) return makeUnexpected(res.error());
+            metadata = std::move(*res);
+            break;
+        }
+        case FileFormat::AacAdts:
+            break;
         default:
             return makeUnexpected(AudioError{
                 "Unsupported buffer format for metadata reading", 0});
@@ -614,6 +1040,26 @@ Expected<AudioMetadata, AudioError> AudioReader::readMetadata(const std::filesys
             metadata = std::move(*converted);
             break;
         }
+        case FileFormat::OggVorbis: {
+            vorbis::VorbisCodec codec;
+            auto res = codec.readMetadata(filePath);
+            if (!res) return makeUnexpected(res.error());
+            metadata = std::move(*res);
+            break;
+        }
+        case FileFormat::OggOpus:
+        case FileFormat::M4a: {
+            auto bytes = io::readEntireFile(filePath);
+            if (!bytes) return makeUnexpected(bytes.error());
+            auto res = (format == FileFormat::OggOpus)
+                ? readOggOpusMetadata(*bytes)
+                : containers::readMp4Metadata(*bytes);
+            if (!res) return makeUnexpected(res.error());
+            metadata = std::move(*res);
+            break;
+        }
+        case FileFormat::AacAdts:
+            break;
         default:
             return makeUnexpected(AudioError{
                 "Unsupported file format for metadata reading", 0});

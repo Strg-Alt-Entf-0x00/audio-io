@@ -8,6 +8,8 @@
 #include "mp3/mpeg_layer3_codec.h"
 #include "resampler/sinc_resampler.h"
 #include "audio_io/flac.h"
+#include "audio_io/ogg.h"
+#include "audio_io/vorbis.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -239,7 +241,8 @@ FileFormat detectStreamFormat(const std::filesystem::path& filePath) {
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (ext == "wav" || ext == "wave") return FileFormat::Wave;
     if (ext == "mp3")                  return FileFormat::Mp3;
-    if (ext == "flac" || ext == "oga" || ext == "ogg") return FileFormat::Flac;
+    if (ext == "flac" || ext == "oga") return FileFormat::Flac;
+    if (ext == "ogg")                  return FileFormat::OggVorbis;
     return FileFormat::Unknown;
 }
 
@@ -291,11 +294,28 @@ struct FlacStreamData {
     bool finished = false;
 };
 
+struct VorbisStreamData {
+    AudioFormat format{};
+    int64_t currentPosition = 0;
+    std::ifstream file;
+    ogg::OggStreamDemuxer demuxer;
+    vorbis::VorbisPacketDecoder decoder;
+    std::vector<uint8_t> readBuffer;
+    std::vector<float> overflowPcm;
+    size_t overflowOffset = 0;
+    uint32_t targetSerial = 0;
+    bool hasSerial = false;
+    bool eosReached = false;
+
+    VorbisStreamData() { readBuffer.resize(16384); }
+};
+
 struct AudioStream::StreamImpl {
     FileFormat fileFormat = FileFormat::Unknown;
     WavStreamData wavData;
     Mp3StreamData mp3Data;
     FlacStreamData flacData;
+    VorbisStreamData vorbisData;
     std::unique_ptr<resampler::StreamingSincResampler> resampler;
     std::vector<float> resampledPcm;
     size_t resampledOffset = 0;
@@ -314,6 +334,10 @@ struct AudioStream::StreamImpl {
     Expected<bool, AudioError> seekFlac(int64_t sampleFrame);
     void stopFlacWorker();
     void closeFlac();
+
+    Expected<std::vector<float>, AudioError> readChunkVorbis(size_t chunkSizeFrames);
+    Expected<bool, AudioError> seekVorbis(int64_t sampleFrame);
+    void closeVorbis();
 };
 
 // ============================================================================
@@ -778,6 +802,143 @@ void AudioStream::StreamImpl::closeFlac() {
 }
 
 // ============================================================================
+// Ogg-Vorbis Streaming Methods
+// ============================================================================
+
+Expected<std::vector<float>, AudioError>
+AudioStream::StreamImpl::readChunkVorbis(size_t chunkSizeFrames) {
+    if (!vorbisData.file.is_open()) {
+        return makeUnexpected(AudioError{"Stream not open", 0});
+    }
+    const size_t channels = static_cast<size_t>(vorbisData.format.channelCount);
+    if (channels == 0 || chunkSizeFrames > std::numeric_limits<size_t>::max() / channels) {
+        return makeUnexpected(AudioError{"Invalid Vorbis stream chunk size", 0});
+    }
+
+    const size_t targetSamples = chunkSizeFrames * channels;
+    std::vector<float> outPcm;
+    outPcm.reserve(targetSamples);
+
+    while (outPcm.size() < targetSamples) {
+        if (vorbisData.overflowOffset < vorbisData.overflowPcm.size()) {
+            const size_t avail = vorbisData.overflowPcm.size() - vorbisData.overflowOffset;
+            const size_t toCopy = std::min(avail, targetSamples - outPcm.size());
+            outPcm.insert(
+                outPcm.end(),
+                vorbisData.overflowPcm.begin() + static_cast<std::ptrdiff_t>(vorbisData.overflowOffset),
+                vorbisData.overflowPcm.begin() + static_cast<std::ptrdiff_t>(vorbisData.overflowOffset + toCopy));
+            vorbisData.overflowOffset += toCopy;
+            if (vorbisData.overflowOffset == vorbisData.overflowPcm.size()) {
+                vorbisData.overflowPcm.clear();
+                vorbisData.overflowOffset = 0;
+            }
+            continue;
+        }
+
+        if (vorbisData.eosReached) break;
+
+        ogg::OggPacket pkt;
+        if (!vorbisData.demuxer.popPacket(pkt)) {
+            vorbisData.file.read(
+                reinterpret_cast<char*>(vorbisData.readBuffer.data()),
+                static_cast<std::streamsize>(vorbisData.readBuffer.size()));
+            const size_t bytesRead = static_cast<size_t>(vorbisData.file.gcount());
+            if (bytesRead == 0) {
+                if (vorbisData.file.bad()) {
+                    return makeUnexpected(AudioError{"Failed to read Ogg-Vorbis stream", errno});
+                }
+                vorbisData.eosReached = true;
+                break;
+            }
+            auto fed = vorbisData.demuxer.feed(
+                std::span<const uint8_t>{vorbisData.readBuffer.data(), bytesRead});
+            if (!fed) return makeUnexpected(fed.error());
+            continue;
+        }
+
+        if (!vorbisData.hasSerial) {
+            if (!pkt.isBos || pkt.codec != CodecId::Vorbis) continue;
+            vorbisData.targetSerial = pkt.serialNumber;
+            vorbisData.hasSerial = true;
+        }
+        if (pkt.serialNumber != vorbisData.targetSerial) continue;
+
+        if (!vorbisData.decoder.headersComplete()) {
+            auto hdr = vorbisData.decoder.decodeHeaderPacket(pkt.data);
+            if (!hdr) return makeUnexpected(hdr.error());
+        } else {
+            auto pcm = vorbisData.decoder.decodeAudioPacket(pkt.data);
+            if (!pcm) return makeUnexpected(pcm.error());
+            if (!pcm->empty()) {
+                // Trim final samples to totalSampleFrames if known
+                int64_t producedFrames = static_cast<int64_t>(pcm->size() / channels);
+                const int64_t bufferedFrames =
+                    static_cast<int64_t>((outPcm.size() + (vorbisData.overflowPcm.size() - vorbisData.overflowOffset)) / channels);
+                if (vorbisData.format.totalSampleFrames > 0) {
+                    const int64_t alreadyAccounted = vorbisData.currentPosition + bufferedFrames;
+                    const int64_t remaining = vorbisData.format.totalSampleFrames - alreadyAccounted;
+                    if (remaining <= 0) {
+                        producedFrames = 0;
+                    } else if (producedFrames > remaining) {
+                        producedFrames = remaining;
+                    }
+                    pcm->resize(static_cast<size_t>(producedFrames) * channels);
+                }
+                if (!pcm->empty()) {
+                    vorbisData.overflowPcm.insert(
+                        vorbisData.overflowPcm.end(), pcm->begin(), pcm->end());
+                }
+            }
+        }
+        if (pkt.isEos) {
+            vorbisData.eosReached = true;
+        }
+    }
+
+    const size_t outFrames = outPcm.size() / channels;
+    vorbisData.currentPosition += static_cast<int64_t>(outFrames);
+    return outPcm;
+}
+
+Expected<bool, AudioError> AudioStream::StreamImpl::seekVorbis(int64_t sampleFrame) {
+    if (!vorbisData.file.is_open()) {
+        return makeUnexpected(AudioError{"Stream not open", 0});
+    }
+    if (sampleFrame <= vorbisData.currentPosition) {
+        vorbisData.file.clear();
+        vorbisData.file.seekg(0, std::ios::beg);
+        vorbisData.demuxer.reset();
+        vorbisData.decoder.resetAll();
+        vorbisData.overflowPcm.clear();
+        vorbisData.overflowOffset = 0;
+        vorbisData.hasSerial = false;
+        vorbisData.eosReached = false;
+        vorbisData.currentPosition = 0;
+    }
+
+    int64_t framesToSkip = sampleFrame - vorbisData.currentPosition;
+    while (framesToSkip > 0) {
+        const size_t chunk = static_cast<size_t>(std::min<int64_t>(framesToSkip, 4096));
+        auto res = readChunkVorbis(chunk);
+        if (!res) return makeUnexpected(res.error());
+        if (res->empty()) break;
+        framesToSkip -= static_cast<int64_t>(
+            res->size() / static_cast<size_t>(vorbisData.format.channelCount));
+    }
+    return true;
+}
+
+void AudioStream::StreamImpl::closeVorbis() {
+    if (vorbisData.file.is_open()) {
+        vorbisData.file.close();
+    }
+    vorbisData.demuxer.reset();
+    vorbisData.decoder.resetAll();
+    vorbisData.overflowPcm.clear();
+    vorbisData.overflowOffset = 0;
+}
+
+// ============================================================================
 // AudioStream Public API
 // ============================================================================
 
@@ -1015,6 +1176,35 @@ Expected<bool, AudioError> AudioStream::open(
         return true;
     }
 
+    if (detected == FileFormat::OggVorbis) {
+        vorbis::VorbisCodec vorbisCodec;
+        auto formatResult = vorbisCodec.readFormat(filePath);
+        if (!formatResult) return makeUnexpected(formatResult.error());
+
+        format_ = *formatResult;
+        impl_ = std::make_unique<StreamImpl>();
+        impl_->fileFormat = FileFormat::OggVorbis;
+        impl_->vorbisData.format = format_;
+        auto resamplingResult = configureResampling();
+        if (!resamplingResult) {
+            impl_.reset();
+            return makeUnexpected(resamplingResult.error());
+        }
+
+        errno = 0;
+        impl_->vorbisData.file.open(filePath, std::ios::binary);
+        if (!impl_->vorbisData.file.is_open()) {
+            const int err = errno;
+            impl_.reset();
+            return makeUnexpected(AudioError{"Failed to open Ogg-Vorbis file for streaming", err});
+        }
+
+        isOpen_ = true;
+        isEof_ = false;
+        currentPosition_ = 0;
+        return true;
+    }
+
     return makeUnexpected(AudioError{"Unsupported file format for streaming", 0});
 }
 
@@ -1027,11 +1217,10 @@ Expected<std::vector<float>, AudioError> AudioStream::readChunk() {
     }
 
     auto readSourceChunk = [this](size_t frames) {
-        return impl_->fileFormat == FileFormat::Wave
-            ? impl_->readChunkWav(frames)
-            : impl_->fileFormat == FileFormat::Mp3
-                ? impl_->readChunkMp3(frames)
-                : impl_->readChunkFlac(frames);
+        if (impl_->fileFormat == FileFormat::Wave) return impl_->readChunkWav(frames);
+        if (impl_->fileFormat == FileFormat::Mp3)  return impl_->readChunkMp3(frames);
+        if (impl_->fileFormat == FileFormat::OggVorbis) return impl_->readChunkVorbis(frames);
+        return impl_->readChunkFlac(frames);
     };
 
     if (impl_->resampler) {
@@ -1120,6 +1309,8 @@ Expected<std::vector<float>, AudioError> AudioStream::readChunk() {
         currentPosition_ = impl_->mp3Data.currentPosition;
     } else if (impl_->fileFormat == FileFormat::Flac) {
         currentPosition_ = impl_->flacData.currentPosition;
+    } else if (impl_->fileFormat == FileFormat::OggVorbis) {
+        currentPosition_ = impl_->vorbisData.currentPosition;
     }
     return result;
 }
@@ -1134,12 +1325,15 @@ Expected<bool, AudioError> AudioStream::seek(int64_t sampleFrame) {
         return makeUnexpected(AudioError{"Invalid stream seek position", 0});
     }
 
+    auto seekSource = [this](int64_t pos) {
+        if (impl_->fileFormat == FileFormat::Wave) return impl_->seekWav(pos);
+        if (impl_->fileFormat == FileFormat::Mp3)  return impl_->seekMp3(pos);
+        if (impl_->fileFormat == FileFormat::OggVorbis) return impl_->seekVorbis(pos);
+        return impl_->seekFlac(pos);
+    };
+
     if (impl_->resampler) {
-        auto sourceSeek = impl_->fileFormat == FileFormat::Wave
-            ? impl_->seekWav(0)
-            : impl_->fileFormat == FileFormat::Mp3
-                ? impl_->seekMp3(0)
-                : impl_->seekFlac(0);
+        auto sourceSeek = seekSource(0);
         if (!sourceSeek) return makeUnexpected(sourceSeek.error());
         if (!*sourceSeek) return false;
 
@@ -1197,11 +1391,7 @@ Expected<bool, AudioError> AudioStream::seek(int64_t sampleFrame) {
         return true;
     }
 
-    auto result = impl_->fileFormat == FileFormat::Wave
-        ? impl_->seekWav(sampleFrame)
-        : impl_->fileFormat == FileFormat::Mp3
-            ? impl_->seekMp3(sampleFrame)
-            : impl_->seekFlac(sampleFrame);
+    auto result = seekSource(sampleFrame);
 
     if (result && *result) {
         currentPosition_ = sampleFrame;
@@ -1222,6 +1412,8 @@ void AudioStream::close() {
             impl_->closeMp3();
         } else if (impl_->fileFormat == FileFormat::Flac) {
             impl_->closeFlac();
+        } else if (impl_->fileFormat == FileFormat::OggVorbis) {
+            impl_->closeVorbis();
         }
         impl_.reset();
     }

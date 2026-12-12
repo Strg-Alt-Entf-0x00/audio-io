@@ -10,6 +10,8 @@
 #include "metadata/flac_metadata_adapter.h"
 #include "metadata/id3v2_reader.h"
 #include "audio_io/flac.h"
+#include "audio_io/ogg.h"
+#include "audio_io/vorbis.h"
 #include "mp3/mpeg_layer3_codec.h"
 #include <algorithm>
 #include <cctype>
@@ -17,7 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <immintrin.h>
 #endif
 #include <limits>
@@ -195,7 +197,7 @@ void convertFloatChunkToPcm(
     uint32_t& rngState)
 {
     if (bitDepth == 16) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
         size_t i = 0;
         __m128i rng = _mm_set_epi32(
             static_cast<int>(rngState ^ 0x12345678u),
@@ -410,11 +412,38 @@ Expected<std::vector<uint8_t>, AudioError> encodeWavInternal(
 
 Expected<bool, AudioError> updateMetadataLossless(
     const std::filesystem::path& filePath, const AudioMetadata& metadata) {
+    MetadataWritePolicy defaultPolicy{};
+    defaultPolicy.protectExistingLyrics = false;
+    defaultPolicy.allowOverwriteLyrics = true;
+    return updateMetadataLossless(filePath, metadata, defaultPolicy);
+}
+
+Expected<bool, AudioError> updateMetadataLossless(
+    const std::filesystem::path& filePath,
+    const AudioMetadata& metadata,
+    const MetadataWritePolicy& policy) {
     auto read = io::readEntireFile(filePath);
     if (!read) return makeUnexpected(read.error());
     const auto& input = *read;
     const std::string ext = lowercaseExtension(filePath);
     std::vector<uint8_t> output;
+
+    if (policy.protectExistingLyrics && !policy.allowOverwriteLyrics &&
+        (ext == "mp3" || ext == "flac")) {
+        AudioReader reader;
+        auto existing = reader.readMetadata(std::span<const uint8_t>{input});
+        if (existing) {
+            const bool hadLyrics = !existing->lyrics.empty() || !existing->syncedLyrics.empty();
+            const bool lyricsChanged =
+                existing->lyrics != metadata.lyrics ||
+                existing->syncedLyrics.size() != metadata.syncedLyrics.size();
+            if (hadLyrics && lyricsChanged) {
+                return makeUnexpected(AudioError{
+                    "Lyrics conflict: file already contains lyrics; set MetadataWritePolicy::allowOverwriteLyrics=true to overwrite",
+                    0});
+            }
+        }
+    }
 
     if (ext == "mp3") {
         size_t audioOffset = 0;
@@ -437,12 +466,12 @@ Expected<bool, AudioError> updateMetadataLossless(
                                  input.begin() + static_cast<std::ptrdiff_t>(audioEnd));
         auto tagged = metadata::Id3v2Writer::prependTag(raw, metadata);
         if (!tagged) return makeUnexpected(AudioError{tagged.error(), 0});
-        if (oldTagEnd >= 10 && (input[3] == 3 || input[3] == 4) && oldTagEnd > 10) {
+        if (policy.preserveUnknownTags && oldTagEnd >= 10 && (input[3] == 3 || input[3] == 4) && oldTagEnd > 10) {
             if (input[5] & 0xC0) return makeUnexpected(AudioError{"Cannot safely preserve ID3 extended-header or unsynchronised tags", 0});
             std::vector<uint8_t> unknownFrames;
             size_t cursor = 10;
             const auto isKnown = [](const std::string& id) {
-                static const std::vector<std::string> ids = {"TIT2","TPE1","TALB","TCON","COMM","TYER","TDRC","TRCK","TLEN","APIC","USLT"};
+                static const std::vector<std::string> ids = {"TIT2","TPE1","TALB","TCON","COMM","TYER","TDRC","TRCK","TLEN","APIC","USLT","SYLT"};
                 return std::find(ids.begin(), ids.end(), id) != ids.end();
             };
             while (cursor + 10 <= oldTagEnd) {
@@ -588,8 +617,13 @@ Expected<bool, AudioError> updateMetadataLossless(
             output.push_back(uint8_t(b.type | (i+1==blocks.size()?0x80:0))); output.push_back(uint8_t(b.data.size()>>16)); output.push_back(uint8_t(b.data.size()>>8)); output.push_back(uint8_t(b.data.size())); output.insert(output.end(),b.data.begin(),b.data.end());
         }
         output.insert(output.end(),input.begin()+static_cast<std::ptrdiff_t>(pos),input.end());
+    } else if (ext == "ogg" || ext == "opus") {
+        auto rewritten = ogg::rewriteOggMetadata(
+            std::span<const uint8_t>{input}, metadata, policy);
+        if (!rewritten) return makeUnexpected(rewritten.error());
+        output = std::move(*rewritten);
     } else {
-        return makeUnexpected(AudioError{"Supported formats are MP3, native FLAC, and WAV", 0});
+        return makeUnexpected(AudioError{"Supported formats are MP3, native FLAC, WAV, Ogg-Vorbis, and Ogg-Opus", 0});
     }
     return replaceFileAtomically(filePath, output);
 }
@@ -813,6 +847,36 @@ Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeFlac(
     return makeUnexpected(AudioError{"FLAC input exceeds container limits", 0});
 }
 
+Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeVorbis(
+    const float* pcmSamples,
+    int64_t sampleFrameCount,
+    int sampleRateHz,
+    int channelCount,
+    const vorbis::VorbisEncodeOptions& options,
+    const AudioMetadata* metadata
+) {
+    vorbis::VorbisCodec codec;
+    return codec.encode(pcmSamples, sampleFrameCount, sampleRateHz, channelCount, options, metadata);
+}
+
+Expected<std::vector<uint8_t>, AudioError> AudioWriter::encodeVorbis(
+    const AudioData& audioData,
+    const vorbis::VorbisEncodeOptions& options,
+    const AudioMetadata* metadata
+) {
+    const int channelCount = audioData.format.channelCount;
+    if (channelCount <= 0 ||
+        audioData.samples.size() % static_cast<size_t>(channelCount) != 0) {
+        return makeUnexpected(AudioError{
+            "Vorbis audio sample count is not divisible by channel count", 0});
+    }
+    const int64_t frameCount = static_cast<int64_t>(
+        audioData.samples.size() / static_cast<size_t>(channelCount));
+    return encodeVorbis(
+        audioData.samples.data(), frameCount, audioData.format.sampleRateHz,
+        channelCount, options, metadata);
+}
+
 Expected<bool, AudioError> AudioWriter::writeFile(
     const std::filesystem::path& filePath,
     const AudioData& audioData,
@@ -824,11 +888,21 @@ Expected<bool, AudioError> AudioWriter::writeFile(
         makeUnexpected(AudioError{"Unsupported output format", 0});
     if (extension == "mp3") {
         encodeResult = encodeMp3(audioData, quality, metadata);
-    } else if (extension == "flac" || extension == "oga" || extension == "ogg") {
+    } else if (extension == "flac" || extension == "oga") {
         flac::FlacEncodeOptions options;
         options.container = extension == "flac"
             ? flac::FlacContainer::Native : flac::FlacContainer::Ogg;
         encodeResult = encodeFlac(audioData, quality, metadata, options);
+    } else if (extension == "ogg") {
+        vorbis::VorbisEncodeOptions vOpts;
+        if (quality >= 32) {
+            vOpts.targetBitrateKbps = quality;
+        } else if (quality >= 0 && quality <= 10) {
+            vOpts.quality = static_cast<float>(quality) / 10.0f;
+        } else {
+            vOpts.quality = 0.5f;
+        }
+        encodeResult = encodeVorbis(audioData, vOpts, metadata);
     } else if (extension == "wav" || extension == "wave" || extension.empty()) {
         encodeResult = encodeWav(audioData, quality, metadata);
     } else {
@@ -854,9 +928,12 @@ Expected<bool, AudioError> AudioWriter::writeFile(
     const AudioMetadata* metadata
 ) {
     const std::string extension = lowercaseExtension(filePath);
-    const int defaultQuality = extension == "mp3"
-        ? (audioData.format.sampleRateHz >= 32000 ? 192 : 128)
-        : 16;
+    int defaultQuality = 16;
+    if (extension == "mp3") {
+        defaultQuality = audioData.format.sampleRateHz >= 32000 ? 192 : 128;
+    } else if (extension == "ogg") {
+        defaultQuality = 5; // Vorbis quality 0.5
+    }
     return writeFile(filePath, audioData, defaultQuality, metadata);
 }
 
@@ -868,11 +945,12 @@ Expected<bool, AudioError> AudioWriter::writeToFile(
 }
 
 // ============================================================================
-// AudioWriteStream - Unified Cross-Platform Streaming Writer (WAV, MP3, FLAC)
+// AudioWriteStream - Unified Cross-Platform Streaming Writer (WAV, MP3, FLAC, Ogg-Vorbis)
 // ============================================================================
-// WAV:  incremental chunked PCM write, patches RIFF/data sizes on close().
-// MP3:  incremental chunked encoding via Mp3StreamEncoder, patches Xing+gapless on close().
-// FLAC: validates chunks, encodes native FLAC on close().
+// WAV:        incremental chunked PCM write, patches RIFF/data sizes on close().
+// MP3:        incremental chunked encoding via Mp3StreamEncoder, patches Xing+gapless on close().
+// FLAC:       true O(1)-RAM incremental encoding via FlacStreamEncoder, patches STREAMINFO at offset 8 on close().
+// Ogg-Vorbis: incremental chunked encoding via VorbisStreamEncoder, writes EOS page on close().
 
 struct AudioWriteStream::Impl {
     std::fstream file;
@@ -890,8 +968,11 @@ struct AudioWriteStream::Impl {
     mp3::Mp3StreamEncoder mp3Encoder;
     size_t xingPlaceholderBytes = 0;
 
-    // FLAC PCM accumulator
-    std::vector<float> flacPcmBuffer;
+    // True O(1)-RAM FLAC incremental encoder
+    flac::FlacStreamEncoder flacEncoder;
+
+    // Ogg-Vorbis incremental encoder
+    vorbis::VorbisStreamEncoder vorbisEncoder;
 };
 
 AudioWriteStream::AudioWriteStream() : m_impl(new Impl()) {}
@@ -943,6 +1024,8 @@ Expected<bool, AudioError> AudioWriteStream::open(
             "AudioWriteStream does not support metadata; use AudioWriter::writeFile()", 0});
     }
 
+    std::vector<uint8_t> initialBytes;
+
     if (format == FileFormat::Wave) {
         if (sampleRateHz < 8000 || sampleRateHz > 192000 ||
             channelCount < 1 || channelCount > 8) {
@@ -961,15 +1044,27 @@ Expected<bool, AudioError> AudioWriteStream::open(
             return makeUnexpected(encInit.error());
         }
     } else if (format == FileFormat::Flac) {
-        if (sampleRateHz < 1 || sampleRateHz > 655350 ||
-            channelCount < 1 || channelCount > 8 ||
-            bitDepth_or_bitrate < 4 || bitDepth_or_bitrate > 32) {
-            return makeUnexpected(AudioError{
-                "FLAC stream sample rate, channels, or bit depth is invalid", 0});
+        auto flacHdr = m_impl->flacEncoder.open(
+            sampleRateHz, channelCount, bitDepth_or_bitrate);
+        if (!flacHdr) {
+            return makeUnexpected(toAudioError(flacHdr.error()));
         }
+        initialBytes = std::move(*flacHdr);
+    } else if (format == FileFormat::OggVorbis) {
+        vorbis::VorbisEncodeOptions vOpts;
+        if (bitDepth_or_bitrate >= 32) {
+            vOpts.targetBitrateKbps = bitDepth_or_bitrate;
+        } else if (bitDepth_or_bitrate >= 0 && bitDepth_or_bitrate <= 10) {
+            vOpts.quality = static_cast<float>(bitDepth_or_bitrate) / 10.0f;
+        }
+        auto vorbisHdr = m_impl->vorbisEncoder.open(sampleRateHz, channelCount, vOpts);
+        if (!vorbisHdr) {
+            return makeUnexpected(vorbisHdr.error());
+        }
+        initialBytes = std::move(*vorbisHdr);
     } else {
         return makeUnexpected(AudioError{
-            "AudioWriteStream: unsupported format (supported: Wave, Mp3, Flac)", 0});
+            "AudioWriteStream: unsupported format (supported: Wave, Mp3, Flac, OggVorbis)", 0});
     }
 
     errno = 0;
@@ -977,6 +1072,8 @@ Expected<bool, AudioError> AudioWriteStream::open(
     if (!m_impl->file.is_open()) {
         const int err = errno;
         m_impl->mp3Encoder.reset();
+        m_impl->flacEncoder.reset();
+        m_impl->vorbisEncoder.reset();
         return makeUnexpected(AudioError{"Cannot create output file", err});
     }
 
@@ -985,7 +1082,6 @@ Expected<bool, AudioError> AudioWriteStream::open(
     m_impl->channels = channelCount;
     m_impl->totalSamplesWritten = 0;
     m_impl->rngState = 123456789u;
-    m_impl->flacPcmBuffer.clear();
 
     if (format == FileFormat::Wave) {
         m_impl->bitDepth = bitDepth_or_bitrate;
@@ -1024,7 +1120,6 @@ Expected<bool, AudioError> AudioWriteStream::open(
             pos = 60;
         }
         std::memcpy(header + pos, "data", 4);
-        // Size fields at [4..7] and [wavHeaderSize-4..wavHeaderSize-1] patched on close()
 
         m_impl->file.write(reinterpret_cast<const char*>(header),
                            static_cast<std::streamsize>(m_impl->wavHeaderSize));
@@ -1045,8 +1140,18 @@ Expected<bool, AudioError> AudioWriteStream::open(
                 return makeUnexpected(AudioError{"Failed to write MP3 stream header placeholder", errno});
             }
         }
-    } else if (format == FileFormat::Flac) {
+    } else if (format == FileFormat::Flac || format == FileFormat::OggVorbis) {
         m_impl->bitDepth = bitDepth_or_bitrate;
+        if (!initialBytes.empty()) {
+            m_impl->file.write(reinterpret_cast<const char*>(initialBytes.data()),
+                               static_cast<std::streamsize>(initialBytes.size()));
+            if (!m_impl->file) {
+                m_impl->file.close();
+                m_impl->flacEncoder.reset();
+                m_impl->vorbisEncoder.reset();
+                return makeUnexpected(AudioError{"Failed to write stream header", errno});
+            }
+        }
     }
 
     m_impl->open = true;
@@ -1148,21 +1253,37 @@ Expected<bool, AudioError> AudioWriteStream::writeChunk(
         }
         m_impl->totalSamplesWritten += static_cast<int64_t>(sampleFrameCount);
     } else if (m_impl->format == FileFormat::Flac) {
-        for (size_t i = 0; i < totalSampleCount; ++i) {
-            if (!std::isfinite(pcmSamples[i])) {
-                return makeUnexpected(AudioError{"FLAC PCM stream contains a non-finite value", 0});
+        auto encoded = m_impl->flacEncoder.encodeFloatChunk(pcmSamples, sampleFrameCount);
+        if (!encoded) {
+            return makeUnexpected(toAudioError(encoded.error()));
+        }
+        if (!encoded->empty()) {
+            m_impl->file.write(reinterpret_cast<const char*>(encoded->data()),
+                               static_cast<std::streamsize>(encoded->size()));
+            if (!m_impl->file) {
+                const int err = errno;
+                m_impl->file.close();
+                m_impl->flacEncoder.reset();
+                m_impl->open = false;
+                return makeUnexpected(AudioError{"Failed to write FLAC stream chunk", err});
             }
         }
-        if (static_cast<uint64_t>(sampleFrameCount) >
-            static_cast<uint64_t>((std::numeric_limits<int64_t>::max)() - m_impl->totalSamplesWritten) ||
-            totalSampleCount > m_impl->flacPcmBuffer.max_size() - m_impl->flacPcmBuffer.size()) {
-            return makeUnexpected(AudioError{"FLAC stream sample count overflows", 0});
+        m_impl->totalSamplesWritten += static_cast<int64_t>(sampleFrameCount);
+    } else if (m_impl->format == FileFormat::OggVorbis) {
+        auto encoded = m_impl->vorbisEncoder.encodeChunk(pcmSamples, sampleFrameCount);
+        if (!encoded) {
+            return makeUnexpected(encoded.error());
         }
-        try {
-            m_impl->flacPcmBuffer.insert(
-                m_impl->flacPcmBuffer.end(), pcmSamples, pcmSamples + totalSampleCount);
-        } catch (const std::bad_alloc&) {
-            return makeUnexpected(AudioError{"Insufficient memory for FLAC stream buffer", 0});
+        if (!encoded->empty()) {
+            m_impl->file.write(reinterpret_cast<const char*>(encoded->data()),
+                               static_cast<std::streamsize>(encoded->size()));
+            if (!m_impl->file) {
+                const int err = errno;
+                m_impl->file.close();
+                m_impl->vorbisEncoder.reset();
+                m_impl->open = false;
+                return makeUnexpected(AudioError{"Failed to write Ogg-Vorbis stream chunk", err});
+            }
         }
         m_impl->totalSamplesWritten += static_cast<int64_t>(sampleFrameCount);
     }
@@ -1178,7 +1299,8 @@ Expected<bool, AudioError> AudioWriteStream::close() {
     const auto closeWithError = [this](const char* message, int err) {
         m_impl->file.close();
         m_impl->mp3Encoder.reset();
-        m_impl->flacPcmBuffer.clear();
+        m_impl->flacEncoder.reset();
+        m_impl->vorbisEncoder.reset();
         m_impl->open = false;
         return makeUnexpected(AudioError{message, err});
     };
@@ -1254,27 +1376,44 @@ Expected<bool, AudioError> AudioWriteStream::close() {
         }
         m_impl->mp3Encoder.reset();
     } else if (m_impl->format == FileFormat::Flac) {
-        flac::FlacAudio audio;
-        audio.format.sampleRateHz = m_impl->sampleRate;
-        audio.format.channelCount = m_impl->channels;
-        audio.format.bitDepth = m_impl->bitDepth;
-        audio.samples = std::move(m_impl->flacPcmBuffer);
-        m_impl->flacPcmBuffer.clear();
-
-        flac::FlacCodec codec;
-        auto encoded = codec.encode(audio, m_impl->bitDepth);
-        if (!encoded) {
+        auto tail = m_impl->flacEncoder.finish();
+        if (!tail) {
             m_impl->file.close();
+            m_impl->flacEncoder.reset();
             m_impl->open = false;
-            return makeUnexpected(toAudioError(encoded.error()));
+            return makeUnexpected(toAudioError(tail.error()));
         }
-        if (!encoded->empty()) {
-            m_impl->file.write(reinterpret_cast<const char*>(encoded->data()),
-                               static_cast<std::streamsize>(encoded->size()));
+        if (!tail->empty()) {
+            m_impl->file.write(reinterpret_cast<const char*>(tail->data()),
+                               static_cast<std::streamsize>(tail->size()));
             if (!m_impl->file) {
-                return closeWithError("Failed to write FLAC stream data", errno);
+                return closeWithError("Failed to write final FLAC stream frame", errno);
             }
         }
+        const auto streamInfo = m_impl->flacEncoder.patchedStreamInfo();
+        m_impl->file.seekp(8, std::ios::beg);
+        m_impl->file.write(reinterpret_cast<const char*>(streamInfo.data()),
+                           static_cast<std::streamsize>(streamInfo.size()));
+        if (!m_impl->file) {
+            return closeWithError("Failed to patch FLAC STREAMINFO header", errno);
+        }
+        m_impl->flacEncoder.reset();
+    } else if (m_impl->format == FileFormat::OggVorbis) {
+        auto tail = m_impl->vorbisEncoder.finish();
+        if (!tail) {
+            m_impl->file.close();
+            m_impl->vorbisEncoder.reset();
+            m_impl->open = false;
+            return makeUnexpected(tail.error());
+        }
+        if (!tail->empty()) {
+            m_impl->file.write(reinterpret_cast<const char*>(tail->data()),
+                               static_cast<std::streamsize>(tail->size()));
+            if (!m_impl->file) {
+                return closeWithError("Failed to write final Ogg-Vorbis stream pages", errno);
+            }
+        }
+        m_impl->vorbisEncoder.reset();
     }
 
     m_impl->file.flush();

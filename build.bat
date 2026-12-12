@@ -1,5 +1,5 @@
 @echo off
-REM audio-io-1.0.0 build script
+REM audio-io-1.1.0 build script
 REM Windows-native only, MSVC required
 
 setlocal enabledelayedexpansion
@@ -57,7 +57,7 @@ if errorlevel 1 (
 )
 
 echo ========================================
-echo audio-io-1.0.0 Build System
+echo audio-io-1.1.0 Build System
 echo ========================================
 echo Configuration: %BUILD_CONFIG%
 echo.

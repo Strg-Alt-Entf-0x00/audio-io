@@ -23,13 +23,15 @@ void printUsage() {
         << "                         or FLAC bit depth (4-32)\n"
         << "  --vbr <0-9>            Encode MP3 in VBR mode (0=highest, 9=smallest)\n"
         << "  --flac-level <0-8>     FLAC compression level (0=fastest, 5=default, 8=best)\n"
+        << "  --vorbis-quality <q>   Ogg-Vorbis quality (-0.1 to 1.0, default 0.5)\n"
         << "  --rate <Hz>            Resample output to target sample rate\n"
         << "  --channels <1|2>       Convert channels (stereo<->mono or surround downmix)\n"
         << "  --overwrite            Overwrite output file if it already exists\n\n"
         << "Formats are selected from file extensions:\n"
         << "  WAV: .wav, .wave\n"
         << "  MP3: .mp3\n"
-        << "  FLAC: .flac (native), .oga or .ogg (Ogg-FLAC)\n";
+        << "  FLAC: .flac (native), .oga (Ogg-FLAC)\n"
+        << "  Vorbis: .ogg (Ogg-Vorbis)\n";
 }
 
 bool samePath(const std::filesystem::path& left,
@@ -62,6 +64,8 @@ struct ConvertOptions {
     int vbrQuality = 4;
     bool hasFlacLevel = false;
     int flacLevel = audio_io::flac::kFlacDefaultCompressionLevel;
+    bool hasVorbisQuality = false;
+    float vorbisQuality = 0.5f;
     int targetRate = 0;
     int targetChannels = 0;
     bool overwrite = false;
@@ -138,6 +142,26 @@ int convertFile(const std::filesystem::path& inputPath,
         auto encoded = writer.encodeFlac(*audio, bitDepth, &*metadata, flacOpts);
         if (!encoded) {
             std::cerr << "Could not encode FLAC: " << encoded.error().message << '\n';
+            return 1;
+        }
+        auto saved = writer.writeToFile(outputPath, *encoded);
+        if (!saved) {
+            std::cerr << "Could not write output: " << saved.error().message << '\n';
+            return 1;
+        }
+    } else if (opts.hasVorbisQuality) {
+        if (ext != "ogg") {
+            std::cerr << "--vorbis-quality is only supported for .ogg outputs.\n";
+            return 2;
+        }
+        audio_io::vorbis::VorbisEncodeOptions vOpts;
+        vOpts.quality = opts.vorbisQuality;
+        if (opts.hasQuality && opts.quality >= 32) {
+            vOpts.targetBitrateKbps = opts.quality;
+        }
+        auto encoded = writer.encodeVorbis(*audio, vOpts, &*metadata);
+        if (!encoded) {
+            std::cerr << "Could not encode Vorbis: " << encoded.error().message << '\n';
             return 1;
         }
         auto saved = writer.writeToFile(outputPath, *encoded);
@@ -259,6 +283,28 @@ int run(int argc, Char** argv) {
             }
             opts.flacLevel = parsed;
             opts.hasFlacLevel = true;
+        } else if (equals(option, "--vorbis-quality")) {
+            if (opts.hasVorbisQuality || i + 1 >= argc) {
+                std::cerr << "--vorbis-quality requires one float value (-0.1 to 1.0).\n";
+                return 2;
+            }
+            const StringView valView(argv[++i]);
+            std::string asciiVal;
+            asciiVal.reserve(valView.size());
+            for (Char ch : valView) asciiVal.push_back(static_cast<char>(ch));
+            try {
+                size_t consumed = 0;
+                const float q = std::stof(asciiVal, &consumed);
+                if (consumed != asciiVal.size() || q < -0.1f || q > 1.0f) {
+                    std::cerr << "Vorbis quality must be between -0.1 and 1.0.\n";
+                    return 2;
+                }
+                opts.vorbisQuality = q;
+                opts.hasVorbisQuality = true;
+            } catch (...) {
+                std::cerr << "Vorbis quality must be a valid number between -0.1 and 1.0.\n";
+                return 2;
+            }
         } else if (equals(option, "--rate")) {
             if (opts.targetRate != 0 || i + 1 >= argc) {
                 std::cerr << "--rate requires one positive sample rate in Hz.\n";

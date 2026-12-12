@@ -18,6 +18,18 @@ add_executable(audio-io-flac-test
 add_executable(audio-io-flac-integration-test
     flac/test_flac_integration.cpp
 )
+add_executable(audio-io-ogg-test
+    ogg/test_ogg_container.cpp
+)
+add_executable(audio-io-vorbis-test
+    vorbis/test_vorbis_codec.cpp
+)
+add_executable(audio-io-containers-test
+    containers/test_adts_mp4_backend.cpp
+)
+add_executable(audio-io-live-streaming-test
+    streaming/test_live_streaming.cpp
+)
 add_executable(audio-io-mp3-roundtrip-test
     mp3/test_encoder_roundtrip.cpp
 )
@@ -116,6 +128,10 @@ foreach(test_target IN ITEMS
     audio-io-integration-test
     audio-io-flac-test
     audio-io-flac-integration-test
+    audio-io-ogg-test
+    audio-io-vorbis-test
+    audio-io-containers-test
+    audio-io-live-streaming-test
     audio-io-mp3-roundtrip-test
     audio-io-mp3-planar-test
     audio-io-mp3-stereo-test
@@ -167,3 +183,7 @@ set_tests_properties(public-api-integration PROPERTIES
 )
 add_test(NAME flac-codec COMMAND audio-io-flac-test)
 add_test(NAME flac-public-api COMMAND audio-io-flac-integration-test)
+add_test(NAME ogg-container COMMAND audio-io-ogg-test)
+add_test(NAME vorbis-codec COMMAND audio-io-vorbis-test)
+add_test(NAME containers-and-backend COMMAND audio-io-containers-test)
+add_test(NAME live-streaming COMMAND audio-io-live-streaming-test)

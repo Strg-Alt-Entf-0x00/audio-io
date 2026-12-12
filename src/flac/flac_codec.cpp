@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "flac/flac_simd_avx2.h"
+#include "audio_io/ogg.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -4310,14 +4311,17 @@ Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
     return makeUnexpected(error("FLAC decode output exceeds container limits"));
 }
 
-Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
+namespace {
+
+Expected<FlacFormat, FlacError> decodeFlacPcmFramesInternal(
     std::span<const uint8_t> bytes,
-    const FlacPcmFrameCallback& callback) const try {
+    const FlacPcmFrameCallback& callback,
+    bool allowArbitraryStartFrame) {
     if (hasOggCapturePattern(bytes)) {
         auto nativeBytes = demuxOggFlac(bytes);
         if (!nativeBytes) return makeUnexpected(nativeBytes.error());
-        return decodePcmFrames(
-            std::span<const uint8_t>(nativeBytes.value()), callback);
+        return decodeFlacPcmFramesInternal(
+            std::span<const uint8_t>(nativeBytes.value()), callback, allowArbitraryStartFrame);
     }
     auto parsedResult = parseMetadata(bytes, false);
     if (!parsedResult) return makeUnexpected(parsedResult.error());
@@ -4337,6 +4341,7 @@ Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
     size_t offset = parsed.audioOffset;
     uint64_t decodedFrames = 0;
     uint64_t expectedFrameNumber = 0;
+    uint64_t initialSampleOffset = 0;
     uint64_t previousBlockSize = 0;
     uint64_t fixedBlockSize = 0;
     uint64_t streamBlockingStrategy = 0;
@@ -4365,6 +4370,7 @@ Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
         if (haveBlockingStrategy && blockingStrategy != streamBlockingStrategy) {
             return makeUnexpected(error("FLAC blocking strategy changed within the stream"));
         }
+        const bool isFirstDecodedFrame = !haveBlockingStrategy;
         streamBlockingStrategy = blockingStrategy;
         haveBlockingStrategy = true;
 
@@ -4373,15 +4379,22 @@ Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
             return makeUnexpected(error("Invalid FLAC frame number"));
         }
         bool variableBlocking = blockingStrategy != 0 || legacyVariableBlocking;
+        if (allowArbitraryStartFrame && isFirstDecodedFrame) {
+            if (variableBlocking) {
+                initialSampleOffset = codedNumber;
+            } else {
+                expectedFrameNumber = codedNumber;
+            }
+        }
         if (!variableBlocking && blockingStrategy == 0
             && (blockCode == 6 || blockCode == 7)
             && codedNumber != expectedFrameNumber
-            && codedNumber == decodedFrames) {
+            && codedNumber == initialSampleOffset + decodedFrames) {
             legacyVariableBlocking = true;
             variableBlocking = true;
         }
         if ((!variableBlocking && codedNumber != expectedFrameNumber)
-            || (variableBlocking && codedNumber != decodedFrames)) {
+            || (variableBlocking && codedNumber != initialSampleOffset + decodedFrames)) {
             return makeUnexpected(error("FLAC frame number is not sequential"));
         }
 
@@ -4626,6 +4639,14 @@ Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
     }
     format.totalSampleFrames = decodedFrames;
     return format;
+}
+
+} // namespace
+
+Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
+    std::span<const uint8_t> bytes,
+    const FlacPcmFrameCallback& callback) const try {
+    return decodeFlacPcmFramesInternal(bytes, callback, false);
 } catch (const std::bad_alloc&) {
     return makeUnexpected(error("Insufficient memory while decoding FLAC audio"));
 } catch (const std::length_error&) {
@@ -4722,6 +4743,42 @@ Expected<FlacAudio, FlacError> FlacCodec::decode(
     return makeUnexpected(error("FLAC decode output exceeds container limits"));
 }
 
+Expected<FlacAudio, FlacError> FlacCodec::decodeLiveFrames(
+    std::span<const uint8_t> streamInfoPrefix,
+    std::span<const uint8_t> frameBytes) const try {
+    if (streamInfoPrefix.size() < 42 || frameBytes.empty()) {
+        return makeUnexpected(error("Invalid live FLAC header or empty frame payload"));
+    }
+    std::vector<uint8_t> synth;
+    synth.reserve(streamInfoPrefix.size() + frameBytes.size());
+    synth.insert(synth.end(), streamInfoPrefix.begin(), streamInfoPrefix.end());
+    synth.insert(synth.end(), frameBytes.begin(), frameBytes.end());
+
+    FlacAudio audio{};
+    auto fmtRes = decodeFlacPcmFramesInternal(
+        std::span<const uint8_t>(synth),
+        [&](const FlacPcmAudio& chunk) -> Expected<bool, FlacError> {
+            const double invScale = 1.0 / static_cast<double>(
+                uint64_t{1} << (chunk.format.bitDepth - 1));
+            const size_t oldSz = audio.samples.size();
+            audio.samples.resize(oldSz + chunk.samples.size());
+            const int32_t* __restrict src = chunk.samples.data();
+            float* __restrict dst = audio.samples.data() + oldSz;
+            for (size_t i = 0; i < chunk.samples.size(); ++i) {
+                dst[i] = static_cast<float>(static_cast<double>(src[i]) * invScale);
+            }
+            return true;
+        },
+        true);
+    if (!fmtRes) return makeUnexpected(fmtRes.error());
+    audio.format = *fmtRes;
+    return audio;
+} catch (const std::bad_alloc&) {
+    return makeUnexpected(error("Insufficient memory while decoding live FLAC frames"));
+} catch (const std::length_error&) {
+    return makeUnexpected(error("Live FLAC decode output exceeds container limits"));
+}
+
 Expected<FlacFormat, FlacError> FlacCodec::readFormat(
     const std::filesystem::path& filePath) const try {
     auto fileResult = MappedFile::open(filePath);
@@ -4802,6 +4859,512 @@ Expected<bool, FlacError> FlacCodec::writeFile(
         "FLAC file operation failed: " + std::string(exception.what())));
 } catch (const std::bad_alloc&) {
     return makeUnexpected(error("Insufficient memory while writing FLAC file"));
+}
+
+// ============================================================================
+// FlacStreamEncoder: O(1)-RAM incremental Native & Ogg-FLAC encoder
+// ============================================================================
+
+struct FlacStreamEncoder::Impl {
+    bool open = false;
+    int sampleRate = 0;
+    int channels = 0;
+    int bitDepth = 16;
+    uint32_t blockSize = kFlacDefaultBlockSize;
+    FlacContainer container = FlacContainer::Native;
+    FlacLevelProfile levelProfile{};
+    bool useAvx2 = false;
+    uint8_t sampleRateCode = 0;
+    uint16_t sampleRateExtra = 0;
+    uint8_t sampleSizeCode = 0;
+
+    LpcWindowBank regularWindows;
+    FrameScratch scratch;
+    Md5Context md5;
+    std::unique_ptr<PcmMd5Writer> md5Writer;
+
+    std::vector<int32_t> pendingPcm;
+    uint64_t frameNumber = 0;
+    uint64_t totalFrames = 0;
+    uint32_t minBlockSize = 0xFFFFu;
+    uint32_t maxBlockSize = 0;
+    uint32_t minFrameSize = 0xFFFFFFu;
+    uint32_t maxFrameSize = 0;
+    std::array<uint8_t, 34> finalStreamInfo{};
+
+    audio_io::ogg::OggStreamMuxer oggMuxer{0x464C4143u}; // "FLAC"
+
+    void encodeOneBlock(const int32_t* interleaved, uint32_t blockFrames,
+                        bool isEos, std::vector<uint8_t>& outBytes) {
+        md5Writer->appendBatch(interleaved, static_cast<size_t>(blockFrames) * static_cast<size_t>(channels));
+
+        const LpcWindowBank localWindows = (blockFrames == blockSize)
+            ? LpcWindowBank{}
+            : makeLpcWindowBank(blockFrames, levelProfile.windowCount);
+        const LpcWindowBank& lpcWindows = (blockFrames == blockSize)
+            ? regularWindows : localWindows;
+
+        for (int ch = 0; ch < channels; ++ch) {
+            scratch.channelSamples[static_cast<size_t>(ch)].resize(blockFrames);
+        }
+        if (channels == 2) {
+            int64_t* c0 = scratch.channelSamples[0].data();
+            int64_t* c1 = scratch.channelSamples[1].data();
+            for (uint32_t i = 0; i < blockFrames; ++i) {
+                c0[i] = interleaved[i * 2];
+                c1[i] = interleaved[i * 2 + 1];
+            }
+        } else if (channels == 1) {
+            int64_t* c0 = scratch.channelSamples[0].data();
+            for (uint32_t i = 0; i < blockFrames; ++i) {
+                c0[i] = interleaved[i];
+            }
+        } else {
+            for (uint32_t i = 0; i < blockFrames; ++i) {
+                for (int ch = 0; ch < channels; ++ch) {
+                    scratch.channelSamples[static_cast<size_t>(ch)][i] =
+                        interleaved[static_cast<size_t>(i) * static_cast<size_t>(channels) + static_cast<size_t>(ch)];
+                }
+            }
+        }
+
+        const unsigned uBitDepth = static_cast<unsigned>(bitDepth);
+        uint8_t channelAssignment = static_cast<uint8_t>(channels - 1);
+        std::array<const std::vector<int64_t>*, 2> stereoOutBufs{};
+        std::array<const SubframePlan*, 2> stereoOutPlans{};
+
+        if (channels == 2) {
+            scratch.side.resize(blockFrames);
+            scratch.mid.resize(blockFrames);
+            const int64_t* leftPtr = scratch.channelSamples[0].data();
+            const int64_t* rightPtr = scratch.channelSamples[1].data();
+            int64_t* sidePtr = scratch.side.data();
+            int64_t* midPtr = scratch.mid.data();
+            for (uint32_t i = 0; i < blockFrames; ++i) {
+                const int64_t l = leftPtr[i];
+                const int64_t r = rightPtr[i];
+                sidePtr[i] = l - r;
+                midPtr[i] = (l + r) >> 1;
+            }
+            std::array<unsigned, 4> slotFixedOrders{};
+            const uint64_t estL = estimateFixedOrdersFast(leftPtr, blockFrames, uBitDepth, slotFixedOrders[0]);
+            const uint64_t estR = estimateFixedOrdersFast(rightPtr, blockFrames, uBitDepth, slotFixedOrders[1]);
+            const uint64_t estM = estimateFixedOrdersFast(midPtr, blockFrames, uBitDepth, slotFixedOrders[2]);
+            const uint64_t estS = estimateFixedOrdersFast(sidePtr, blockFrames, uBitDepth + 1, slotFixedOrders[3]);
+            const std::array<uint64_t, 4> estimatedBits{
+                estL + estR, estL + estS, estS + estR, estM + estS
+            };
+            constexpr std::array<std::pair<unsigned, unsigned>, 4> pairSlots{{
+                {0, 1}, {0, 3}, {3, 1}, {2, 3}
+            }};
+            constexpr std::array<uint8_t, 4> assignments{1, 8, 9, 10};
+            const std::array<const std::vector<int64_t>*, 4> slotBufs{
+                &scratch.channelSamples[0], &scratch.channelSamples[1],
+                &scratch.mid, &scratch.side
+            };
+            const std::array<unsigned, 4> slotDepths{
+                uBitDepth, uBitDepth, uBitDepth, uBitDepth + 1
+            };
+
+            std::array<unsigned, 4> order{0, 1, 2, 3};
+            std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) {
+                return estimatedBits[a] < estimatedBits[b];
+            });
+            scratch.stereoReady.fill(false);
+            auto ensureSlot = [&](unsigned slot) -> const SubframePlan& {
+                if (!scratch.stereoReady[slot]) {
+                    planSubframe(*slotBufs[slot], slotDepths[slot], lpcWindows,
+                                 levelProfile, useAvx2, scratch,
+                                 scratch.stereoPlans[slot],
+                                 static_cast<int>(slotFixedOrders[slot]));
+                    scratch.stereoReady[slot] = true;
+                }
+                return scratch.stereoPlans[slot];
+            };
+
+            unsigned evalCount = 1;
+            if (levelProfile.stereoMaxPairs > 1) {
+                const uint64_t tolerance = std::max<uint64_t>(
+                    128, estimatedBits[order[0]] / levelProfile.stereoTolDivisor);
+                for (unsigned idx = 1; idx < levelProfile.stereoMaxPairs; ++idx) {
+                    if (estimatedBits[order[idx]] <= estimatedBits[order[0]] + tolerance) {
+                        evalCount = idx + 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            uint64_t bestPairBits = std::numeric_limits<uint64_t>::max();
+            unsigned bestCand = order[0];
+            for (unsigned idx = 0; idx < evalCount; ++idx) {
+                const unsigned cand = order[idx];
+                const auto [s0, s1] = pairSlots[cand];
+                const uint64_t bits = ensureSlot(s0).totalBits + ensureSlot(s1).totalBits;
+                if (bits < bestPairBits) {
+                    bestPairBits = bits;
+                    bestCand = cand;
+                }
+            }
+            channelAssignment = assignments[bestCand];
+            const auto [w0, w1] = pairSlots[bestCand];
+            stereoOutBufs[0] = slotBufs[w0];
+            stereoOutBufs[1] = slotBufs[w1];
+            stereoOutPlans[0] = &scratch.stereoPlans[w0];
+            stereoOutPlans[1] = &scratch.stereoPlans[w1];
+        } else {
+            for (int ch = 0; ch < channels; ++ch) {
+                planSubframe(scratch.channelSamples[static_cast<size_t>(ch)], uBitDepth,
+                             lpcWindows, levelProfile, useAvx2, scratch,
+                             scratch.multiPlans[static_cast<size_t>(ch)]);
+            }
+        }
+
+        std::vector<uint8_t> frameBuf;
+        frameBuf.reserve(static_cast<size_t>(blockFrames) * static_cast<size_t>(channels) * 2 + 64);
+        frameBuf.push_back(0xFF);
+        frameBuf.push_back(0xF8);
+        frameBuf.push_back(static_cast<uint8_t>((7u << 4) | sampleRateCode));
+        frameBuf.push_back(static_cast<uint8_t>((channelAssignment << 4) | (sampleSizeCode << 1)));
+        appendUtf8Integer(frameBuf, frameNumber);
+        appendBe16(frameBuf, static_cast<uint16_t>(blockFrames - 1));
+        if (sampleRateCode == 12) {
+            frameBuf.push_back(static_cast<uint8_t>(sampleRateExtra));
+        } else if (sampleRateCode == 13 || sampleRateCode == 14) {
+            appendBe16(frameBuf, sampleRateExtra);
+        }
+        frameBuf.push_back(crc8(frameBuf.data(), frameBuf.size()));
+
+        scratch.writer.clear();
+        if (channels == 2) {
+            writeSubframePlan(scratch.writer, *stereoOutBufs[0], *stereoOutPlans[0]);
+            writeSubframePlan(scratch.writer, *stereoOutBufs[1], *stereoOutPlans[1]);
+        } else {
+            for (int ch = 0; ch < channels; ++ch) {
+                writeSubframePlan(scratch.writer,
+                                  scratch.channelSamples[static_cast<size_t>(ch)],
+                                  scratch.multiPlans[static_cast<size_t>(ch)]);
+            }
+        }
+        scratch.writer.align();
+        const auto& encodedSubframes = scratch.writer.bytes();
+        frameBuf.insert(frameBuf.end(), encodedSubframes.begin(), encodedSubframes.end());
+        appendBe16(frameBuf, crc16(frameBuf.data(), frameBuf.size()));
+
+        const uint32_t fsz = static_cast<uint32_t>(frameBuf.size());
+        minFrameSize = std::min(minFrameSize, fsz);
+        maxFrameSize = std::max(maxFrameSize, fsz);
+        minBlockSize = std::min(minBlockSize, blockFrames);
+        maxBlockSize = std::max(maxBlockSize, blockFrames);
+        ++frameNumber;
+        totalFrames += blockFrames;
+
+        if (container == FlacContainer::Ogg) {
+            (void)oggMuxer.writePacket(frameBuf, totalFrames, false, isEos, outBytes);
+        } else {
+            outBytes.insert(outBytes.end(), frameBuf.begin(), frameBuf.end());
+        }
+    }
+
+    std::array<uint8_t, 34> buildStreamInfoPayload(
+        uint32_t minBs, uint32_t maxBs, uint32_t minFs, uint32_t maxFs,
+        uint64_t totalSampleCount, const std::array<uint8_t, 16>& digest) const noexcept {
+        std::array<uint8_t, 34> si{};
+        si[0] = static_cast<uint8_t>(minBs >> 8);
+        si[1] = static_cast<uint8_t>(minBs);
+        si[2] = static_cast<uint8_t>(maxBs >> 8);
+        si[3] = static_cast<uint8_t>(maxBs);
+        si[4] = static_cast<uint8_t>(minFs >> 16);
+        si[5] = static_cast<uint8_t>(minFs >> 8);
+        si[6] = static_cast<uint8_t>(minFs);
+        si[7] = static_cast<uint8_t>(maxFs >> 16);
+        si[8] = static_cast<uint8_t>(maxFs >> 8);
+        si[9] = static_cast<uint8_t>(maxFs);
+        const uint64_t fields =
+            (static_cast<uint64_t>(sampleRate) << 44) |
+            (static_cast<uint64_t>(channels - 1) << 41) |
+            (static_cast<uint64_t>(bitDepth - 1) << 36) |
+            (totalSampleCount & 0xFFFFFFFFFull);
+        for (int i = 0; i < 8; ++i) {
+            si[10 + static_cast<size_t>(i)] = static_cast<uint8_t>(fields >> (56 - i * 8));
+        }
+        std::memcpy(si.data() + 18, digest.data(), 16);
+        return si;
+    }
+};
+
+FlacStreamEncoder::FlacStreamEncoder() : impl_(std::make_unique<Impl>()) {}
+FlacStreamEncoder::~FlacStreamEncoder() = default;
+FlacStreamEncoder::FlacStreamEncoder(FlacStreamEncoder&&) noexcept = default;
+FlacStreamEncoder& FlacStreamEncoder::operator=(FlacStreamEncoder&&) noexcept = default;
+
+Expected<std::vector<uint8_t>, FlacError> FlacStreamEncoder::open(
+    int sampleRateHz,
+    int channelCount,
+    int bitDepth,
+    const FlacMetadata* metadata,
+    FlacEncodeOptions options) {
+    if (bitDepth < 4 || bitDepth > 32) {
+        return makeUnexpected(error("FLAC bit depth must be between 4 and 32"));
+    }
+    if (channelCount < 1 || channelCount > 8 || sampleRateHz < 1 || sampleRateHz > 0xFFFFF) {
+        return makeUnexpected(error("FLAC requires 1-8 channels and a valid sample rate"));
+    }
+    if (options.blockSize < kFlacMinimumBlockSize || options.blockSize > kFlacMaximumBlockSize) {
+        return makeUnexpected(error("FLAC encoder block size must be between 16 and 65535"));
+    }
+    if (options.compressionLevel < kFlacMinCompressionLevel ||
+        options.compressionLevel > kFlacMaxCompressionLevel) {
+        return makeUnexpected(error("FLAC compression level must be between 0 and 8"));
+    }
+
+    reset();
+    impl_->sampleRate = sampleRateHz;
+    impl_->channels = channelCount;
+    impl_->bitDepth = bitDepth;
+    impl_->blockSize = options.blockSize;
+    impl_->container = options.container;
+    impl_->levelProfile = profileForLevel(options.compressionLevel);
+    impl_->useAvx2 = simd::hasAvx2Fma();
+
+    impl_->sampleRateCode = 0;
+    impl_->sampleRateExtra = 0;
+    if (sampleRateHz == 88200) impl_->sampleRateCode = 1;
+    else if (sampleRateHz == 176400) impl_->sampleRateCode = 2;
+    else if (sampleRateHz == 192000) impl_->sampleRateCode = 3;
+    else if (sampleRateHz == 8000) impl_->sampleRateCode = 4;
+    else if (sampleRateHz == 16000) impl_->sampleRateCode = 5;
+    else if (sampleRateHz == 22050) impl_->sampleRateCode = 6;
+    else if (sampleRateHz == 24000) impl_->sampleRateCode = 7;
+    else if (sampleRateHz == 32000) impl_->sampleRateCode = 8;
+    else if (sampleRateHz == 44100) impl_->sampleRateCode = 9;
+    else if (sampleRateHz == 48000) impl_->sampleRateCode = 10;
+    else if (sampleRateHz == 96000) impl_->sampleRateCode = 11;
+    else if (sampleRateHz % 1000 == 0 && sampleRateHz / 1000 <= 255) {
+        impl_->sampleRateCode = 12;
+        impl_->sampleRateExtra = static_cast<uint16_t>(sampleRateHz / 1000);
+    } else if (sampleRateHz <= 65535) {
+        impl_->sampleRateCode = 13;
+        impl_->sampleRateExtra = static_cast<uint16_t>(sampleRateHz);
+    } else if (sampleRateHz % 10 == 0 && sampleRateHz / 10 <= 65535) {
+        impl_->sampleRateCode = 14;
+        impl_->sampleRateExtra = static_cast<uint16_t>(sampleRateHz / 10);
+    }
+
+    impl_->sampleSizeCode = bitDepth == 8 ? 1
+        : bitDepth == 12 ? 2
+        : bitDepth == 16 ? 4
+        : bitDepth == 20 ? 5
+        : bitDepth == 24 ? 6
+        : 0;
+
+    impl_->regularWindows = makeLpcWindowBank(impl_->blockSize, impl_->levelProfile.windowCount);
+    impl_->scratch.writer.reserveBytes(static_cast<size_t>(impl_->blockSize) * static_cast<size_t>(channelCount) * 4 + 64);
+    impl_->md5 = Md5Context{};
+    impl_->md5Writer = std::make_unique<PcmMd5Writer>(impl_->md5, static_cast<unsigned>(bitDepth));
+    impl_->pendingPcm.clear();
+    impl_->pendingPcm.reserve(static_cast<size_t>(impl_->blockSize) * static_cast<size_t>(channelCount) * 2);
+    impl_->frameNumber = 0;
+    impl_->totalFrames = 0;
+    impl_->minBlockSize = 0xFFFFu;
+    impl_->maxBlockSize = 0;
+    impl_->minFrameSize = 0xFFFFFFu;
+    impl_->maxFrameSize = 0;
+    impl_->open = true;
+
+    std::vector<uint8_t> comments;
+    bool hasComments = false;
+    std::vector<uint8_t> picture;
+    bool hasPicture = false;
+    if (metadata) {
+        auto cr = makeVorbisComments(*metadata);
+        if (!cr) return makeUnexpected(cr.error());
+        comments = std::move(*cr);
+        hasComments = !metadata->title.empty() || !metadata->artist.empty() ||
+                      !metadata->album.empty() || !metadata->genre.empty() ||
+                      !metadata->comment.empty() || !metadata->lyrics.empty() ||
+                      metadata->year > 0 || metadata->trackNumber > 0 ||
+                      !metadata->additionalComments.empty();
+        if (!metadata->coverArtData.empty()) {
+            auto pr = makePictureBlock(*metadata);
+            if (!pr) return makeUnexpected(pr.error());
+            picture = std::move(*pr);
+            hasPicture = true;
+        }
+    }
+
+    const std::array<uint8_t, 16> zeroMd5{};
+    const auto placeholderSi = impl_->buildStreamInfoPayload(
+        impl_->blockSize, impl_->blockSize, 0, 0, 0, zeroMd5);
+    impl_->finalStreamInfo = placeholderSi;
+
+    std::vector<uint8_t> headerBytes;
+    if (impl_->container == FlacContainer::Ogg) {
+        impl_->oggMuxer.beginStream(0x464C4143u);
+        // Ogg-FLAC requires at least one metadata header packet (Vorbis comment) after BOS.
+        if (!hasComments) {
+            FlacMetadata defaultMeta;
+            auto cr = makeVorbisComments(defaultMeta);
+            if (!cr) return makeUnexpected(cr.error());
+            comments = std::move(*cr);
+            hasComments = true;
+        }
+        const uint16_t extraPackets = static_cast<uint16_t>(1 + (hasPicture ? 1 : 0));
+        std::vector<uint8_t> bosPkt;
+        bosPkt.push_back(0x7Fu);
+        bosPkt.insert(bosPkt.end(), {'F', 'L', 'A', 'C', 0x01, 0x00});
+        appendBe16(bosPkt, extraPackets);
+        bosPkt.insert(bosPkt.end(), {'f', 'L', 'a', 'C'});
+        bosPkt.push_back(0x00u); // not last
+        appendBe24(bosPkt, 34);
+        bosPkt.insert(bosPkt.end(), placeholderSi.begin(), placeholderSi.end());
+        (void)impl_->oggMuxer.writePacket(bosPkt, 0, true, false, headerBytes);
+
+        std::vector<uint8_t> commentPkt;
+        commentPkt.push_back(static_cast<uint8_t>(4u | (hasPicture ? 0x00u : 0x80u)));
+        appendBe24(commentPkt, static_cast<uint32_t>(comments.size()));
+        commentPkt.insert(commentPkt.end(), comments.begin(), comments.end());
+        (void)impl_->oggMuxer.writePacket(commentPkt, 0, false, false, headerBytes);
+
+        if (hasPicture) {
+            std::vector<uint8_t> picPkt;
+            picPkt.push_back(static_cast<uint8_t>(6u | 0x80u));
+            appendBe24(picPkt, static_cast<uint32_t>(picture.size()));
+            picPkt.insert(picPkt.end(), picture.begin(), picture.end());
+            (void)impl_->oggMuxer.writePacket(picPkt, 0, false, false, headerBytes);
+        }
+    } else {
+        headerBytes.insert(headerBytes.end(), {'f', 'L', 'a', 'C'});
+        const bool hasFollow = hasComments || hasPicture;
+        headerBytes.push_back(static_cast<uint8_t>(hasFollow ? 0x00u : 0x80u));
+        appendBe24(headerBytes, 34);
+        headerBytes.insert(headerBytes.end(), placeholderSi.begin(), placeholderSi.end());
+        if (hasComments) {
+            headerBytes.push_back(static_cast<uint8_t>(4u | (hasPicture ? 0x00u : 0x80u)));
+            appendBe24(headerBytes, static_cast<uint32_t>(comments.size()));
+            headerBytes.insert(headerBytes.end(), comments.begin(), comments.end());
+        }
+        if (hasPicture) {
+            headerBytes.push_back(static_cast<uint8_t>(6u | 0x80u));
+            appendBe24(headerBytes, static_cast<uint32_t>(picture.size()));
+            headerBytes.insert(headerBytes.end(), picture.begin(), picture.end());
+        }
+    }
+    return headerBytes;
+}
+
+Expected<std::vector<uint8_t>, FlacError> FlacStreamEncoder::encodeFloatChunk(
+    const float* interleavedPcm,
+    size_t sampleFrameCount) {
+    if (!impl_->open) {
+        return makeUnexpected(error("FlacStreamEncoder is not open"));
+    }
+    if (sampleFrameCount == 0) return std::vector<uint8_t>{};
+    if (!interleavedPcm) {
+        return makeUnexpected(error("Null PCM pointer passed to FlacStreamEncoder"));
+    }
+
+    const int64_t scale = int64_t{1} << (impl_->bitDepth - 1);
+    const double minVal = static_cast<double>(-scale);
+    const double maxVal = static_cast<double>(scale - 1);
+    const size_t totalSamples = sampleFrameCount * static_cast<size_t>(impl_->channels);
+
+    std::vector<int32_t> quantized(totalSamples);
+    for (size_t i = 0; i < totalSamples; ++i) {
+        const float s = interleavedPcm[i];
+        if (!std::isfinite(s)) {
+            return makeUnexpected(error("FLAC input contains a non-finite sample"));
+        }
+        const double scaled = std::round(static_cast<double>(s) * static_cast<double>(scale));
+        quantized[i] = static_cast<int32_t>(std::clamp(scaled, minVal, maxVal));
+    }
+    return encodePcmChunk(quantized.data(), sampleFrameCount);
+}
+
+Expected<std::vector<uint8_t>, FlacError> FlacStreamEncoder::encodePcmChunk(
+    const int32_t* interleavedPcm,
+    size_t sampleFrameCount) {
+    if (!impl_->open) {
+        return makeUnexpected(error("FlacStreamEncoder is not open"));
+    }
+    if (sampleFrameCount == 0) return std::vector<uint8_t>{};
+    if (!interleavedPcm) {
+        return makeUnexpected(error("Null PCM pointer passed to FlacStreamEncoder"));
+    }
+
+    const size_t ch = static_cast<size_t>(impl_->channels);
+    const size_t blockSamples = static_cast<size_t>(impl_->blockSize) * ch;
+    impl_->pendingPcm.insert(impl_->pendingPcm.end(),
+                             interleavedPcm,
+                             interleavedPcm + sampleFrameCount * ch);
+
+    std::vector<uint8_t> outBytes;
+    size_t offset = 0;
+    while (impl_->pendingPcm.size() - offset >= blockSamples) {
+        impl_->encodeOneBlock(impl_->pendingPcm.data() + offset,
+                              impl_->blockSize, false, outBytes);
+        offset += blockSamples;
+    }
+    if (offset > 0) {
+        impl_->pendingPcm.erase(impl_->pendingPcm.begin(),
+                                impl_->pendingPcm.begin() + static_cast<std::ptrdiff_t>(offset));
+    }
+    return outBytes;
+}
+
+Expected<std::vector<uint8_t>, FlacError> FlacStreamEncoder::finish() {
+    if (!impl_->open) {
+        return makeUnexpected(error("FlacStreamEncoder is not open"));
+    }
+
+    std::vector<uint8_t> outBytes;
+    const size_t ch = static_cast<size_t>(impl_->channels);
+    const uint32_t remFrames = static_cast<uint32_t>(impl_->pendingPcm.size() / ch);
+    if (remFrames > 0) {
+        // FLAC allows any final block size >= 16; if remFrames < 16 and totalFrames == 0,
+        // pad with silence to 16 so the stream remains spec-valid, otherwise emit exact remFrames
+        // (FLAC spec permits a trailing last frame with blocksize < 16).
+        if (remFrames < 16 && impl_->totalFrames == 0) {
+            impl_->pendingPcm.resize(16 * ch, 0);
+            impl_->encodeOneBlock(impl_->pendingPcm.data(), 16, true, outBytes);
+        } else {
+            impl_->encodeOneBlock(impl_->pendingPcm.data(), remFrames, true, outBytes);
+        }
+        impl_->pendingPcm.clear();
+    } else if (impl_->container == FlacContainer::Ogg) {
+        // Emit empty EOS page to close Ogg logical bitstream cleanly.
+        (void)impl_->oggMuxer.writePacket({}, impl_->totalFrames, false, true, outBytes);
+    }
+
+    impl_->md5Writer->flush();
+    const auto digest = impl_->md5.finish();
+    const uint32_t finalMinBs = (impl_->minBlockSize <= impl_->maxBlockSize) ? impl_->minBlockSize : impl_->blockSize;
+    const uint32_t finalMaxBs = (impl_->maxBlockSize > 0) ? impl_->maxBlockSize : impl_->blockSize;
+    const uint32_t finalMinFs = (impl_->minFrameSize <= impl_->maxFrameSize) ? impl_->minFrameSize : 0;
+    const uint32_t finalMaxFs = impl_->maxFrameSize;
+    impl_->finalStreamInfo = impl_->buildStreamInfoPayload(
+        finalMinBs, finalMaxBs, finalMinFs, finalMaxFs, impl_->totalFrames, digest);
+
+    impl_->open = false;
+    return outBytes;
+}
+
+std::array<uint8_t, 34> FlacStreamEncoder::patchedStreamInfo() const noexcept {
+    return impl_->finalStreamInfo;
+}
+
+uint64_t FlacStreamEncoder::totalSampleFrames() const noexcept {
+    return impl_->totalFrames;
+}
+
+bool FlacStreamEncoder::isOpen() const noexcept {
+    return impl_->open;
+}
+
+void FlacStreamEncoder::reset() {
+    impl_->open = false;
+    impl_->pendingPcm.clear();
+    impl_->totalFrames = 0;
+    impl_->frameNumber = 0;
 }
 
 } // namespace audio_io::flac

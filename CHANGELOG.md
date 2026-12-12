@@ -5,6 +5,49 @@ until a version is formally released.
 
 ## [Unreleased]
 
+## [1.1.0]
+
+### Added
+
+- **Clean-room RFC 3533 Ogg container (`include/audio_io/ogg.h`):** Push-based
+  `OggStreamDemuxer` with CRC-32 validation, spanning packets, capture-pattern
+  resync, multiplexed streams, and chained live radio streams; streaming
+  `OggStreamMuxer`; VorbisComment/OpusTags parser & builder with base64
+  `METADATA_BLOCK_PICTURE`; lossless `rewriteOggMetadata()`.
+- **Clean-room Xiph Vorbis I codec (`include/audio_io/vorbis.h`):**
+  - Full Vorbis I decoder (`VorbisPacketDecoder`, `VorbisCodec`, `AudioStream`
+    streaming & seeking) supporting Floor 0/1, Residue 0/1/2, polar coupling,
+    block sizes 64–8192, and 1–8 channels. Matches FFmpeg/`libvorbis` to
+    `2.78×10⁻⁸ – 3.17×10⁻⁸` RMS (float32 machine epsilon) at `247× RT` (1T).
+  - Clean-room Vorbis I encoder (`VorbisStreamEncoder`, `AudioWriter::encodeVorbis`,
+    `AudioWriteStream`, `audio-io-cli --vorbis-quality`) with dual block sizes
+    (256/2048), transient lookahead, Bark-spaced Floor 1, square-polar stereo
+    coupling, and 7-pass balanced-ternary VQ Residue 1 (`109×–316× RT` 1T,
+    `3.2×10⁻⁸` self-vs-FFmpeg RMS, zero FFmpeg decode warnings).
+- **Live Internet Radio streaming (`include/audio_io/live_stream.h`):**
+  Network-free push/pull `LiveAudioDecoder` & `LiveAudioEncoder` with Shoutcast/
+  Icecast ICY in-band metadata demuxing, Chained-Ogg track-switch events,
+  `FlacCodec::decodeLiveFrames()` for arbitrary mid-stream FLAC/Ogg-FLAC frames,
+  and incremental WAV/MP3/FLAC/Ogg-Vorbis/ADTS pipelines (`357× RT` Ogg-Vorbis RX).
+- **True O(1)-RAM `FlacStreamEncoder`:** Incremental streaming Native & Ogg-FLAC
+  encoding (`128× RT` 1T at level 5) wired into `AudioWriteStream` with patched
+  STREAMINFO (exact total frames, frame-size bounds, and PCM MD5) on `close()`.
+- **ADTS, ISO-BMFF MP4/M4A & Pluggable Codec Backend (`containers.h`, `codec_backend.h`):**
+  Clean-room ADTS framer, MP4/M4A demuxer (AAC/ALAC/Opus/FLAC/MP3 + fragmented
+  MP4), iTunes `ilst` metadata parser, fast-start M4A muxer, thread-safe
+  `CodecBackendRegistry`, and opt-in Windows Media Foundation MFT backend
+  (`AUDIO_IO_ENABLE_WMF`) for AAC/HE-AAC/WMA.
+- **Synced lyrics & conflict-safe metadata editing (`audio_metadata.h`):**
+  `SyncedLyricLine`, ID3v2 binary `SYLT` reader & writer, LRC `[mm:ss.xx]`
+  parser/formatter (`parseLrcLyrics`, `formatLrcLyrics`), and
+  `MetadataWritePolicy` for lyrics-safe `updateMetadataLossless()` across MP3,
+  FLAC, WAV, Ogg-Vorbis, and Ogg-Opus.
+- **Centralized runtime CPU/SIMD feature probe (`src/common/cpu_features.h`)**
+  with ready-to-use ARM32/ARM64 NEON hooks and a 6-document engineering handoff
+  suite under `/ai-docs/`.
+- **4 new CTest suites** (`ogg-container`, `vorbis-codec`, `containers-and-backend`,
+  `live-streaming` — 19 suites total, verified clean under ASan + UBSan).
+
 ### Changed
 
 - FLAC Vorbis comment reading now replaces invalid UTF-8 bytes in vendor and
@@ -12,6 +55,10 @@ until a version is formally released.
   Metadata writes continue to require valid UTF-8.
 - The random audio-reader fuzz runner now recognizes positive Windows NTSTATUS
   crash codes and keeps its temporary corpus when a crash or timeout is found.
+- Decoupled `ContainerFormat` and `CodecId` in `AudioFormat` alongside
+  `FileFormat` for clean container/codec introspection.
+- `.ogg` output in `AudioWriter` / `audio-io-cli` now encodes Ogg-Vorbis while
+  `.oga` encodes Ogg-FLAC.
 
 ## [1.0.0]
 

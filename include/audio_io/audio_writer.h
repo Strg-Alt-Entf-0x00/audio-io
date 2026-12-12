@@ -8,6 +8,7 @@
 #include "audio_metadata.h"
 #include "audio_reader.h"
 #include "flac.h"
+#include "vorbis.h"
 #include "expected.h"
 #include "export.h"
 #include <vector>
@@ -17,9 +18,16 @@
 namespace audio_io {
 
 // Rewrites container metadata while copying encoded audio frames unchanged.
+// Supports MP3 (ID3v2), native FLAC, WAV (RIFF INFO), and Ogg-Vorbis / Ogg-Opus.
 AUDIO_IO_API Expected<bool, AudioError> updateMetadataLossless(
     const std::filesystem::path& filePath,
     const AudioMetadata& metadata);
+
+// Policy-controlled lossless metadata rewrite (supports lyrics conflict protection).
+AUDIO_IO_API Expected<bool, AudioError> updateMetadataLossless(
+    const std::filesystem::path& filePath,
+    const AudioMetadata& metadata,
+    const MetadataWritePolicy& policy);
 
 enum class Mp3RateMode : uint8_t {
     ConstantBitrate = 0,
@@ -156,13 +164,30 @@ public:
         flac::FlacEncodeOptions options = {}
     );
 
+    // VORBIS ENCODING
+    // Encode normalized float PCM into an Ogg-Vorbis stream.
+    Expected<std::vector<uint8_t>, AudioError> encodeVorbis(
+        const float* pcmSamples,
+        int64_t sampleFrameCount,
+        int sampleRateHz,
+        int channelCount,
+        const vorbis::VorbisEncodeOptions& options = vorbis::VorbisEncodeOptions{},
+        const AudioMetadata* metadata = nullptr
+    );
+
+    Expected<std::vector<uint8_t>, AudioError> encodeVorbis(
+        const AudioData& audioData,
+        const vorbis::VorbisEncodeOptions& options = vorbis::VorbisEncodeOptions{},
+        const AudioMetadata* metadata = nullptr
+    );
+
     // FILE WRITING
     // Write audio data to file. Format is determined by the file extension:
-    // WAV, MP3, FLAC (.flac), or Ogg-FLAC (.oga/.ogg).
+    // WAV (.wav/.wave), MP3 (.mp3), FLAC (.flac), Ogg-FLAC (.oga), or Ogg-Vorbis (.ogg).
     // quality: MP3 bitrate; WAV depth (16/24-bit PCM or 32-bit float); FLAC
-    // integer depth (4-32 bits). The overload without quality chooses a
-    // format-appropriate default (MP3: 192 kbit/s for MPEG-1, 128 kbit/s
-    // for MPEG-2/2.5).
+    // integer depth (4-32 bits); Vorbis quality (0..10 mapped to 0.0..1.0 or bitrate >= 32 kbps).
+    // The overload without quality chooses a format-appropriate default
+    // (MP3: 192 kbit/s for MPEG-1, 128 kbit/s for MPEG-2/2.5; Vorbis: q=0.5).
     Expected<bool, AudioError> writeFile(
         const std::filesystem::path& filePath,
         const AudioData& audioData,
@@ -277,11 +302,12 @@ public:
     AudioWriteStream& operator=(AudioWriteStream&&) noexcept;
     
     // Open a new cross-platform streaming session
-    // format: Wave, Mp3, or Flac
+    // format: Wave, Mp3, Flac, or OggVorbis
     // bitDepth_or_bitrate:
     //   - For WAV: 16, 24, or 32 (IEEE float)
     //   - For MP3: Target bitrate in kbps (e.g. 128, 192, 256, 320)
     //   - For FLAC: Bit depth 4-32 (e.g. 16 or 24)
+    //   - For OggVorbis: Target bitrate in kbps (>= 32) or quality 0..10
     // Non-empty metadata is not supported by AudioWriteStream; use writeFile().
     Expected<bool, AudioError> open(
         const std::filesystem::path& filePath,

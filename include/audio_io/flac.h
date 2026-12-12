@@ -2,9 +2,11 @@
 
 #include "audio_io/expected.h"
 #include "audio_io/export.h"
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -137,9 +139,60 @@ public:
     Expected<FlacMetadata, FlacError> readMetadata(
         std::span<const uint8_t> flacBytes) const;
 
+    // Decode one or more standalone FLAC audio frames given a 42-byte "fLaC"+STREAMINFO
+    // prefix, allowing arbitrary starting frame/sample numbers (for mid-stream live
+    // radio tuning, Ogg-FLAC packet streaming, and seek recovery).
+    Expected<FlacAudio, FlacError> decodeLiveFrames(
+        std::span<const uint8_t> streamInfoPrefix,
+        std::span<const uint8_t> frameBytes) const;
+
     Expected<bool, FlacError> writeFile(
         const std::filesystem::path& filePath,
         const std::vector<uint8_t>& bytes) const;
+};
+
+// True O(1)-RAM incremental streaming FLAC encoder (Native FLAC and Ogg-FLAC).
+// Encodes and emits FLAC frames immediately as PCM chunks arrive, tracks running
+// PCM MD5 & frame size bounds, and produces the exact 34-byte STREAMINFO payload
+// on finish() for seekable file headers (write at byte offset 8 in Native FLAC).
+class AUDIO_IO_API FlacStreamEncoder {
+public:
+    FlacStreamEncoder();
+    ~FlacStreamEncoder();
+
+    FlacStreamEncoder(const FlacStreamEncoder&) = delete;
+    FlacStreamEncoder& operator=(const FlacStreamEncoder&) = delete;
+    FlacStreamEncoder(FlacStreamEncoder&&) noexcept;
+    FlacStreamEncoder& operator=(FlacStreamEncoder&&) noexcept;
+
+    Expected<std::vector<uint8_t>, FlacError> open(
+        int sampleRateHz,
+        int channelCount,
+        int bitDepth = 16,
+        const FlacMetadata* metadata = nullptr,
+        FlacEncodeOptions options = {});
+
+    Expected<std::vector<uint8_t>, FlacError> encodeFloatChunk(
+        const float* interleavedPcm,
+        size_t sampleFrameCount);
+
+    Expected<std::vector<uint8_t>, FlacError> encodePcmChunk(
+        const int32_t* interleavedPcm,
+        size_t sampleFrameCount);
+
+    Expected<std::vector<uint8_t>, FlacError> finish();
+
+    // Finalized 34-byte STREAMINFO payload (valid after finish()).
+    // In Native FLAC files, write these 34 bytes at file offset 8 to patch
+    // exact totalSampleFrames, min/max frame size, and PCM MD5.
+    std::array<uint8_t, 34> patchedStreamInfo() const noexcept;
+    uint64_t totalSampleFrames() const noexcept;
+    bool isOpen() const noexcept;
+    void reset();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace audio_io::flac

@@ -370,6 +370,58 @@ std::optional<AudioMetadata> Id3v2Reader::readFromMemory(const uint8_t* data, si
                     textStart += terminatorSize;
                     metadata.lyrics = decodeText(frameData + textStart,
                         frameHeader.size - static_cast<uint32_t>(textStart), encoding);
+                    if (metadata.syncedLyrics.empty()) {
+                        auto parsedLrc = parseLrcLyrics(metadata.lyrics);
+                        if (!parsedLrc.empty()) {
+                            metadata.syncedLyrics = std::move(parsedLrc);
+                        }
+                    }
+                }
+            }
+        } else if (frameId == "SYLT" && frameHeader.size >= 6) {
+            const uint8_t encByte = frameData[0];
+            const uint8_t tsFormat = frameData[4]; // 1 = MPEG frames, 2 = milliseconds
+            if (encByte <= 3 && tsFormat == 2) {
+                const auto encoding = static_cast<TextEncoding>(encByte);
+                const size_t terminatorSize = (encoding == TextEncoding::UTF16_BOM ||
+                    encoding == TextEncoding::UTF16_BE) ? 2 : 1;
+                size_t pos = 6; // encoding(1) + lang(3) + tsFormat(1) + contentType(1)
+                // Skip null-terminated content descriptor
+                while (pos + terminatorSize <= frameHeader.size) {
+                    const bool term = terminatorSize == 1
+                        ? frameData[pos] == 0
+                        : (frameData[pos] == 0 && frameData[pos + 1] == 0);
+                    pos += terminatorSize;
+                    if (term) break;
+                }
+                std::vector<SyncedLyricLine> lines;
+                while (pos + terminatorSize + 4 <= frameHeader.size) {
+                    const size_t textBegin = pos;
+                    bool foundTerm = false;
+                    while (pos + terminatorSize <= frameHeader.size) {
+                        const bool term = terminatorSize == 1
+                            ? frameData[pos] == 0
+                            : (frameData[pos] == 0 && frameData[pos + 1] == 0);
+                        if (term) {
+                            foundTerm = true;
+                            break;
+                        }
+                        pos += terminatorSize;
+                    }
+                    if (!foundTerm || pos + terminatorSize + 4 > frameHeader.size) break;
+                    std::string lineText = decodeText(
+                        frameData + textBegin, pos - textBegin, encoding);
+                    pos += terminatorSize;
+                    const uint32_t tsMs =
+                        (static_cast<uint32_t>(frameData[pos]) << 24) |
+                        (static_cast<uint32_t>(frameData[pos + 1]) << 16) |
+                        (static_cast<uint32_t>(frameData[pos + 2]) << 8) |
+                        static_cast<uint32_t>(frameData[pos + 3]);
+                    pos += 4;
+                    lines.push_back(SyncedLyricLine{tsMs, std::move(lineText)});
+                }
+                if (!lines.empty()) {
+                    metadata.syncedLyrics = std::move(lines);
                 }
             }
         } else if (frameId == "TLEN") {

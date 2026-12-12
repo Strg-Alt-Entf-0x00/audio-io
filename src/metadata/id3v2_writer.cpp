@@ -250,6 +250,28 @@ Expected<std::vector<uint8_t>, std::string> Id3v2Writer::prependTag(
         frames.insert(frames.end(), encoded->begin(), encoded->end());
     }
 
+    if (!metadata.syncedLyrics.empty()) {
+        std::vector<uint8_t> syltPayload;
+        // encoding(1=UTF16 BOM), lang("und"), tsFormat(2=ms), contentType(1=lyrics), empty UTF16LE descriptor
+        syltPayload.insert(syltPayload.end(), {1, 'u', 'n', 'd', 2, 1, 0xFF, 0xFE, 0x00, 0x00});
+        for (const auto& line : metadata.syncedLyrics) {
+            auto encoded = encodeUtf8AsUtf16Le(line.text);
+            if (!encoded) return makeUnexpected(encoded.error());
+            syltPayload.insert(syltPayload.end(), encoded->begin(), encoded->end());
+            syltPayload.push_back(0x00);
+            syltPayload.push_back(0x00);
+            writeUint32BE(syltPayload, line.timestampMs);
+        }
+        if (!accountFrame(syltPayload.size(), 10)) {
+            return makeUnexpected(std::string("ID3v2 tag exceeds the supported size"));
+        }
+        frames.insert(frames.end(), {'S','Y','L','T'});
+        writeUint32BE(frames, static_cast<uint32_t>(syltPayload.size()));
+        frames.push_back(0x00);
+        frames.push_back(0x00);
+        frames.insert(frames.end(), syltPayload.begin(), syltPayload.end());
+    }
+
     if (metadata.year > 0) {
         if (!appendTextFrame("TYER", std::to_string(metadata.year))) {
             return makeUnexpected(encodingError);

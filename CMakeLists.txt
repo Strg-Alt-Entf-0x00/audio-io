@@ -2,7 +2,7 @@
 # Project Metadata
 # ============================================================================
 cmake_minimum_required(VERSION 3.21)
-project(audio-io VERSION 1.0.0 LANGUAGES C CXX)
+project(audio-io VERSION 1.1.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CheckCCompilerFlag)
@@ -35,9 +35,9 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
 else()
     message(STATUS "Compiler:       ${CMAKE_CXX_COMPILER_ID}")
 endif()
-message(STATUS "Codecs:         WAV, MP3, FLAC/Ogg-FLAC (decode + encode)")
-message(STATUS "Features:       Resampling (Kaiser-Sinc), Channel Mix")
-message(STATUS "Metadata:       ID3v2 (MP3), RIFF INFO (WAV), Vorbis comments/PICTURE (FLAC)")
+message(STATUS "Codecs:         WAV/RF64, MP3, FLAC/Ogg-FLAC, Ogg-Vorbis (decode + encode), M4A/ADTS/Opus containers")
+message(STATUS "Features:       Live Radio Streaming, ICY Demux, Resampling (Kaiser-Sinc), Channel Mix")
+message(STATUS "Metadata:       ID3v2 (incl. SYLT), RIFF INFO/BWF, Vorbis comments/PICTURE, iTunes MP4")
 message(STATUS "========================================")
 message(STATUS "")
 
@@ -76,19 +76,38 @@ endif()
 # ============================================================================
 # Library Target and Sources
 # ============================================================================
-add_library(audio-io SHARED
+option(AUDIO_IO_BUILD_SHARED "Build audio-io as a shared library (OFF = static)" ON)
+option(AUDIO_IO_ENABLE_WMF "Enable optional Windows Media Foundation backend (AAC/HE-AAC/WMA)" OFF)
+
+if(AUDIO_IO_BUILD_SHARED)
+    set(AUDIO_IO_LIB_TYPE SHARED)
+else()
+    set(AUDIO_IO_LIB_TYPE STATIC)
+endif()
+
+add_library(audio-io ${AUDIO_IO_LIB_TYPE}
     # Public API
     include/audio_io/audio_format.h
     include/audio_io/audio_reader.h
     include/audio_io/audio_writer.h
     include/audio_io/audio_metadata.h
     include/audio_io/flac.h
+    include/audio_io/ogg.h
+    include/audio_io/vorbis.h
+    include/audio_io/containers.h
+    include/audio_io/codec_backend.h
+    include/audio_io/live_stream.h
     include/audio_io/audio_stream.h
     include/audio_io/expected.h
     include/audio_io/export.h
     src/audio_reader.cpp
     src/audio_writer.cpp
     src/audio_stream.cpp
+    src/live_stream.cpp
+
+    # Runtime CPU/SIMD dispatch
+    src/common/cpu_features.h
+    src/common/cpu_features.cpp
     
     # Platform-independent I/O
     src/io/file_reader.h
@@ -104,7 +123,7 @@ add_library(audio-io SHARED
     src/resampler/sinc_resampler.h
     src/resampler/sinc_resampler.cpp
     
-    # Metadata (readers + writers)
+    # Metadata (readers + writers + lyrics utilities)
     src/metadata/id3v2_reader.h
     src/metadata/id3v2_reader.cpp
     src/metadata/id3v2_writer.h
@@ -115,6 +134,12 @@ add_library(audio-io SHARED
     src/metadata/riff_info_writer.cpp
     src/metadata/flac_metadata_adapter.h
     src/metadata/flac_metadata_adapter.cpp
+    src/metadata/lyrics_utils.cpp
+
+    # Containers (Ogg, ADTS, ISO-BMFF MP4/M4A, ICY)
+    src/container/ogg_container.cpp
+    src/container/adts_framer.cpp
+    src/container/mp4_container.cpp
     
     # WAV decoder
     src/wave/wave_decoder.h
@@ -122,11 +147,20 @@ add_library(audio-io SHARED
 
     # FLAC codec
     src/flac/flac_codec.cpp
+
+    # Vorbis I codec (decode + encode)
+    src/vorbis/vorbis_mdct.h
+    src/vorbis/vorbis_decoder.cpp
+    src/vorbis/vorbis_encoder.cpp
     
     # MP3 codec (encode + decode)
     src/mp3/mpeg_layer3_codec.h
     src/mp3/mpeg_layer3_codec.cpp
     src/mp3/mpeg_layer3_unity.c
+
+    # Optional pluggable codec backend registry
+    src/backend/codec_backend_registry.cpp
+    src/backend/wmf_backend.cpp
 )
 
 option(AUDIO_IO_ENABLE_AVX2 "Build isolated AVX2/FMA kernels when supported" ON)
@@ -223,6 +257,11 @@ target_compile_features(audio-io PUBLIC cxx_std_20)
 # Platform-specific libraries
 if(WIN32)
     target_link_libraries(audio-io PRIVATE kernel32)  # CreateFileW, ReadFile, etc.
+    if(AUDIO_IO_ENABLE_WMF)
+        target_compile_definitions(audio-io PRIVATE AUDIO_IO_ENABLE_WMF=1)
+        target_link_libraries(audio-io PRIVATE mfplat mfuuid wmcodecdspuuid ole32)
+        message(STATUS "Windows Media Foundation backend: ENABLED")
+    endif()
 else()
     # Linux/macOS: Use pthread for threading if needed
     find_package(Threads)
@@ -235,16 +274,17 @@ endif()
 # ============================================================================
 # Target Configuration
 # ============================================================================
-target_compile_definitions(audio-io
-    PRIVATE
-        AUDIO_IO_BUILDING_DLL
-)
+if(AUDIO_IO_BUILD_SHARED)
+    target_compile_definitions(audio-io PRIVATE AUDIO_IO_BUILDING_DLL)
+else()
+    target_compile_definitions(audio-io PUBLIC AUDIO_IO_STATIC)
+endif()
 
 # ============================================================================
 # Runtime DLL Handling
 # ============================================================================
 function(audio_io_copy_runtime_dll target)
-    if(WIN32)
+    if(WIN32 AND AUDIO_IO_BUILD_SHARED)
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND ${CMAKE_COMMAND}
                 "-DAUDIO_IO_SOURCE=$<TARGET_FILE:audio-io>"
@@ -356,7 +396,7 @@ if(PROJECT_IS_TOP_LEVEL)
     set(CPACK_PACKAGE_NAME "audio-io")
     set(CPACK_PACKAGE_VENDOR "Strg-Alt-Entf-0x00")
     set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
-    set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "C++20 WAV, MP3, and FLAC audio I/O library")
+    set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "C++20 WAV/RF64, MP3, FLAC, Ogg-Vorbis, and Live Streaming audio I/O library")
     set(CPACK_PACKAGE_CONTACT "Strg-Alt-Entf-0x00")
     set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
     set(CPACK_COMPONENTS_ALL Runtime Development Documentation Tools)

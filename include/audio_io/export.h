@@ -16,7 +16,9 @@
 #endif
 
 // Export/Import macros
-#ifdef AUDIO_IO_PLATFORM_WINDOWS
+#if defined(AUDIO_IO_STATIC)
+    #define AUDIO_IO_API
+#elif defined(AUDIO_IO_PLATFORM_WINDOWS)
     #ifdef AUDIO_IO_BUILDING_DLL
         // Building the DLL - export symbols
         #define AUDIO_IO_API __declspec(dllexport)
@@ -25,9 +27,11 @@
         #define AUDIO_IO_API __declspec(dllimport)
     #endif
 #else
-    // Linux/macOS/Unix: No special export needed for static library
-    // If building shared library in the future, use: __attribute__((visibility("default")))
-    #define AUDIO_IO_API
+    #if defined(__GNUC__) || defined(__clang__)
+        #define AUDIO_IO_API __attribute__((visibility("default")))
+    #else
+        #define AUDIO_IO_API
+    #endif
 #endif
 
 // Disable warning about DLL interface for STL types (Windows only)

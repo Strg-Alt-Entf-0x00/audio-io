@@ -19,7 +19,7 @@ namespace audio_io {
 // Error information for audio operations
 struct AUDIO_IO_API AudioError {
     std::string message;
-    int systemErrorCode;  // Windows GetLastError() or 0
+    int systemErrorCode = 0;  // Windows GetLastError() or errno or 0
 };
 
 // Audio data container - samples interleaved (L,R,L,R,... for stereo)
