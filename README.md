@@ -11,8 +11,9 @@ platforms.
 
 ## Project status
 
-Version `1.1.0` is release-ready. All **19 CTest suites** pass with zero
-warnings under `-Wall -Wextra -Wpedantic -Werror` (both AVX2+FMA and portable
+Version `1.1.0` is release-ready. All **19 non-corpus CTest suites** pass; the
+corpus-dependent integration test skips unless a corpus is configured. Builds
+have zero warnings under `-Wall -Wextra -Wpedantic -Werror` (both AVX2+FMA and portable
 non-AVX2 builds) and **zero errors or memory leaks under ASan + UBSan**. The
 FLAC decoder passes **100% of the IETF RFC 9639 official conformance testbench**
 (`64/64` subset streams with full CRC-8/CRC-16/MD5 verification and `11/11`
