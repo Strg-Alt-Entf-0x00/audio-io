@@ -830,3 +830,4 @@ are permitted under the license. Commercial use is not permitted. A separate
 license from the rights holder is required for commercial use. For commercial
 licensing inquiries, contact the
 [project owner](https://github.com/Strg-Alt-Entf-0x00).
+See [Third-Party Notices](THIRD_PARTY_NOTICES.md) for dependency scope.
