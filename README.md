@@ -38,6 +38,13 @@ surround), and 20-track adversarial killer-sample corpora.
 
 ## Benchmarks
 
+**Historical measurement metadata:** The retained records identify Linux
+x86_64, 4 vCPUs with AVX2+FMA, GCC 12.2.0, FFmpeg 4.4.2, and libmp3lame 3.100.
+The exact run date and time, CPU model, RAM, Linux distribution/kernel, and
+background CPU load were not preserved. These CPU-only results are historical
+reference measurements, not controlled current benchmarks; GPU and VRAM are
+not applicable.
+
 All benchmarks below were measured on Linux x86_64 (4 vCPUs with AVX2+FMA,
 GCC 12.2.0 `-O3`, compared against **FFmpeg 4.4.2** and **libmp3lame 3.100**)
 using a 13-track real-world lossless stereo corpus totaling **195.0 seconds** of
