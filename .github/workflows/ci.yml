@@ -1,0 +1,49 @@
+name: CMake CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 2
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, test, install, and package
+        shell: pwsh
+        run: .\build.ps1
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >-
+          cmake -S . -B .builds/linux
+          -DCMAKE_BUILD_TYPE=Release
+          -DAUDIO_IO_BUILD_SHARED=ON
+          -DAUDIO_IO_BUILD_TESTS=ON
+          -DAUDIO_IO_BUILD_TOOLS=ON
+          -DAUDIO_IO_BUILD_EXAMPLES=ON
+      - name: Build
+        run: cmake --build .builds/linux --parallel
+      - name: Test
+        run: ctest --test-dir .builds/linux --output-on-failure
+      - name: Validate installed package
+        run: >-
+          cmake -DAUDIO_IO_SOURCE_DIR="${{ github.workspace }}"
+          -DAUDIO_IO_BUILD_DIR="${{ github.workspace }}/.builds/linux"
+          -DAUDIO_IO_CONFIG=Release
+          -P tests/package_consumer/validate.cmake
+      - name: Install and package
+        run: |
+          cmake --install .builds/linux --prefix .dist/install
+          cpack --config .builds/linux/CPackConfig.cmake \
+            -C Release -B .dist/packages

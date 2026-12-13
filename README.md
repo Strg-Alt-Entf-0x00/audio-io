@@ -298,34 +298,39 @@ dispatch, magic-byte container detection, and unified cross-platform
 
 ### Windows
 
-The supplied script configures and builds with Visual Studio:
+The PowerShell build script builds the library, runs the test suite, validates
+the installed CMake package with an independent consumer, installs the SDK,
+and creates a versioned ZIP package. Generated files and timestamped logs are
+kept separate from source files.
 
-```bat
-build.bat
-build.bat debug
-build.bat clean
+```powershell
+.\build.ps1
+.\build.ps1 -Configuration Debug
 ```
 
-The default configuration is `Release`. Build output is written to a log file.
+The default configuration is `Release`. Use `-Generator` to select an
+alternative CMake generator. A custom audio corpus can be supplied through the
+`AUDIO_IO_CORPUS_DIR` environment variable before running the script.
 
-To configure and build manually:
-
-```bat
-cmake -S . -B build -A x64 ^
-  -DAUDIO_IO_BUILD_TESTS=ON ^
-  -DAUDIO_IO_BUILD_TOOLS=ON
-cmake --build build --config Release
-```
-
-### Linux
+### Linux and macOS
 
 ```sh
-cmake -S . -B build \
+BUILD_DIR="${TMPDIR:-/tmp}/audio-io-build"
+cmake -S . -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
   -DAUDIO_IO_BUILD_TESTS=ON \
-  -DAUDIO_IO_BUILD_TOOLS=ON
-cmake --build build
-cmake --install build --prefix /usr/local
+  -DAUDIO_IO_BUILD_TOOLS=ON \
+  -DAUDIO_IO_BUILD_EXAMPLES=ON
+cmake --build "$BUILD_DIR" --parallel
+ctest --test-dir "$BUILD_DIR" --output-on-failure
+cmake -DAUDIO_IO_SOURCE_DIR="$PWD" \
+  -DAUDIO_IO_BUILD_DIR="$BUILD_DIR" \
+  -DAUDIO_IO_CONFIG=Release \
+  -P tests/package_consumer/validate.cmake
+cmake --install "$BUILD_DIR" \
+  --prefix "${TMPDIR:-/tmp}/audio-io-install"
+cpack --config "$BUILD_DIR/CPackConfig.cmake" \
+  -C Release -B "${TMPDIR:-/tmp}/audio-io-packages"
 ```
 
 ## CMake integration
@@ -356,8 +361,8 @@ target_link_libraries(app PRIVATE audio-io::audio-io)
 | Option | Default for a top-level build | Description |
 |---|---:|---|
 | `AUDIO_IO_BUILD_SHARED` | `ON` | Build `audio-io` as a shared library (`OFF` = static) |
-| `AUDIO_IO_BUILD_TESTS` | `ON` | Build test executables (19 CTest targets) |
-| `AUDIO_IO_BUILD_TOOLS` | `ON` | Build the converter and developer tools |
+| `AUDIO_IO_BUILD_TESTS` | `ON` | Build 19 deterministic CTest targets plus the optional corpus integration test |
+| `AUDIO_IO_BUILD_TOOLS` | `ON` | Build the command-line converter and diagnostic tools |
 | `AUDIO_IO_BUILD_EXAMPLES` | `ON` | Build the example programs |
 | `AUDIO_IO_ENABLE_AVX2` | `ON` | Build isolated AVX2/FMA kernels when supported; turn off for fallback validation |
 | `AUDIO_IO_ENABLE_WMF` | `OFF` | Enable optional Windows Media Foundation MFT backend (AAC/HE-AAC/WMA on Windows) |
@@ -740,12 +745,13 @@ src/
 ├── vorbis/           # Clean-room Vorbis I decoder, encoder & fast MDCT
 └── mp3/
 
-tests/                # 19 CTest suites (WAV, MP3, FLAC, Ogg, Vorbis, Containers, Live, Resampler)
+tests/                # 19 deterministic suites plus optional corpus integration
 tools/                # audio-io-cli, codec_benchmark, resampler_inspector, mp3 probes
+tools-py/             # Source-table generators and provenance inventory
 examples/             # read_audio_file, stream_and_resample
 cmake/                # CMake package config and Windows DLL copy helper
 
-build.bat
+build.ps1
 CMakeLists.txt
 CHANGELOG.md
 LICENSE
@@ -772,81 +778,40 @@ other platforms, or for format-related errors, it is typically `0`.
 ## Tests
 
 The CMake test configuration includes WAV, MP3, FLAC, streaming, resampling,
-and integration test programs.
-
-```sh
-ctest --test-dir build --output-on-failure
-```
-
-With a multi-configuration generator such as Visual Studio, specify the
-configuration:
-
-```bat
-ctest --test-dir build -C Release --output-on-failure
-```
+and integration test programs. The Windows build script runs CTest as part of
+the standard workflow; on Linux or macOS, use the test command shown in the
+build instructions above.
 
 The tests validate implementation behavior but do not guarantee complete
 MPEG or FLAC interoperability with every encoder, container, and tag
 combination.
 
-To validate the installed CMake package with an independent consumer, first
-configure and build audio-io, then run this from the repository root:
-
-```sh
-cmake -DAUDIO_IO_SOURCE_DIR=. -DAUDIO_IO_BUILD_DIR=build \
-  -DAUDIO_IO_CONFIG=Release -P tests/package_consumer/validate.cmake
-```
-
-The script installs the selected configuration, configures and builds the
-consumer with the generator and compiler recorded in the build cache, then
-runs it. Validation artifacts are kept under
-`build/package-consumer-validation/`.
+The installed CMake package is checked with an independent consumer by the
+Windows build script. On Linux or macOS, the validation command is included in
+the build instructions above.
 
 The corpus integration test decodes supported audio files recursively. CMake
 uses `AUDIO_IO_CORPUS_DIR` when configured with `-D` or present in the
-environment; otherwise it automatically selects `.data/outputs`, then
-`.data/input_pcm`, when either directory exists. A selected directory must
-contain at least one supported audio file, and any decode failure fails the
-test. If no corpus is available, CTest marks this test as skipped. For CI or a
-custom local corpus, configure with
-`-DAUDIO_IO_CORPUS_DIR=<path>`; relative paths are resolved from the repository
-root. The other tests use synthetic data and do not require a corpus.
-
-For additional black-box malformed-file coverage, build `audio-io-cli` and run:
-
-```sh
-python tools-py/fuzz_audio_reader.py \
-  --cli build/tools/Release/audio-io-cli.exe --iterations 2000
-```
-
-This is deterministic seeded random-input testing, not
-coverage-guided fuzzing. A clean run removes its temporary files; a crash or
-timeout preserves the generated corpus path printed in the report. Windows
-exception status codes are treated as crashes.
+environment. A selected directory must contain at least one supported audio
+file, and any decode failure fails the test. If no corpus is configured or
+automatically available, CTest marks this test as skipped. Set
+`AUDIO_IO_CORPUS_DIR` before configuring to use a custom corpus. The other
+tests use synthetic data and do not require a corpus.
 
 ## Installation and packages
 
-A local installation contains the public SDK layout:
+- The installed CLI is `bin/audio-io-cli` (`audio-io-cli.exe` on Windows).
+- Public headers are installed under `include/audio_io/`.
+- CMake package files are installed under `lib/cmake/audio-io/`.
 
-```text
-install/
-├── bin/
-│   └── audio-io.dll
-├── lib/
-│   ├── audio-io.lib
-│   └── cmake/audio-io/
-└── include/audio_io/
-```
+On Windows, `bin/audio-io.dll` is the runtime library and `lib/audio-io.lib` is
+the linker import library; both are required. On Linux and macOS, the runtime
+library is installed under `lib/` with the platform's shared-library extension.
 
-On Windows, `audio-io.dll` is the runtime library and `audio-io.lib` is the
-linker import library; both are required. On Linux, the corresponding runtime
-library is installed under `lib/`.
-
-The Windows build script also creates a ZIP package under `package/`. It
-contains the runtime library, CLI converter, import library, public headers,
-CMake package files, and documentation. The CLI converter is installed in
-`bin/` beside the DLL. Tests, diagnostic tools, and examples are not included
-in the SDK package.
+The Windows build workflow also creates a versioned ZIP package containing the
+runtime library, CLI converter, import library, public headers, CMake package
+files, and documentation. Tests, diagnostic tools, and examples are not
+included in the SDK package.
 
 ## License
 

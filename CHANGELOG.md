@@ -5,6 +5,13 @@ until a version is formally released.
 
 ## [Unreleased]
 
+### Changed
+
+- Standardize the Windows build, test, installation, and ZIP packaging
+  workflow; add automated Windows and Linux validation.
+- Keep generated outputs separate from source files and retain build logs with
+  timestamped CPU-profile names.
+
 ## [1.1.0]
 
 ### Added
