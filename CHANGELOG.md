@@ -12,6 +12,14 @@ until a version is formally released.
 - Keep generated outputs separate from source files and retain build logs with
   timestamped CPU-profile names.
 
+### Added
+
+- Added the `AudioTranscoder` API for single-file and ordered batch conversion
+  to WAV, MP3, FLAC, Ogg-FLAC, and Ogg-Vorbis. Automatic mode prefers streaming
+  and falls back to bounded buffering; requests support resampling, progress,
+  cooperative cancellation, metadata warnings, and explicit existing-output
+  policies.
+
 ## [1.1.0]
 
 ### Added
