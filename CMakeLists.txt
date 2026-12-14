@@ -234,6 +234,27 @@ else()
     endif()
 endif()
 
+option(AUDIO_IO_ENABLE_NEON "Build ARM64 AdvSIMD+FMA (NEON) kernels when supported" ON)
+set(AUDIO_IO_NEON_ENABLED OFF)
+if(AUDIO_IO_ENABLE_NEON AND
+   (CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|AARCH64|aarch64)$" OR
+    CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64"))
+    set(AUDIO_IO_NEON_ENABLED ON)
+    target_sources(audio-io PRIVATE
+        src/resampler/sinc_resampler_neon.cpp
+        src/mp3/simd/mpeg_layer3_simd_neon.c
+        src/flac/flac_simd_neon.cpp
+    )
+    target_compile_definitions(audio-io PRIVATE AUDIO_IO_HAS_NEON=1)
+    message(STATUS "Resampler, MP3 & FLAC NEON kernels: enabled (ARM64 AdvSIMD+FMA)")
+else()
+    if(AUDIO_IO_ENABLE_NEON)
+        message(STATUS "ARM64 NEON kernels: not applicable for ${CMAKE_SYSTEM_PROCESSOR}")
+    else()
+        message(STATUS "ARM64 NEON kernels: disabled; runtime dispatch uses portable fallback")
+    endif()
+endif()
+
 # ============================================================================
 # Platform-Specific Sources and Dependencies
 # ============================================================================
