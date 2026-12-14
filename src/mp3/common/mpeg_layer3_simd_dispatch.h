@@ -21,7 +21,8 @@
 typedef enum {
     MPEG_LAYER3_SIMD_SCALAR  = 0,  /* always correct, no intrinsics   */
     MPEG_LAYER3_SIMD_SSE2    = 1,  /* baseline x86-64                 */
-    MPEG_LAYER3_SIMD_AVX2_FMA= 2,  /* fast path                       */
+    MPEG_LAYER3_SIMD_AVX2_FMA= 2,  /* fast path (x86)                 */
+    MPEG_LAYER3_SIMD_NEON    = 3,  /* ARM64 AdvSIMD + FMA             */
 } mpeg_layer3_simd_level;
 
 /* ------------------------------------------------------------------ */
@@ -36,6 +37,14 @@ typedef enum {
 typedef void (*mpeg_layer3_filterbank_fn)(
     const float *restrict in,
     float       *restrict out);
+
+typedef void (*mpeg_layer3_analysis_filter_18_fn)(
+    const float *restrict pcm_buf,
+    int                   pcm_read_pos,
+    int                   pcm_count,
+    float       *restrict history,
+    int         *restrict history_offset,
+    float       *restrict out_subband);
 
 typedef void (*mpeg_layer3_synthesis_head_fn)(
     const float *restrict in,
@@ -141,6 +150,7 @@ typedef float (*mpeg_layer3_band_sq_err_fn)(
 typedef struct {
     mpeg_layer3_simd_level level;
     mpeg_layer3_filterbank_fn analysis_filterbank;
+    mpeg_layer3_analysis_filter_18_fn analysis_filter_18;
     mpeg_layer3_filterbank_fn synthesis_filterbank;
     mpeg_layer3_synthesis_head_fn synthesis_head;
     mpeg_layer3_synthesis_window_fn synthesis_window;
@@ -208,6 +218,10 @@ static inline uint64_t mpeg_layer3_read_xcr0(void) {
 
 /* Returns the highest supported SIMD level on the current CPU. */
 static inline mpeg_layer3_simd_level mpeg_layer3_detect_simd(void) {
+#if !defined(MPEG_LAYER3_TEST_FORCE_PORTABLE_DISPATCH) && \
+    (defined(__aarch64__) || defined(_M_ARM64)) && defined(AUDIO_IO_HAS_NEON)
+    return MPEG_LAYER3_SIMD_NEON;
+#else
     int regs[4] = {0};
 
     mpeg_layer3_cpuid(0, regs);
@@ -234,6 +248,7 @@ static inline mpeg_layer3_simd_level mpeg_layer3_detect_simd(void) {
     int has_avx2 = (regs[1] >> 5) & 1;
     if (has_avx2 && has_fma) return MPEG_LAYER3_SIMD_AVX2_FMA;
     return MPEG_LAYER3_SIMD_SSE2;
+#endif
 }
 
 /*
@@ -243,10 +258,12 @@ static inline mpeg_layer3_simd_level mpeg_layer3_detect_simd(void) {
 #include "../simd/mpeg_layer3_simd_scalar.h"
 #include "../simd/mpeg_layer3_simd_sse2.h"
 #include "../simd/mpeg_layer3_simd_avx2_fma.h"
+#include "../simd/mpeg_layer3_simd_neon.h"
 
 /* ------------------------------------------------------------------ */
 /* Populate the dispatch table based on cpu caps or manual override.  */
-/* simd_override: -1 = auto, 0 = scalar, 1 = SSE2, 2 = AVX2+FMA      */
+/* simd_override: -1 = auto, 0 = scalar, 1 = SSE2, 2 = AVX2+FMA,      */
+/*                3 = NEON                                            */
 /* ------------------------------------------------------------------ */
 
 static inline void mpeg_layer3_simd_table_init(
@@ -258,6 +275,8 @@ static inline void mpeg_layer3_simd_table_init(
     else
         level = (mpeg_layer3_simd_level)simd_override;
 
+    if (level == MPEG_LAYER3_SIMD_NEON && !MPEG_LAYER3_HAS_NEON)
+        level = MPEG_LAYER3_SIMD_SCALAR;
     if (level == MPEG_LAYER3_SIMD_AVX2_FMA &&
         !MPEG_LAYER3_HAS_AVX2_FMA)
         level = MPEG_LAYER3_SIMD_SSE2;
@@ -267,8 +286,28 @@ static inline void mpeg_layer3_simd_table_init(
     t->level = level;
 
     switch (level) {
+        case MPEG_LAYER3_SIMD_NEON:
+#if MPEG_LAYER3_HAS_NEON
+            t->analysis_filterbank        = mpeg_layer3_neon_analysis_filterbank;
+            t->analysis_filter_18         = mpeg_layer3_neon_analysis_filter_18;
+            t->synthesis_filterbank       = mpeg_layer3_scalar_synthesis_filterbank;
+            t->synthesis_head             = mpeg_layer3_neon_synthesis_head;
+            t->synthesis_window           = mpeg_layer3_neon_synthesis_window;
+            t->synthesis_filter_18        = mpeg_layer3_neon_synthesis_filter_18;
+            t->synthesis_filter_18_stereo = mpeg_layer3_neon_synthesis_filter_18_stereo;
+            t->imdct36                    = mpeg_layer3_neon_imdct36;
+            t->imdct12                    = mpeg_layer3_scalar_imdct12;
+            t->pow34                      = mpeg_layer3_neon_pow34;
+            t->quantization_error         = mpeg_layer3_neon_quantization_error;
+            t->mdct36_forward_32          = mpeg_layer3_neon_mdct36_forward_32;
+            t->quantize_flat_abs          = mpeg_layer3_neon_quantize_flat_abs;
+            t->quantize_sf_long_abs       = mpeg_layer3_neon_quantize_sf_long_abs;
+            t->band_sq_err                = mpeg_layer3_neon_band_sq_err;
+            break;
+#endif
         case MPEG_LAYER3_SIMD_AVX2_FMA:
             t->analysis_filterbank  = mpeg_layer3_avx2_analysis_filterbank;
+            t->analysis_filter_18   = NULL;
             t->synthesis_filterbank = mpeg_layer3_scalar_synthesis_filterbank;
             t->synthesis_head       = mpeg_layer3_avx2_synthesis_head;
             t->synthesis_window     = mpeg_layer3_avx2_synthesis_window;
@@ -294,6 +333,7 @@ static inline void mpeg_layer3_simd_table_init(
             break;
         case MPEG_LAYER3_SIMD_SSE2:
             t->analysis_filterbank  = mpeg_layer3_sse2_analysis_filterbank;
+            t->analysis_filter_18   = NULL;
             t->synthesis_filterbank = mpeg_layer3_scalar_synthesis_filterbank;
             t->synthesis_head       = mpeg_layer3_sse2_synthesis_head;
             t->synthesis_window     = mpeg_layer3_sse2_synthesis_window;
@@ -310,6 +350,7 @@ static inline void mpeg_layer3_simd_table_init(
             break;
         default:
             t->analysis_filterbank  = mpeg_layer3_scalar_analysis_filterbank;
+            t->analysis_filter_18   = NULL;
             t->synthesis_filterbank = mpeg_layer3_scalar_synthesis_filterbank;
             t->synthesis_head       = mpeg_layer3_scalar_synthesis_head;
             t->synthesis_window     = mpeg_layer3_scalar_synthesis_window;

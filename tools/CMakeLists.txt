@@ -40,6 +40,21 @@ target_include_directories(audio-io-mp3-decoder-wav-probe PRIVATE
     ${CMAKE_SOURCE_DIR}/src/mp3/include
 )
 
+if(AUDIO_IO_NEON_ENABLED)
+    target_sources(audio-io-mp3-decoder-probe PRIVATE
+        ../src/mp3/simd/mpeg_layer3_simd_neon.c
+    )
+    target_compile_definitions(audio-io-mp3-decoder-probe PRIVATE
+        AUDIO_IO_HAS_NEON=1
+    )
+    target_sources(audio-io-mp3-decoder-wav-probe PRIVATE
+        ../src/mp3/simd/mpeg_layer3_simd_neon.c
+    )
+    target_compile_definitions(audio-io-mp3-decoder-wav-probe PRIVATE
+        AUDIO_IO_HAS_NEON=1
+    )
+endif()
+
 if(UNIX)
     target_link_libraries(audio-io-mp3-decoder-probe PRIVATE m)
     target_link_libraries(audio-io-mp3-decoder-wav-probe PRIVATE m)

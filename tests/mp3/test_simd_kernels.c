@@ -1,6 +1,8 @@
 #include <stdio.h>
 
 #include "../../src/mp3/common/mpeg_layer3_simd_dispatch.h"
+#include "../../src/mp3/common/mpeg_layer3_scalefactor_bands.h"
+#include "../../src/mp3/encoder/mpeg_layer3_mdct_forward.h"
 #include "../../src/mp3/include/mpeg_layer3.h"
 
 #include <math.h>
@@ -70,6 +72,141 @@ static int check_quantization_error_kernel(
     return 1;
 }
 
+static int check_extended_kernels(const mpeg_layer3_simd_table *table) {
+    uint32_t rng = 0x13572468u;
+
+    if (table->analysis_filter_18 != NULL) {
+        float pcm[4096];
+        for (size_t i = 0; i < 4096; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            pcm[i] = ((float)((rng >> 8) & 0xffffu) / 32768.0f - 1.0f) * 0.8f;
+        }
+        float hist_ref[512], hist_act[512];
+        for (size_t i = 0; i < 512; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            float v = ((float)((rng >> 8) & 0xffffu) / 32768.0f - 1.0f) * 0.5f;
+            hist_ref[i] = v;
+            hist_act[i] = v;
+        }
+        int off_ref = 128, off_act = 128;
+        float out_ref[18 * 32], out_act[18 * 32];
+        mpeg_layer3_simd_table scalar_tbl;
+        mpeg_layer3_simd_table_init(&scalar_tbl, MPEG_LAYER3_SIMD_SCALAR);
+        mpeg_layer3_analysis_filter_step(
+            pcm, 1152, hist_ref, &off_ref, out_ref, &scalar_tbl, 4096);
+        table->analysis_filter_18(pcm, 1152, 4096, hist_act, &off_act, out_act);
+        if (off_ref != off_act ||
+            !nearly_equal(out_act, out_ref, 18 * 32) ||
+            !nearly_equal(hist_act, hist_ref, 512)) {
+            fprintf(stderr, "analysis_filter_18 mismatch\n");
+            return 0;
+        }
+    }
+
+    if (table->mdct36_forward_32 != NULL) {
+        float subband[18][32];
+        float ov_ref[32][18], ov_act[32][18];
+        float out_ref[576], out_act[576];
+        for (int t = 0; t < 18; ++t) {
+            for (int b = 0; b < 32; ++b) {
+                rng = rng * 1664525u + 1013904223u;
+                subband[t][b] = ((float)((rng >> 8) & 0xffffu) / 32768.0f - 1.0f) * 0.9f;
+                rng = rng * 1664525u + 1013904223u;
+                float ov = ((float)((rng >> 8) & 0xffffu) / 32768.0f - 1.0f) * 0.9f;
+                ov_ref[b][t] = ov;
+                ov_act[b][t] = ov;
+            }
+        }
+        const float *win = mpeg_layer3_window_get(WINDOW_LONG);
+        for (int sb = 0; sb < 32; ++sb) {
+            float in36[36];
+            for (int i = 0; i < 18; ++i) in36[i] = ov_ref[sb][i];
+            for (int i = 0; i < 18; ++i) {
+                in36[18 + i] = subband[i][sb];
+                ov_ref[sb][i] = subband[i][sb];
+            }
+            mpeg_layer3_mdct36_forward_scalar(in36, win, out_ref + sb * 18);
+        }
+        table->mdct36_forward_32(subband, ov_act, win, out_act);
+        if (!nearly_equal(out_act, out_ref, 576) ||
+            !nearly_equal(&ov_act[0][0], &ov_ref[0][0], 32 * 18)) {
+            fprintf(stderr, "mdct36_forward_32 mismatch\n");
+            return 0;
+        }
+    }
+
+    if (table->quantize_flat_abs != NULL &&
+        table->quantize_sf_long_abs != NULL &&
+        table->band_sq_err != NULL) {
+        float xr[576], xr34[576], pow43[8207], istep_lut[512];
+        for (int m = 0; m <= 8206; ++m)
+            pow43[m] = m == 0 ? 0.0f : powf((float)m, 4.0f / 3.0f);
+        for (int k = 0; k < 512; ++k)
+            istep_lut[k] = powf(2.0f, -0.1875f * (float)(k - 256));
+        for (int i = 0; i < 576; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            xr[i] = (float)(rng & 0x3ffu) * 0.01f;
+            xr34[i] = powf(xr[i], 0.75f);
+        }
+        int ix_ref[576], ix_act[576];
+        const float istep = istep_lut[256 - 10];
+        for (int i = 0; i < 544; ++i)
+            ix_ref[i] = (int)(xr34[i] * istep + 0.4054f);
+        table->quantize_flat_abs(xr34, 544, istep, ix_act);
+        for (int i = 0; i < 544; ++i) {
+            if (ix_ref[i] != ix_act[i]) {
+                fprintf(stderr, "quantize_flat_abs mismatch at %d\n", i);
+                return 0;
+            }
+        }
+
+        int sf[22];
+        for (int b = 0; b < 22; ++b) sf[b] = b % 5;
+        int max_ref = 0;
+        for (int sfb = 0; sfb < 22; ++sfb) {
+            int s0 = mpeg_layer3_sfb_long[0][sfb];
+            if (s0 >= 544) break;
+            int s1 = mpeg_layer3_sfb_long[0][sfb + 1];
+            if (s1 > 544) s1 = 544;
+            int sv = (sfb < 21) ? (sf[sfb] + mpeg_layer3_pretab[sfb]) : 0;
+            int idx = -10 - sv * 2 + 256;
+            float is = istep_lut[idx < 0 ? 0 : (idx > 511 ? 511 : idx)];
+            for (int i = s0; i < s1; ++i) {
+                int q = (int)(xr34[i] * is + 0.4054f);
+                if (q > max_ref) max_ref = q;
+                ix_ref[i] = q;
+            }
+        }
+        int max_act = table->quantize_sf_long_abs(
+            xr34, mpeg_layer3_sfb_long[0], sf, mpeg_layer3_pretab,
+            istep_lut, 544, -10, 2, 1, ix_act);
+        if (max_act != max_ref) {
+            fprintf(stderr, "quantize_sf_long_abs max mismatch: %d vs %d\n", max_act, max_ref);
+            return 0;
+        }
+        for (int i = 0; i < 544; ++i) {
+            if (ix_ref[i] != ix_act[i]) {
+                fprintf(stderr, "quantize_sf_long_abs mismatch at %d\n", i);
+                return 0;
+            }
+        }
+
+        float err_ref = 0.0f;
+        const float step = powf(2.0f, 0.25f * -10.0f);
+        for (int i = 0; i < 57; ++i) {
+            float d = xr[i] - step * pow43[ix_ref[i]];
+            err_ref += d * d;
+        }
+        float err_act = table->band_sq_err(xr, ix_ref, pow43, 57, step);
+        if (fabsf(err_act - err_ref) > 1e-4f * (1.0f + err_ref)) {
+            fprintf(stderr, "band_sq_err mismatch: %g vs %g\n", err_act, err_ref);
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
 static int check_kernel_table(mpeg_layer3_simd_level level) {
     mpeg_layer3_simd_table table;
     float filter_input[544];
@@ -111,6 +248,8 @@ static int check_kernel_table(mpeg_layer3_simd_level level) {
     mpeg_layer3_scalar_pow34(power_input, power_expected, 11);
     mpeg_layer3_simd_table_init(&table, (int)level);
     if (!check_quantization_error_kernel(&table))
+        return 0;
+    if (!check_extended_kernels(&table))
         return 0;
 
     table.analysis_filterbank(filter_input, filter_actual);
@@ -496,8 +635,12 @@ static int benchmark_encoder_if_requested(void) {
     if (!benchmark_requested())
         return 1;
 
-    const int has_sse2 = mpeg_layer3_detect_simd() >= MPEG_LAYER3_SIMD_SSE2 &&
+    const mpeg_layer3_simd_level detected = mpeg_layer3_detect_simd();
+    const int has_sse2 = (detected == MPEG_LAYER3_SIMD_SSE2 ||
+                          detected == MPEG_LAYER3_SIMD_AVX2_FMA) &&
                          MPEG_LAYER3_HAS_SSE2;
+    const int has_neon = (detected == MPEG_LAYER3_SIMD_NEON) &&
+                         MPEG_LAYER3_HAS_NEON;
     const int mode_count = has_sse2 ? 3 : 2;
     const int modes[3] = {0, 1, -1};
     size_t output_bytes[3] = {0, 0, 0};
@@ -539,6 +682,9 @@ static int benchmark_encoder_if_requested(void) {
         printf(" auto(level=%d)=%.3fs (%.3fx)",
                (int)selected_build_simd_level(), medians[2],
                medians[0] / medians[2]);
+    } else if (has_neon) {
+        printf(" NEON=%.3fs (%.3fx)", medians[1],
+               medians[0] / medians[1]);
     } else {
         printf(" auto(level=%d)=%.3fs (%.3fx)",
                (int)selected_build_simd_level(), medians[1],
@@ -597,22 +743,29 @@ static int benchmark_analysis_if_requested(
     if (!benchmark_requested())
         return 1;
 
-    if (mpeg_layer3_detect_simd() >= MPEG_LAYER3_SIMD_SSE2 &&
+    const mpeg_layer3_simd_level detected = mpeg_layer3_detect_simd();
+    if ((detected == MPEG_LAYER3_SIMD_SSE2 ||
+         detected == MPEG_LAYER3_SIMD_AVX2_FMA) &&
         MPEG_LAYER3_HAS_SSE2) {
         mpeg_layer3_simd_table sse2_table;
         mpeg_layer3_simd_table_init(&sse2_table, MPEG_LAYER3_SIMD_SSE2);
         benchmark_analysis_pair("SSE2", &sse2_table);
     }
-    if (table->level > MPEG_LAYER3_SIMD_SSE2)
+    if (table->level == MPEG_LAYER3_SIMD_AVX2_FMA)
         benchmark_analysis_pair("AVX2+FMA", table);
-    if (mpeg_layer3_detect_simd() >= MPEG_LAYER3_SIMD_SSE2 &&
+    if (table->level == MPEG_LAYER3_SIMD_NEON)
+        benchmark_analysis_pair("NEON", table);
+    if ((detected == MPEG_LAYER3_SIMD_SSE2 ||
+         detected == MPEG_LAYER3_SIMD_AVX2_FMA) &&
         MPEG_LAYER3_HAS_SSE2) {
         mpeg_layer3_simd_table sse2_table;
         mpeg_layer3_simd_table_init(&sse2_table, MPEG_LAYER3_SIMD_SSE2);
         benchmark_synthesis_head_pair("SSE2", &sse2_table);
     }
-    if (table->level > MPEG_LAYER3_SIMD_SSE2)
+    if (table->level == MPEG_LAYER3_SIMD_AVX2_FMA)
         benchmark_synthesis_head_pair("AVX2+FMA", table);
+    if (table->level == MPEG_LAYER3_SIMD_NEON)
+        benchmark_synthesis_head_pair("NEON", table);
     return 1;
 }
 
@@ -638,17 +791,26 @@ int main(void) {
         fputs("Scalar SIMD table regression.\n", stderr);
         return 1;
     }
-    if (detected >= MPEG_LAYER3_SIMD_SSE2 &&
+    if ((detected == MPEG_LAYER3_SIMD_SSE2 ||
+         detected == MPEG_LAYER3_SIMD_AVX2_FMA) &&
         !check_kernel_table(MPEG_LAYER3_SIMD_SSE2)) {
         fputs("SSE2 SIMD table differs from scalar reference.\n", stderr);
         return 1;
     }
     mpeg_layer3_simd_table avx2_table;
     mpeg_layer3_simd_table_init(&avx2_table, MPEG_LAYER3_SIMD_AVX2_FMA);
-    if (detected >= MPEG_LAYER3_SIMD_AVX2_FMA &&
+    if (detected == MPEG_LAYER3_SIMD_AVX2_FMA &&
         avx2_table.level == MPEG_LAYER3_SIMD_AVX2_FMA &&
         !check_kernel_table(MPEG_LAYER3_SIMD_AVX2_FMA)) {
         fputs("AVX2+FMA SIMD table differs from scalar reference.\n", stderr);
+        return 1;
+    }
+    mpeg_layer3_simd_table neon_table;
+    mpeg_layer3_simd_table_init(&neon_table, MPEG_LAYER3_SIMD_NEON);
+    if (detected == MPEG_LAYER3_SIMD_NEON &&
+        neon_table.level == MPEG_LAYER3_SIMD_NEON &&
+        !check_kernel_table(MPEG_LAYER3_SIMD_NEON)) {
+        fputs("NEON SIMD table differs from scalar reference.\n", stderr);
         return 1;
     }
     if (!check_decoder_simd_output())

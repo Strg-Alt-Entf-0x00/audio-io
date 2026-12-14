@@ -101,6 +101,21 @@ target_include_directories(audio-io-mp3-crc-test PRIVATE
     ../src
     ../src/mp3/include
 )
+if(AUDIO_IO_NEON_ENABLED)
+    foreach(neon_mp3_test IN ITEMS
+        audio-io-mp3-simd-test
+        audio-io-mp3-mixed-test
+        audio-io-mp3-config-test
+        audio-io-mp3-crc-test
+    )
+        target_sources(${neon_mp3_test} PRIVATE
+            ../src/mp3/simd/mpeg_layer3_simd_neon.c
+        )
+        target_compile_definitions(${neon_mp3_test} PRIVATE
+            AUDIO_IO_HAS_NEON=1
+        )
+    endforeach()
+endif()
 add_executable(audio-io-resampler-test
     resampler/test_sinc_resampler.cpp
     ../src/resampler/sinc_resampler.cpp

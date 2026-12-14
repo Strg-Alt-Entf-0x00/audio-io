@@ -48,8 +48,16 @@ static inline void mpeg_layer3_analysis_filter_step(
     float window[512];
     float subband[32];
     int off = history_offset ? *history_offset : 0;
+    if (pcm_count <= 0) {
+        memset(out_subband, 0, 18 * 32 * sizeof(float));
+        return;
+    }
+    if (simd != NULL && simd->analysis_filter_18 != NULL) {
+        simd->analysis_filter_18(
+            pcm_buf, pcm_read_pos, pcm_count, history, history_offset, out_subband);
+        return;
+    }
     memset(out_subband, 0, 18 * 32 * sizeof(float));
-    if (pcm_count <= 0) return;
 
     for (int step = 0; step < 18; ++step) {
         off = (off - 32) & 511;

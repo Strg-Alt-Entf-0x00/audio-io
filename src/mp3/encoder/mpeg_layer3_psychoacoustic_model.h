@@ -22,6 +22,16 @@
 #if defined(_WIN32)
 #include <windows.h>
 #endif
+#if (defined(__ARM_NEON) || defined(_M_ARM64)) && !defined(MPEG_LAYER3_TEST_FORCE_PORTABLE_DISPATCH)
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <arm64_neon.h>
+#else
+#include <arm_neon.h>
+#endif
+#define MPEG_LAYER3_PSY_HAS_NEON 1
+#else
+#define MPEG_LAYER3_PSY_HAS_NEON 0
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -239,6 +249,152 @@ static inline void mpeg_layer3_psy_ensure_init(void)
 /* Fast 1024-point Real FFT power spectrum via 512-point complex FFT  */
 /* ------------------------------------------------------------------ */
 
+#if MPEG_LAYER3_PSY_HAS_NEON
+static inline float32x4_t mpeg_layer3_psy_rev4(float32x4_t v)
+{
+    float32x4_t t = vrev64q_f32(v);
+    return vcombine_f32(vget_high_f32(t), vget_low_f32(t));
+}
+
+static inline void mpeg_layer3_psycho_power_spectrum(
+    const float *pcm_buf,
+    int          pcm_read_pos,
+    float        power[512])
+{
+    const mpeg_layer3_psy_tables *t = &g_mpeg_layer3_psy_tables;
+    float re[512];
+    float im[512];
+
+    const int mask = MPEG_LAYER3_PCM_BUFFER_SAMPLES - 1;
+    int pos = pcm_read_pos & mask;
+    for (int k = 0; k < 288; ++k) {
+        int i0 = k * 2;
+        float x0 = pcm_buf[pos] * t->hann[i0];
+        pos = (pos + 1) & mask;
+        float x1 = pcm_buf[pos] * t->hann[i0 + 1];
+        pos = (pos + 1) & mask;
+        int dst = t->bitrev512[k];
+        re[dst] = x0;
+        im[dst] = x1;
+    }
+    for (int k = 288; k < 512; ++k) {
+        int dst = t->bitrev512[k];
+        re[dst] = 0.0f;
+        im[dst] = 0.0f;
+    }
+
+    /* Fused radix-4 first two stages (half=1 with tw=(1,0), half=2 with tw=(1,0),(0,-1)). */
+    for (int base = 0; base < 512; base += 16) {
+        float32x4x4_t rv = vld4q_f32(re + base);
+        float32x4x4_t mv = vld4q_f32(im + base);
+
+        float32x4_t p0 = vaddq_f32(rv.val[0], rv.val[1]);
+        float32x4_t p1 = vsubq_f32(rv.val[0], rv.val[1]);
+        float32x4_t p2 = vaddq_f32(rv.val[2], rv.val[3]);
+        float32x4_t p3 = vsubq_f32(rv.val[2], rv.val[3]);
+
+        float32x4_t q0 = vaddq_f32(mv.val[0], mv.val[1]);
+        float32x4_t q1 = vsubq_f32(mv.val[0], mv.val[1]);
+        float32x4_t q2 = vaddq_f32(mv.val[2], mv.val[3]);
+        float32x4_t q3 = vsubq_f32(mv.val[2], mv.val[3]);
+
+        float32x4x4_t ro, mo;
+        ro.val[0] = vaddq_f32(p0, p2);
+        ro.val[2] = vsubq_f32(p0, p2);
+        mo.val[0] = vaddq_f32(q0, q2);
+        mo.val[2] = vsubq_f32(q0, q2);
+
+        ro.val[1] = vaddq_f32(p1, q3);
+        ro.val[3] = vsubq_f32(p1, q3);
+        mo.val[1] = vsubq_f32(q1, p3);
+        mo.val[3] = vaddq_f32(q1, p3);
+
+        vst4q_f32(re + base, ro);
+        vst4q_f32(im + base, mo);
+    }
+
+    for (int half = 4; half < 512; half <<= 1) {
+        int step = half << 1;
+        const float *wr_tbl = t->tw_re + half;
+        const float *wi_tbl = t->tw_im + half;
+        for (int start = 0; start < 512; start += step) {
+            for (int k = 0; k < half; k += 4) {
+                int i0 = start + k;
+                int i1 = i0 + half;
+                float32x4_t wr = vld1q_f32(wr_tbl + k);
+                float32x4_t wi = vld1q_f32(wi_tbl + k);
+                float32x4_t r1 = vld1q_f32(re + i1);
+                float32x4_t m1 = vld1q_f32(im + i1);
+                float32x4_t tr = vfmsq_f32(vmulq_f32(wr, r1), wi, m1);
+                float32x4_t ti = vfmaq_f32(vmulq_f32(wr, m1), wi, r1);
+                float32x4_t r0 = vld1q_f32(re + i0);
+                float32x4_t m0 = vld1q_f32(im + i0);
+                vst1q_f32(re + i0, vaddq_f32(r0, tr));
+                vst1q_f32(im + i0, vaddq_f32(m0, ti));
+                vst1q_f32(re + i1, vsubq_f32(r0, tr));
+                vst1q_f32(im + i1, vsubq_f32(m0, ti));
+            }
+        }
+    }
+
+    const float norm = 1.0f / (576.0f * 576.0f);
+    float dc = re[0] + im[0];
+    power[0] = dc * dc * norm;
+    power[256] = (re[256] * re[256] + im[256] * im[256]) * norm;
+
+    const float32x4_t vhalf = vdupq_n_f32(0.5f);
+    const float32x4_t vnorm = vdupq_n_f32(norm);
+    int k = 1;
+    for (; k <= 252; k += 4) {
+        int base_nk = 509 - k;
+        float32x4_t r1 = vld1q_f32(re + k);
+        float32x4_t i1 = vld1q_f32(im + k);
+        float32x4_t r2 = mpeg_layer3_psy_rev4(vld1q_f32(re + base_nk));
+        float32x4_t i2 = mpeg_layer3_psy_rev4(vld1q_f32(im + base_nk));
+
+        float32x4_t er = vmulq_f32(vhalf, vaddq_f32(r1, r2));
+        float32x4_t ei = vmulq_f32(vhalf, vsubq_f32(i1, i2));
+        float32x4_t or_ = vmulq_f32(vhalf, vaddq_f32(i1, i2));
+        float32x4_t oi = vmulq_f32(vhalf, vsubq_f32(r2, r1));
+
+        float32x4_t wr = vld1q_f32(t->unpack_re + k);
+        float32x4_t wi = vld1q_f32(t->unpack_im + k);
+        float32x4_t tr = vfmsq_f32(vmulq_f32(wr, or_), wi, oi);
+        float32x4_t ti = vfmaq_f32(vmulq_f32(wr, oi), wi, or_);
+
+        float32x4_t xkr = vaddq_f32(er, tr);
+        float32x4_t xki = vaddq_f32(ei, ti);
+        float32x4_t xnkr = vsubq_f32(er, tr);
+        float32x4_t xnki = vsubq_f32(ti, ei);
+
+        float32x4_t pk = vmulq_f32(vfmaq_f32(vmulq_f32(xkr, xkr), xki, xki), vnorm);
+        float32x4_t pnk = vmulq_f32(vfmaq_f32(vmulq_f32(xnkr, xnkr), xnki, xnki), vnorm);
+        vst1q_f32(power + k, pk);
+        vst1q_f32(power + base_nk, mpeg_layer3_psy_rev4(pnk));
+    }
+    for (; k < 256; ++k) {
+        int nk = 512 - k;
+        float r1 = re[k],  i1 = im[k];
+        float r2 = re[nk], i2 = im[nk];
+
+        float er = 0.5f * (r1 + r2);
+        float ei = 0.5f * (i1 - i2);
+        float or_ = 0.5f * (i1 + i2);
+        float oi  = 0.5f * (r2 - r1);
+
+        float wr = t->unpack_re[k];
+        float wi = t->unpack_im[k];
+        float tr = wr * or_ - wi * oi;
+        float ti = wr * oi  + wi * or_;
+
+        float xk_r = er + tr, xk_i = ei + ti;
+        float xnk_r = er - tr, xnk_i = ti - ei;
+
+        power[k]       = (xk_r  * xk_r  + xk_i  * xk_i)  * norm;
+        power[512 - k] = (xnk_r * xnk_r + xnk_i * xnk_i) * norm;
+    }
+}
+#else
 static inline void mpeg_layer3_psycho_power_spectrum(
     const float *pcm_buf,
     int          pcm_read_pos,
@@ -315,6 +471,7 @@ static inline void mpeg_layer3_psycho_power_spectrum(
         power[512 - k] = (xnk_r * xnk_r + xnk_i * xnk_i) * norm;
     }
 }
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Compute calibrated masking thresholds xmin[sfb] for one granule    */
@@ -428,7 +585,21 @@ static inline void mpeg_layer3_psychoacoustic_compute_ex(
         int n = b1 - b0;
         float fe = 0.0f;
         float peak = 0.0f;
-        for (int b = b0; b < b1; ++b) {
+        int b = b0;
+#if MPEG_LAYER3_PSY_HAS_NEON
+        if (b1 - b0 >= 4) {
+            float32x4_t v_fe = vdupq_n_f32(0.0f);
+            float32x4_t v_pk = vdupq_n_f32(0.0f);
+            for (; b + 3 < b1; b += 4) {
+                float32x4_t pv = vld1q_f32(power + b);
+                v_fe = vaddq_f32(v_fe, pv);
+                v_pk = vmaxq_f32(v_pk, pv);
+            }
+            fe = vaddvq_f32(v_fe);
+            peak = vmaxvq_f32(v_pk);
+        }
+#endif
+        for (; b < b1; ++b) {
             float p = power[b];
             fe += p;
             if (p > peak) peak = p;
@@ -439,7 +610,18 @@ static inline void mpeg_layer3_psychoacoustic_compute_ex(
         int s0 = sfb_l[sfb];
         int s1 = sfb_l[sfb + 1];
         float me = 0.0f;
-        for (int i = s0; i < s1; ++i)
+        int i = s0;
+#if MPEG_LAYER3_PSY_HAS_NEON
+        if (s1 - s0 >= 4) {
+            float32x4_t v_me = vdupq_n_f32(0.0f);
+            for (; i + 3 < s1; i += 4) {
+                float32x4_t mv = vld1q_f32(mdct_out + i);
+                v_me = vfmaq_f32(v_me, mv, mv);
+            }
+            me = vaddvq_f32(v_me);
+        }
+#endif
+        for (; i < s1; ++i)
             me += mdct_out[i] * mdct_out[i];
         mdct_e[sfb] = me;
         tot_mdct += (double)me;
@@ -452,8 +634,31 @@ static inline void mpeg_layer3_psychoacoustic_compute_ex(
              * (bells, harpsichord, glockenspiel) while staying ~0 on noise. */
             float floor_p = mean * 1e-5f + 1e-22f;
             float sum_log2 = 0.0f;
-            for (int b = b0; b < b1; ++b)
-                sum_log2 += mpeg_layer3_psy_fast_log2f(power[b] + floor_p);
+            int lb = b0;
+#if MPEG_LAYER3_PSY_HAS_NEON
+            {
+                float32x4_t v_floor = vdupq_n_f32(floor_p);
+                uint32x4_t v_mant_mask = vdupq_n_u32(0x007FFFFFu);
+                uint32x4_t v_one_bits  = vdupq_n_u32(0x3F800000u);
+                int32x4_t v_127 = vdupq_n_s32(127);
+                float32x4_t v_c1 = vdupq_n_f32(1.33333337f);
+                float32x4_t v_c2 = vdupq_n_f32(0.33333334f);
+                float32x4_t v_one = vdupq_n_f32(1.0f);
+                float32x4_t v_sum = vdupq_n_f32(0.0f);
+                for (; lb + 3 < b1; lb += 4) {
+                    float32x4_t p = vaddq_f32(vld1q_f32(power + lb), v_floor);
+                    uint32x4_t bits = vreinterpretq_u32_f32(p);
+                    int32x4_t exp_i = vsubq_s32(vreinterpretq_s32_u32(vshrq_n_u32(bits, 23)), v_127);
+                    float32x4_t e = vcvtq_f32_s32(exp_i);
+                    float32x4_t m = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(bits, v_mant_mask), v_one_bits));
+                    float32x4_t d = vsubq_f32(m, v_one);
+                    v_sum = vaddq_f32(v_sum, vfmaq_f32(e, d, vfmsq_f32(v_c1, v_c2, d)));
+                }
+                sum_log2 = vaddvq_f32(v_sum);
+            }
+#endif
+            for (; lb < b1; ++lb)
+                sum_log2 += mpeg_layer3_psy_fast_log2f(power[lb] + floor_p);
             float log2_gm = sum_log2 / (float)n;
             float log2_am = mpeg_layer3_psy_fast_log2f(mean + floor_p);
             float sfm_db = 3.0103f * (log2_gm - log2_am);
