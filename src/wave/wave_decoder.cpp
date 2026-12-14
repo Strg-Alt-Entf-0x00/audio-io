@@ -10,6 +10,12 @@
 #include <stdexcept>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <arm64_neon.h>
+#else
+#include <arm_neon.h>
+#endif
 #endif
 
 namespace audio_io {
@@ -393,6 +399,35 @@ void WaveDecoder::convertInt16ToFloat(const uint8_t* input, float* output, size_
             : static_cast<int32_t>(raw) - 0x10000;
         output[i] = static_cast<float>(sample) * (1.0f / 32768.0f);
     }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    size_t i = 0;
+    const float32x4_t scale = vdupq_n_f32(1.0f / 32768.0f);
+    for (; i + 15 < sampleCount; i += 16) {
+        int16x8_t in0, in1;
+        std::memcpy(&in0, input + i * sizeof(int16_t), sizeof(in0));
+        std::memcpy(&in1, input + (i + 8) * sizeof(int16_t), sizeof(in1));
+        const float32x4_t f0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(in0))), scale);
+        const float32x4_t f1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(in0))), scale);
+        const float32x4_t f2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(in1))), scale);
+        const float32x4_t f3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(in1))), scale);
+        vst1q_f32(output + i + 0, f0);
+        vst1q_f32(output + i + 4, f1);
+        vst1q_f32(output + i + 8, f2);
+        vst1q_f32(output + i + 12, f3);
+    }
+    for (; i + 7 < sampleCount; i += 8) {
+        int16x8_t in16;
+        std::memcpy(&in16, input + i * sizeof(int16_t), sizeof(in16));
+        vst1q_f32(output + i + 0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(in16))), scale));
+        vst1q_f32(output + i + 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(in16))), scale));
+    }
+    for (; i < sampleCount; ++i) {
+        const uint16_t raw = readUint16LE(input + i * sizeof(uint16_t));
+        const int32_t sample = raw < 0x8000u
+            ? static_cast<int32_t>(raw)
+            : static_cast<int32_t>(raw) - 0x10000;
+        output[i] = static_cast<float>(sample) * (1.0f / 32768.0f);
+    }
 #else
     for (size_t i = 0; i < sampleCount; ++i) {
         const uint16_t raw = readUint16LE(input + i * sizeof(uint16_t));
@@ -421,6 +456,24 @@ void WaveDecoder::convertInt24ToFloat(const uint8_t* input, float* output, size_
 
 // 32-bit PCM: signed -2147483648 to 2147483647
 void WaveDecoder::convertInt32ToFloat(const uint8_t* input, float* output, size_t sampleCount) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    size_t i = 0;
+    const float32x4_t scale = vdupq_n_f32(1.0f / 2147483648.0f);
+    for (; i + 7 < sampleCount; i += 8) {
+        int32x4_t in0, in1;
+        std::memcpy(&in0, input + i * sizeof(int32_t), sizeof(in0));
+        std::memcpy(&in1, input + (i + 4) * sizeof(int32_t), sizeof(in1));
+        vst1q_f32(output + i + 0, vmulq_f32(vcvtq_f32_s32(in0), scale));
+        vst1q_f32(output + i + 4, vmulq_f32(vcvtq_f32_s32(in1), scale));
+    }
+    for (; i < sampleCount; ++i) {
+        const uint32_t raw = readUint32LE(input + i * sizeof(uint32_t));
+        const int64_t sample = raw < 0x80000000u
+            ? static_cast<int64_t>(raw)
+            : static_cast<int64_t>(raw) - 0x100000000ll;
+        output[i] = static_cast<float>(sample) / 2147483648.0f;
+    }
+#else
     for (size_t i = 0; i < sampleCount; ++i) {
         const uint32_t raw = readUint32LE(input + i * sizeof(uint32_t));
         const int64_t sample = raw < 0x80000000u
@@ -428,14 +481,21 @@ void WaveDecoder::convertInt32ToFloat(const uint8_t* input, float* output, size_
             : static_cast<int64_t>(raw) - 0x100000000ll;
         output[i] = static_cast<float>(sample) / 2147483648.0f;
     }
+#endif
 }
 
 // 32-bit IEEE float: already float, just copy
 void WaveDecoder::convertFloat32ToFloat(const uint8_t* input, float* output, size_t sampleCount) {
+#if (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(_WIN32)
+    if (sampleCount > 0) {
+        std::memcpy(output, input, sampleCount * sizeof(float));
+    }
+#else
     for (size_t i = 0; i < sampleCount; ++i) {
         const uint32_t raw = readUint32LE(input + i * sizeof(uint32_t));
         std::memcpy(&output[i], &raw, sizeof(raw));
     }
+#endif
 }
 
 // 64-bit IEEE double: convert to float
