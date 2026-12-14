@@ -22,7 +22,16 @@
 #include <utility>
 
 #include "flac/flac_simd_avx2.h"
+#include "flac/flac_simd_neon.h"
 #include "audio_io/ogg.h"
+
+#if defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <arm64_neon.h>
+#else
+#include <arm_neon.h>
+#endif
+#endif
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -82,6 +91,14 @@ bool hasAvx2Fma() noexcept {
 #endif
     }();
     return supported;
+#else
+    return false;
+#endif
+}
+
+bool hasNeon() noexcept {
+#if defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    return true;
 #else
     return false;
 #endif
@@ -435,6 +452,8 @@ public:
         if (bytesPerSample_ == 2) {
 #if defined(AUDIO_IO_HAS_AVX2_FMA)
             const bool useAvx2 = simd::hasAvx2Fma();
+#elif defined(AUDIO_IO_HAS_NEON)
+            const bool useNeon = simd::hasNeon();
 #endif
             while (i < count) {
                 const size_t room = (buffer_.size() - buffered_) >> 1;
@@ -448,6 +467,10 @@ public:
 #if defined(AUDIO_IO_HAS_AVX2_FMA)
                 if (useAvx2 && n >= 16) {
                     simd::packInt32ToLe16Avx2(samples + i, n, dst);
+                } else
+#elif defined(AUDIO_IO_HAS_NEON)
+                if (useNeon && n >= 8) {
+                    simd::packInt32ToLe16Neon(samples + i, n, dst);
                 } else
 #endif
                 {
@@ -2794,6 +2817,8 @@ struct FrameScratch {
     std::vector<double> windowed;
     std::vector<int64_t> residuals;
     std::vector<uint64_t> folded;
+    std::vector<int32_t> residuals32;
+    std::vector<uint32_t> folded32;
     std::array<SubframePlan, 4> stereoPlans;
     std::array<bool, 4> stereoReady{};
     std::array<SubframePlan, 8> multiPlans;
@@ -2801,8 +2826,9 @@ struct FrameScratch {
     BitWriter writer;
 };
 
+template <typename ResT, typename FoldT>
 inline uint64_t evalRicePartitionExact(
-    const uint64_t* __restrict folded, const int64_t* __restrict res,
+    const FoldT* __restrict folded, const ResT* __restrict res,
     size_t start, size_t count, uint64_t sum, uint64_t orAll,
     unsigned maxK, unsigned hdrBits, unsigned escapeParam,
     bool useAvx2,
@@ -2834,13 +2860,50 @@ inline uint64_t evalRicePartitionExact(
         if (kLo + 2 == kHi) {
             uint64_t q0 = 0, q1 = 0, q2 = 0;
             const unsigned s0 = kLo, s1 = kLo + 1, s2 = kLo + 2;
-#if defined(AUDIO_IO_HAS_AVX2_FMA)
-            if (useAvx2 && count >= 8) {
-                simd::evalRiceSums3Avx2(folded + start, count, s0, q0, q1, q2);
-            } else
+#if defined(AUDIO_IO_HAS_NEON)
+            if constexpr (std::is_same_v<FoldT, uint32_t>) {
+                if (useAvx2 && count >= 8) {
+                    simd::evalRiceSums3_32Neon(folded + start, count, s0, q0, q1, q2);
+                } else {
+                    for (size_t i = start; i < start + count; ++i) {
+                        const uint64_t f = folded[i];
+                        q0 += f >> s0;
+                        q1 += f >> s1;
+                        q2 += f >> s2;
+                    }
+                }
+            } else if (useAvx2 && count >= 8) {
+                simd::evalRiceSums3Neon(folded + start, count, s0, q0, q1, q2);
+            } else {
+                for (size_t i = start; i < start + count; ++i) {
+                    const uint64_t f = folded[i];
+                    q0 += f >> s0;
+                    q1 += f >> s1;
+                    q2 += f >> s2;
+                }
+            }
+#elif defined(AUDIO_IO_HAS_AVX2_FMA)
+            if constexpr (std::is_same_v<FoldT, uint64_t>) {
+                if (useAvx2 && count >= 8) {
+                    simd::evalRiceSums3Avx2(folded + start, count, s0, q0, q1, q2);
+                } else {
+                    for (size_t i = start; i < start + count; ++i) {
+                        const uint64_t f = folded[i];
+                        q0 += f >> s0;
+                        q1 += f >> s1;
+                        q2 += f >> s2;
+                    }
+                }
+            } else {
+                for (size_t i = start; i < start + count; ++i) {
+                    const uint64_t f = folded[i];
+                    q0 += f >> s0;
+                    q1 += f >> s1;
+                    q2 += f >> s2;
+                }
+            }
 #else
             (void)useAvx2;
-#endif
             {
                 for (size_t i = start; i < start + count; ++i) {
                     const uint64_t f = folded[i];
@@ -2849,6 +2912,7 @@ inline uint64_t evalRicePartitionExact(
                     q2 += f >> s2;
                 }
             }
+#endif
             const uint64_t c0 = hdrBits + q0 + count * (s0 + 1);
             const uint64_t c1 = hdrBits + q1 + count * (s1 + 1);
             const uint64_t c2 = hdrBits + q2 + count * (s2 + 1);
@@ -2859,7 +2923,7 @@ inline uint64_t evalRicePartitionExact(
             for (unsigned k = kLo; k <= kHi; ++k) {
                 uint64_t q = 0;
                 for (size_t i = start; i < start + count; ++i) {
-                    q += folded[i] >> k;
+                    q += static_cast<uint64_t>(folded[i]) >> k;
                 }
                 const uint64_t c = hdrBits + q + count * (k + 1);
                 if (c < bestCost) {
@@ -2875,7 +2939,7 @@ inline uint64_t evalRicePartitionExact(
     if (!riceOk || (rawBound <= 31 && hdrBits + 5 + count * rawBound < bestCost + count)) {
         unsigned rawWidth = 0;
         for (size_t i = start; i < start + count; ++i) {
-            const unsigned w = signedBitWidth(res[i]);
+            const unsigned w = signedBitWidth(static_cast<int64_t>(res[i]));
             if (w > rawWidth) rawWidth = w;
         }
         if (rawWidth <= 31) {
@@ -2893,15 +2957,16 @@ inline uint64_t evalRicePartitionExact(
     return bestCost;
 }
 
+template <typename ResT, typename FoldT>
 bool chooseRicePlanFast(
-    const int64_t* __restrict res, size_t blockSize, unsigned predictorOrder,
+    const ResT* __restrict res, size_t blockSize, unsigned predictorOrder,
     uint64_t maxAllowedBits, unsigned maxPartOrderCap, unsigned maxExactCands,
     bool useAvx2,
-    std::vector<uint64_t>& foldedBuf,
+    std::vector<FoldT>& foldedBuf,
     RicePlan& outPlan) noexcept {
     const size_t residualCount = blockSize - predictorOrder;
     foldedBuf.resize(residualCount);
-    uint64_t* __restrict folded = foldedBuf.data();
+    FoldT* __restrict folded = foldedBuf.data();
 
     unsigned maxP = std::min<unsigned>(
         std::min<unsigned>(kMaxFastPartitionOrder, maxPartOrderCap),
@@ -2922,12 +2987,21 @@ bool chooseRicePlanFast(
         const size_t cnt = leafBlockSize - (leaf == 0 ? predictorOrder : 0);
         uint64_t sum = 0;
         uint64_t orv = 0;
-#if defined(AUDIO_IO_HAS_AVX2_FMA)
-        if (useAvx2 && cnt >= 8) {
-            simd::foldAndSumResidualsAvx2(res + pos, cnt, folded + pos, sum, orv);
-        } else
-#endif
-        {
+#if defined(AUDIO_IO_HAS_NEON)
+        if constexpr (std::is_same_v<FoldT, uint32_t>) {
+            if (useAvx2 && cnt >= 8) {
+                simd::foldAndSumResiduals32Neon(res + pos, cnt, folded + pos, sum, orv);
+            } else {
+                for (size_t i = 0; i < cnt; ++i) {
+                    const uint32_t f = static_cast<uint32_t>(foldSigned(res[pos + i]));
+                    folded[pos + i] = f;
+                    sum += f;
+                    orv |= f;
+                }
+            }
+        } else if (useAvx2 && cnt >= 8) {
+            simd::foldAndSumResidualsNeon(res + pos, cnt, folded + pos, sum, orv);
+        } else {
             for (size_t i = 0; i < cnt; ++i) {
                 const uint64_t f = foldSigned(res[pos + i]);
                 folded[pos + i] = f;
@@ -2935,6 +3009,36 @@ bool chooseRicePlanFast(
                 orv |= f;
             }
         }
+#elif defined(AUDIO_IO_HAS_AVX2_FMA)
+        if constexpr (std::is_same_v<FoldT, uint64_t>) {
+            if (useAvx2 && cnt >= 8) {
+                simd::foldAndSumResidualsAvx2(res + pos, cnt, folded + pos, sum, orv);
+            } else {
+                for (size_t i = 0; i < cnt; ++i) {
+                    const uint64_t f = foldSigned(res[pos + i]);
+                    folded[pos + i] = f;
+                    sum += f;
+                    orv |= f;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < cnt; ++i) {
+                const FoldT f = static_cast<FoldT>(foldSigned(res[pos + i]));
+                folded[pos + i] = f;
+                sum += f;
+                orv |= f;
+            }
+        }
+#else
+        {
+            for (size_t i = 0; i < cnt; ++i) {
+                const FoldT f = static_cast<FoldT>(foldSigned(res[pos + i]));
+                folded[pos + i] = f;
+                sum += f;
+                orv |= f;
+            }
+        }
+#endif
         leafSum[leaf] = sum;
         leafOr[leaf] = orv;
         pos += cnt;
@@ -3131,9 +3235,52 @@ uint64_t estimateFixedOrdersFast(
     unsigned& bestFixedOrder) noexcept {
     bestFixedOrder = 0;
     if (n == 0) return 8;
-    const int64_t first = samples[0];
+
     bool isConst = true;
     uint64_t orAll = 0;
+    std::array<uint64_t, 5> sumAbs{};
+
+#if defined(AUDIO_IO_HAS_NEON)
+    if (bitDepth <= 26 && n >= 16 && simd::hasNeon()) {
+        std::array<uint64_t, 5> rawSumAbs{};
+        simd::estimateFixedOrders32Neon(samples, n, isConst, orAll, rawSumAbs.data());
+        if (isConst) return 8 + bitDepth;
+        unsigned wasted = 0;
+        if (orAll != 0) {
+            wasted = static_cast<unsigned>(std::countr_zero(orAll));
+            if (wasted >= bitDepth) wasted = bitDepth - 1;
+        }
+        for (size_t k = 0; k < 5; ++k) {
+            sumAbs[k] = rawSumAbs[k] >> wasted;
+        }
+        const unsigned effBits = bitDepth - wasted;
+        uint64_t best = 8 + wasted + static_cast<uint64_t>(n) * effBits;
+
+        uint64_t bestOrderBits = std::numeric_limits<uint64_t>::max();
+        for (unsigned order = 0; order <= 4 && order <= n; ++order) {
+            const size_t cnt = n - order;
+            uint64_t est = 8 + wasted + static_cast<uint64_t>(order) * effBits + 10;
+            if (cnt > 0 && sumAbs[order] > 0) {
+                const uint64_t sFolded = sumAbs[order] * 2;
+                const uint64_t mean = sFolded / cnt;
+                const unsigned k = mean == 0 ? 0u : static_cast<unsigned>(std::bit_width(mean) - 1);
+                const uint64_t remHalf = (cnt * ((uint64_t{1} << std::min(k, 30u)) - 1)) >> 1;
+                const uint64_t qEst = sFolded > remHalf ? ((sFolded - remHalf) >> std::min(k, 30u)) : 0;
+                est += cnt * (k + 1) + qEst;
+            } else {
+                est += cnt;
+            }
+            if (est < bestOrderBits) {
+                bestOrderBits = est;
+                bestFixedOrder = order;
+            }
+            if (est < best) best = est;
+        }
+        return best;
+    }
+#endif
+
+    const int64_t first = samples[0];
     for (size_t i = 0; i < n; ++i) {
         if (samples[i] != first) isConst = false;
         orAll |= static_cast<uint64_t>(samples[i]);
@@ -3148,7 +3295,6 @@ uint64_t estimateFixedOrdersFast(
     const unsigned effBits = bitDepth - wasted;
     uint64_t best = 8 + wasted + static_cast<uint64_t>(n) * effBits;
 
-    std::array<uint64_t, 5> sumAbs{};
     int64_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
     for (size_t i = 0; i < n; ++i) {
         const int64_t d0 = samples[i] >> wasted;
@@ -3241,6 +3387,19 @@ void computeLpcResiduals(
         simd::computeLpcResidualsAvx2(s, s32, n, q, order, shift, safe32, r);
         return;
     }
+#elif defined(AUDIO_IO_HAS_NEON)
+    if (useAvx2 && s32 != nullptr && order > 0) {
+        uint64_t sumAbsQ = 0;
+        for (unsigned c = 0; c < order; ++c) {
+            sumAbsQ += static_cast<uint64_t>(q[c] < 0 ? -q[c] : q[c]);
+        }
+        const uint64_t maxAbsSample = effBitDepth <= 31
+            ? (uint64_t{1} << (effBitDepth - 1)) : uint64_t{0x80000000ULL};
+        const bool safe32 = (effBitDepth <= 20)
+            && (sumAbsQ * maxAbsSample < 0x7FFF0000ULL);
+        simd::computeLpcResidualsNeon(s, s32, n, q, order, shift, safe32, r);
+        return;
+    }
 #else
     (void)s32;
     (void)effBitDepth;
@@ -3281,6 +3440,14 @@ void calculateAutocorrelationFast(
 #if defined(AUDIO_IO_HAS_AVX2_FMA)
     if (useAvx2) {
         simd::autocorrelationAvx2Fma(
+            samples, samples32, n, maxOrder,
+            window != nullptr ? window->data() : nullptr,
+            w, ac);
+        return;
+    }
+#elif defined(AUDIO_IO_HAS_NEON)
+    if (useAvx2) {
+        simd::autocorrelationNeon(
             samples, samples32, n, maxOrder,
             window != nullptr ? window->data() : nullptr,
             w, ac);
@@ -3433,30 +3600,75 @@ bool tryLpcCandidate(
         + 9 + static_cast<uint64_t>(order) * precision;
     if (headerBits >= best.totalBits) return false;
 
-    computeLpcResiduals(
-        samples, samples32, n, effBitDepth,
-        quantized.data(), order, shift, useAvx2, scratch.residuals);
     RicePlan rice{};
-    if (!chooseRicePlanFast(
-            scratch.residuals.data(), n, order,
-            best.totalBits - headerBits,
-            profile.maxRicePartOrder, profile.maxExactRiceCands,
-            useAvx2, scratch.folded, rice)) {
-        return false;
+#if defined(AUDIO_IO_HAS_NEON)
+    bool usedFast32 = false;
+    if (useAvx2 && samples32 != nullptr && order > 0 && effBitDepth <= 20) {
+        uint64_t sumAbsQ = 0;
+        for (unsigned c = 0; c < order; ++c) {
+            sumAbsQ += static_cast<uint64_t>(quantized[c] < 0 ? -quantized[c] : quantized[c]);
+        }
+        const uint64_t maxAbsSample = uint64_t{1} << (effBitDepth - 1);
+        if (sumAbsQ * maxAbsSample < 0x7FFF0000ULL
+            && ((sumAbsQ * maxAbsSample) >> shift) + maxAbsSample < 0x3FFF0000ULL) {
+            usedFast32 = true;
+            scratch.residuals32.resize(n - order);
+            simd::computeLpcResiduals32Neon(
+                samples32, n, quantized.data(), order, shift, scratch.residuals32.data());
+            if (!chooseRicePlanFast(
+                    scratch.residuals32.data(), n, order,
+                    best.totalBits - headerBits,
+                    profile.maxRicePartOrder, profile.maxExactRiceCands,
+                    useAvx2, scratch.folded32, rice)) {
+                return false;
+            }
+            const uint64_t totalBits = headerBits + rice.bitCost;
+            if (totalBits < best.totalBits) {
+                best.kind = SubframeKind::Lpc;
+                best.order = order;
+                best.wastedBits = wastedBits;
+                best.effBitDepth = effBitDepth;
+                best.precision = precision;
+                best.shift = shift;
+                best.coeffs = quantized;
+                best.rice = rice;
+                best.totalBits = totalBits;
+                best.residuals.resize(n - order);
+                const int32_t* __restrict r32 = scratch.residuals32.data();
+                int64_t* __restrict r64 = best.residuals.data();
+                for (size_t i = 0; i < n - order; ++i) r64[i] = r32[i];
+                return true;
+            }
+            return false;
+        }
     }
-    const uint64_t totalBits = headerBits + rice.bitCost;
-    if (totalBits < best.totalBits) {
-        best.kind = SubframeKind::Lpc;
-        best.order = order;
-        best.wastedBits = wastedBits;
-        best.effBitDepth = effBitDepth;
-        best.precision = precision;
-        best.shift = shift;
-        best.coeffs = quantized;
-        best.rice = rice;
-        best.totalBits = totalBits;
-        best.residuals.swap(scratch.residuals);
-        return true;
+    if (!usedFast32)
+#endif
+    {
+        computeLpcResiduals(
+            samples, samples32, n, effBitDepth,
+            quantized.data(), order, shift, useAvx2, scratch.residuals);
+        if (!chooseRicePlanFast(
+                scratch.residuals.data(), n, order,
+                best.totalBits - headerBits,
+                profile.maxRicePartOrder, profile.maxExactRiceCands,
+                useAvx2, scratch.folded, rice)) {
+            return false;
+        }
+        const uint64_t totalBits = headerBits + rice.bitCost;
+        if (totalBits < best.totalBits) {
+            best.kind = SubframeKind::Lpc;
+            best.order = order;
+            best.wastedBits = wastedBits;
+            best.effBitDepth = effBitDepth;
+            best.precision = precision;
+            best.shift = shift;
+            best.coeffs = quantized;
+            best.rice = rice;
+            best.totalBits = totalBits;
+            best.residuals.swap(scratch.residuals);
+            return true;
+        }
     }
     return false;
 }
@@ -3563,9 +3775,13 @@ void planSubframe(
         if (useAvx2 && effBitDepth <= 31) {
             scratch.samples32.resize(n);
             int32_t* __restrict dst32 = scratch.samples32.data();
+#if defined(AUDIO_IO_HAS_NEON)
+            simd::narrowInt64ToInt32Neon(samples, n, dst32);
+#else
             for (size_t i = 0; i < n; ++i) {
                 dst32[i] = static_cast<int32_t>(samples[i]);
             }
+#endif
             samples32 = dst32;
         }
 
@@ -3733,15 +3949,30 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encode(
     FlacPcmAudio pcm{};
     pcm.format = audio.format;
     pcm.format.bitDepth = bitDepth;
-    pcm.samples.reserve(audio.samples.size());
-    for (float sample : audio.samples) {
-        if (!std::isfinite(sample)) {
+    pcm.samples.resize(audio.samples.size());
+#if defined(AUDIO_IO_HAS_NEON)
+    if (bitDepth <= 24 && simd::hasNeon()) {
+        if (!simd::scaleFloatToInt32Neon(
+                audio.samples.data(), audio.samples.size(),
+                static_cast<float>(scale),
+                static_cast<int32_t>(-scale),
+                static_cast<int32_t>(scale - 1),
+                pcm.samples.data())) {
             return makeUnexpected(error("FLAC input contains a non-finite sample"));
         }
-        const double scaled = std::round(static_cast<double>(sample) * scale);
-        pcm.samples.push_back(static_cast<int32_t>(std::clamp(
-            scaled, static_cast<double>(-scale),
-            static_cast<double>(scale - 1))));
+    } else
+#endif
+    {
+        for (size_t i = 0; i < audio.samples.size(); ++i) {
+            const float sample = audio.samples[i];
+            if (!std::isfinite(sample)) {
+                return makeUnexpected(error("FLAC input contains a non-finite sample"));
+            }
+            const double scaled = std::round(static_cast<double>(sample) * scale);
+            pcm.samples[i] = static_cast<int32_t>(std::clamp(
+                scaled, static_cast<double>(-scale),
+                static_cast<double>(scale - 1)));
+        }
     }
     return encodePcm(pcm, metadata, options);
 } catch (const std::bad_alloc&) {
@@ -3790,7 +4021,7 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encodePcm(
             "FLAC compression level must be between 0 and 8"));
     }
     const FlacLevelProfile levelProfile = profileForLevel(options.compressionLevel);
-    const bool useAvx2 = simd::hasAvx2Fma();
+    const bool useAvx2 = simd::hasAvx2Fma() || simd::hasNeon();
     const uint32_t blockSizePerFrame = options.blockSize;
     if (bitDepth < 32) {
         const uint64_t sampleMask = ~static_cast<uint64_t>(maximumSample - minimumSample);
@@ -4054,10 +4285,44 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encodePcm(
         if (channels == 2) {
             int64_t* __restrict c0 = scratch.channelSamples[0].data();
             int64_t* __restrict c1 = scratch.channelSamples[1].data();
-            for (uint32_t i = 0; i < blockSize; ++i) {
-                c0[i] = srcBase[i * 2];
-                c1[i] = srcBase[i * 2 + 1];
+            scratch.side.resize(blockSize);
+            scratch.mid.resize(blockSize);
+            int64_t* __restrict sidePtr = scratch.side.data();
+            int64_t* __restrict midPtr = scratch.mid.data();
+#if defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+            uint32_t si = 0;
+            for (; si + 3 < blockSize; si += 4) {
+                const int32x4x2_t lr = vld2q_s32(srcBase + si * 2);
+                const int32x4_t l32 = lr.val[0];
+                const int32x4_t r32 = lr.val[1];
+                const int32x4_t mid32 = vhaddq_s32(l32, r32);
+                vst1q_s64(c0 + si + 0, vmovl_s32(vget_low_s32(l32)));
+                vst1q_s64(c0 + si + 2, vmovl_s32(vget_high_s32(l32)));
+                vst1q_s64(c1 + si + 0, vmovl_s32(vget_low_s32(r32)));
+                vst1q_s64(c1 + si + 2, vmovl_s32(vget_high_s32(r32)));
+                vst1q_s64(midPtr + si + 0, vmovl_s32(vget_low_s32(mid32)));
+                vst1q_s64(midPtr + si + 2, vmovl_s32(vget_high_s32(mid32)));
+                vst1q_s64(sidePtr + si + 0, vsubl_s32(vget_low_s32(l32), vget_low_s32(r32)));
+                vst1q_s64(sidePtr + si + 2, vsubl_s32(vget_high_s32(l32), vget_high_s32(r32)));
             }
+            for (; si < blockSize; ++si) {
+                const int64_t l = srcBase[si * 2];
+                const int64_t r = srcBase[si * 2 + 1];
+                c0[si] = l;
+                c1[si] = r;
+                sidePtr[si] = l - r;
+                midPtr[si] = (l + r) >> 1;
+            }
+#else
+            for (uint32_t i = 0; i < blockSize; ++i) {
+                const int64_t l = srcBase[i * 2];
+                const int64_t r = srcBase[i * 2 + 1];
+                c0[i] = l;
+                c1[i] = r;
+                sidePtr[i] = l - r;
+                midPtr[i] = (l + r) >> 1;
+            }
+#endif
         } else if (channels == 1) {
             int64_t* __restrict c0 = scratch.channelSamples[0].data();
             for (uint32_t i = 0; i < blockSize; ++i) {
@@ -4077,18 +4342,10 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encodePcm(
         std::array<const SubframePlan*, 2> stereoOutPlans{};
 
         if (channels == 2) {
-            scratch.side.resize(blockSize);
-            scratch.mid.resize(blockSize);
             const int64_t* __restrict leftPtr = scratch.channelSamples[0].data();
             const int64_t* __restrict rightPtr = scratch.channelSamples[1].data();
-            int64_t* __restrict sidePtr = scratch.side.data();
-            int64_t* __restrict midPtr = scratch.mid.data();
-            for (uint32_t i = 0; i < blockSize; ++i) {
-                const int64_t l = leftPtr[i];
-                const int64_t r = rightPtr[i];
-                sidePtr[i] = l - r;
-                midPtr[i] = (l + r) >> 1;
-            }
+            const int64_t* __restrict sidePtr = scratch.side.data();
+            const int64_t* __restrict midPtr = scratch.mid.data();
 
             /* Estimate each of the 4 unique channels ONCE (L=0, R=1, M=2, S=3)
              * and cache their optimal fixed predictor orders for planSubframe. */
@@ -4519,6 +4776,18 @@ Expected<FlacFormat, FlacError> decodeFlacPcmFramesInternal(
         if (numCh == 2) {
             const int64_t* __restrict c0 = channels[0].data();
             const int64_t* __restrict c1 = channels[1].data();
+#if defined(AUDIO_IO_HAS_NEON)
+            if (bitDepth <= 24 && simd::hasNeon()) {
+                if (!simd::stereoUndecorrelateNeon(
+                        c0, c1, nBlock, channelAssignment,
+                        static_cast<int32_t>(minimumSample),
+                        static_cast<int32_t>(maximumSample),
+                        dst)) {
+                    return makeUnexpected(
+                        error("Decoded FLAC channel sample exceeds STREAMINFO bit depth"));
+                }
+            } else
+#endif
             if (channelAssignment == 8) {
                 for (size_t i = 0; i < nBlock; ++i) {
                     const int64_t s0 = c0[i];
@@ -4710,8 +4979,15 @@ Expected<FlacAudio, FlacError> FlacCodec::decode(
         uint64_t{1} << (pcm.format.bitDepth - 1));
     const int32_t* __restrict src = pcm.samples.data();
     float* __restrict dst = audio.samples.data();
-    for (size_t i = 0; i < n; ++i) {
-        dst[i] = static_cast<float>(static_cast<double>(src[i]) * invScale);
+#if defined(AUDIO_IO_HAS_NEON)
+    if (pcm.format.bitDepth <= 24 && simd::hasNeon()) {
+        simd::scaleInt32ToFloatNeon(src, n, static_cast<float>(invScale), dst);
+    } else
+#endif
+    {
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = static_cast<float>(static_cast<double>(src[i]) * invScale);
+        }
     }
     return audio;
 } catch (const std::bad_alloc&) {
@@ -4733,8 +5009,15 @@ Expected<FlacAudio, FlacError> FlacCodec::decode(
         uint64_t{1} << (pcm.format.bitDepth - 1));
     const int32_t* __restrict src = pcm.samples.data();
     float* __restrict dst = audio.samples.data();
-    for (size_t i = 0; i < n; ++i) {
-        dst[i] = static_cast<float>(static_cast<double>(src[i]) * invScale);
+#if defined(AUDIO_IO_HAS_NEON)
+    if (pcm.format.bitDepth <= 24 && simd::hasNeon()) {
+        simd::scaleInt32ToFloatNeon(src, n, static_cast<float>(invScale), dst);
+    } else
+#endif
+    {
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = static_cast<float>(static_cast<double>(src[i]) * invScale);
+        }
     }
     return audio;
 } catch (const std::bad_alloc&) {
@@ -4910,10 +5193,44 @@ struct FlacStreamEncoder::Impl {
         if (channels == 2) {
             int64_t* c0 = scratch.channelSamples[0].data();
             int64_t* c1 = scratch.channelSamples[1].data();
-            for (uint32_t i = 0; i < blockFrames; ++i) {
-                c0[i] = interleaved[i * 2];
-                c1[i] = interleaved[i * 2 + 1];
+            scratch.side.resize(blockFrames);
+            scratch.mid.resize(blockFrames);
+            int64_t* sidePtr = scratch.side.data();
+            int64_t* midPtr = scratch.mid.data();
+#if defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+            uint32_t si = 0;
+            for (; si + 3 < blockFrames; si += 4) {
+                const int32x4x2_t lr = vld2q_s32(interleaved + si * 2);
+                const int32x4_t l32 = lr.val[0];
+                const int32x4_t r32 = lr.val[1];
+                const int32x4_t mid32 = vhaddq_s32(l32, r32);
+                vst1q_s64(c0 + si + 0, vmovl_s32(vget_low_s32(l32)));
+                vst1q_s64(c0 + si + 2, vmovl_s32(vget_high_s32(l32)));
+                vst1q_s64(c1 + si + 0, vmovl_s32(vget_low_s32(r32)));
+                vst1q_s64(c1 + si + 2, vmovl_s32(vget_high_s32(r32)));
+                vst1q_s64(midPtr + si + 0, vmovl_s32(vget_low_s32(mid32)));
+                vst1q_s64(midPtr + si + 2, vmovl_s32(vget_high_s32(mid32)));
+                vst1q_s64(sidePtr + si + 0, vsubl_s32(vget_low_s32(l32), vget_low_s32(r32)));
+                vst1q_s64(sidePtr + si + 2, vsubl_s32(vget_high_s32(l32), vget_high_s32(r32)));
             }
+            for (; si < blockFrames; ++si) {
+                const int64_t l = interleaved[si * 2];
+                const int64_t r = interleaved[si * 2 + 1];
+                c0[si] = l;
+                c1[si] = r;
+                sidePtr[si] = l - r;
+                midPtr[si] = (l + r) >> 1;
+            }
+#else
+            for (uint32_t i = 0; i < blockFrames; ++i) {
+                const int64_t l = interleaved[i * 2];
+                const int64_t r = interleaved[i * 2 + 1];
+                c0[i] = l;
+                c1[i] = r;
+                sidePtr[i] = l - r;
+                midPtr[i] = (l + r) >> 1;
+            }
+#endif
         } else if (channels == 1) {
             int64_t* c0 = scratch.channelSamples[0].data();
             for (uint32_t i = 0; i < blockFrames; ++i) {
@@ -4934,18 +5251,10 @@ struct FlacStreamEncoder::Impl {
         std::array<const SubframePlan*, 2> stereoOutPlans{};
 
         if (channels == 2) {
-            scratch.side.resize(blockFrames);
-            scratch.mid.resize(blockFrames);
             const int64_t* leftPtr = scratch.channelSamples[0].data();
             const int64_t* rightPtr = scratch.channelSamples[1].data();
-            int64_t* sidePtr = scratch.side.data();
-            int64_t* midPtr = scratch.mid.data();
-            for (uint32_t i = 0; i < blockFrames; ++i) {
-                const int64_t l = leftPtr[i];
-                const int64_t r = rightPtr[i];
-                sidePtr[i] = l - r;
-                midPtr[i] = (l + r) >> 1;
-            }
+            const int64_t* sidePtr = scratch.side.data();
+            const int64_t* midPtr = scratch.mid.data();
             std::array<unsigned, 4> slotFixedOrders{};
             const uint64_t estL = estimateFixedOrdersFast(leftPtr, blockFrames, uBitDepth, slotFixedOrders[0]);
             const uint64_t estR = estimateFixedOrdersFast(rightPtr, blockFrames, uBitDepth, slotFixedOrders[1]);
@@ -5124,7 +5433,7 @@ Expected<std::vector<uint8_t>, FlacError> FlacStreamEncoder::open(
     impl_->blockSize = options.blockSize;
     impl_->container = options.container;
     impl_->levelProfile = profileForLevel(options.compressionLevel);
-    impl_->useAvx2 = simd::hasAvx2Fma();
+    impl_->useAvx2 = simd::hasAvx2Fma() || simd::hasNeon();
 
     impl_->sampleRateCode = 0;
     impl_->sampleRateExtra = 0;
