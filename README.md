@@ -11,28 +11,18 @@ platforms.
 
 ## Project status
 
-Version `1.1.0` is release-ready. All **19 non-corpus CTest suites** pass; the
-corpus-dependent integration test skips unless a corpus is configured. Builds
-have zero warnings under `-Wall -Wextra -Wpedantic -Werror` (both AVX2+FMA and portable
-non-AVX2 builds) and **zero errors or memory leaks under ASan + UBSan**. The
-FLAC decoder passes **100% of the IETF RFC 9639 official conformance testbench**
-(`64/64` subset streams with full CRC-8/CRC-16/MD5 verification and `11/11`
-faulty streams cleanly rejected), the clean-room Vorbis I decoder & encoder match
-FFmpeg/`libvorbis` to float32 machine epsilon (`2.8×10⁻⁸ – 3.2×10⁻⁸` RMS), and
-all 134 MP3 and FLAC benchmark bitstreams validate cleanly with zero FFmpeg
-decode errors across the EBU Tech 3253 SQAM, Xiph Sintel 48 kHz (stereo and 5.1
-surround), and 20-track adversarial killer-sample corpora.
+Version `1.1.0` is release-ready across **x86_64** and **ARM64 (AArch64 NEON)**. All **19 non-corpus CTest suites** pass (and all **20/20 suites** pass with the EBU Tech 3253 SQAM corpus configured); builds have zero warnings under `-Wall -Wextra -Wpedantic -Werror` (AVX2+FMA on x86_64, AdvSIMD+FMA NEON on ARM64, and portable scalar builds) and **zero errors or memory leaks under ASan + UBSan**. The FLAC decoder passes **100% of the IETF RFC 9639 official conformance testbench** (`64/64` subset streams with full CRC-8/CRC-16/MD5 verification and `11/11` faulty streams cleanly rejected on both x86_64 and ARM64), the clean-room Vorbis I decoder & encoder match FFmpeg/`libvorbis` to float32 machine epsilon (`2.8×10⁻⁸ – 3.2×10⁻⁸` RMS), and all MP3/FLAC/Vorbis benchmark bitstreams validate cleanly with zero FFmpeg decode errors across the EBU Tech 3253 SQAM, Xiph Sintel 48 kHz (stereo and 5.1 surround), and 20-track adversarial killer-sample corpora.
 
 | Area | Status |
 |---|---|
-| WAV / RF64 read and write | Production-ready (8/16/24/32-bit PCM, 32/64-bit IEEE float, RF64 `ds64`, 1–8 ch with `dwChannelMask`, TPDF dithering) |
-| MP3 read | Production-ready native MPEG-1/2/2.5 Layer III decoder (AVX2+FMA / SSE2 / scalar, 2-level O(1) Huffman LUTs, ISO/IEC 11172-4 compliant RMS `1.8×10⁻⁶`) |
-| MP3 write | Production-ready native CBR, ABR, and VBR encoder with ISO 226 HF ATH, Johnston SFM tonality, BMLD M/S stereo, RMS `subblock_gain` pre-echo guard, SFB21/HF-aware NMR noise shaping, 511-byte bit reservoir, and incremental chunked `Mp3StreamEncoder` |
-| FLAC read and write | Production-ready native FLAC and Ogg-FLAC (levels `0–8`, 8-lag AVX2+FMA LPC kernels, 1–8 ch surround, 100% bit-exact, **100% RFC 9639 subset & faulty conformance**, multi-threaded encoder, O(1)-RAM `FlacStreamEncoder`, live frame decoding, MD5 verification) |
-| Ogg & Vorbis I read and write | Production-ready clean-room RFC 3533 Ogg demuxer/muxer (incl. chained radio streams) + full Vorbis I decoder (`2.8×10⁻⁸` RMS vs FFmpeg/`libvorbis`, 1–8 ch, `247× RT`) and clean-room dual-block/Floor-1/polar-coupled Vorbis I encoder (`109×–316× RT`, `3.2×10⁻⁸` self-vs-FFmpeg RMS) |
-| Live Internet Radio (RX & TX) | Production-ready network-free `LiveAudioDecoder` & `LiveAudioEncoder` with Shoutcast/Icecast ICY in-band metadata demuxing, Chained-Ogg track switching, and incremental WAV/MP3/FLAC/Ogg-Vorbis/ADTS streaming (`357× RT` Ogg-Vorbis RX) |
+| WAV / RF64 read and write | Production-ready (8/16/24/32-bit PCM, 32/64-bit IEEE float, RF64 `ds64`, 1–8 ch with `dwChannelMask`, ARM64 NEON PCM→float, TPDF dithering) |
+| MP3 read | Production-ready native MPEG-1/2/2.5 Layer III decoder (AVX2+FMA / SSE2 / ARM64 NEON / scalar, 2-level O(1) Huffman LUTs, ISO/IEC 11172-4 compliant RMS `1.6×10⁻⁶–1.8×10⁻⁶`) |
+| MP3 write | Production-ready native CBR, ABR, and VBR encoder with ISO 226 HF ATH, Johnston SFM tonality, BMLD M/S stereo, RMS `subblock_gain` pre-echo guard, SFB21/HF-aware NMR noise shaping, AVX2+FMA & ARM64 NEON 512-pt psychoacoustic FFT / MDCT-36 / quantization kernels, 511-byte bit reservoir, and incremental chunked `Mp3StreamEncoder` |
+| FLAC read and write | Production-ready native FLAC and Ogg-FLAC (levels `0–8`, 8-lag AVX2+FMA & 16-lag ARM64 NEON LPC kernels, 1–8 ch surround, 100% bit-exact, **100% RFC 9639 subset & faulty conformance**, multi-threaded encoder, O(1)-RAM `FlacStreamEncoder`, live frame decoding, MD5 verification) |
+| Ogg & Vorbis I read and write | Production-ready clean-room RFC 3533 Ogg demuxer/muxer (incl. chained radio streams) + full Vorbis I decoder (`2.8×10⁻⁸` RMS vs FFmpeg/`libvorbis`, 1–8 ch, `247× RT` x86_64 / `200× RT` ARM64) and clean-room dual-block/Floor-1/polar-coupled Vorbis I encoder (`109×–316× RT` x86_64, `3.2×10⁻⁸` self-vs-FFmpeg RMS) |
+| Live Internet Radio (RX & TX) | Production-ready network-free `LiveAudioDecoder` & `LiveAudioEncoder` with Shoutcast/Icecast ICY in-band metadata demuxing, Chained-Ogg track switching, and incremental WAV/MP3/FLAC/Ogg-Vorbis/ADTS streaming (`357× RT` x86_64 / `216× RT` ARM64 Ogg-Vorbis RX) |
 | ADTS / MP4 / M4A / Opus containers & OS backends | Clean-room ADTS framer, ISO-BMFF MP4/M4A demuxer, iTunes `ilst` tag reader, fast-start M4A muxer, Ogg-Opus container/tag support, and thread-safe `CodecBackendRegistry` with optional Windows Media Foundation MFT backend (`AUDIO_IO_ENABLE_WMF`) |
-| Resampling & Surround | Production-ready 64-tap Kaiser-windowed sinc resampler (zero-copy AVX2+FMA / scalar, `-104.21 dB` stopband rejection) + peak-safe ITU-R BS.775 downmix (`3.0`–`7.1` → Stereo/Mono) |
+| Resampling & Surround | Production-ready 64-tap Kaiser-windowed sinc resampler (zero-copy AVX2+FMA / ARM64 NEON / scalar, `-104.21 dB` stopband rejection) + peak-safe ITU-R BS.775 downmix (`3.0`–`7.1` → Stereo/Mono) |
 | Metadata & Synced Lyrics | ID3v2.3/2.4 (`APIC`, `USLT`, binary `SYLT`), RIFF/RF64 INFO + BWF v0/v1, Vorbis comments + PICTURE + SEEKTABLE, iTunes MP4 tags, LRC `[mm:ss.xx]` parser/formatter, and lyrics-safe lossless rewriting via `MetadataWritePolicy` |
 | Streaming | Unified cross-platform `AudioStream` (WAV/RF64, MP3, FLAC, Ogg-Vorbis) and O(1)-RAM `AudioWriteStream` (WAV, MP3, FLAC, Ogg-Vorbis) on Windows, Linux, and macOS |
 
@@ -186,6 +176,67 @@ faster**), **L8** compresses `0.69%` smaller than FFmpeg L8 while reaching
 - **Encoder interoperability:** Every encoded `.ogg` stream decodes cleanly with `ffmpeg -v error` (`0` errors/warnings) with `3.22×10⁻⁸ – 3.26×10⁻⁸` self-vs-FFmpeg RMS across mono and polar-coupled stereo (`q=0.10`, `0.50`, `0.85`).
 - **Sustained 30 s 48 kHz stereo throughput (1T):** Vorbis encode `108.7× RT` (up to `316× RT` mono), Vorbis decode `247.0× RT`, O(1)-RAM `FlacStreamEncoder` L5 `128.0× RT`, `LiveAudioDecoder` Ogg-Vorbis 4 KB chunks `357.4× RT`.
 
+### ARM64 Desktop Benchmarks (Windows on ARM, Snapdragon 7c Gen 2 @ 2.55 GHz, NEON)
+
+Measured natively on a **Samsung Galaxy Book Go (Qualcomm Snapdragon 7c Gen 2, 8-core ARMv8-A, 3.6 GB RAM, Windows ARM64, LLVM-MinGW Clang 23.1.6)** against a native `aarch64-w64-mingw32-clang` build of **FFmpeg (`N-129410-g7deb6639f9`, `libmp3lame`, `flac`, `libswresample`)** — best of 3 runs, `-threads 1` for single-threaded baselines:
+
+#### MP3 Throughput & ISO/IEC 11172-4 Accuracy (ARM64 NEON, 180 s EBU SQAM Music Stereo)
+
+| Mode | `audio-io` Encode (1T) | `FFmpeg libmp3lame` (1T) | Encode Speedup | `audio-io` Decode Stream (1T) | `audio-io` `readMemory` (1T) | `FFmpeg mp3float` (1T) | Decode Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| CBR 128 | **118.8× RT** | 50.5× RT | **2.35×** | **1,044.6× RT** | 833.5× RT | 522.2× RT | **2.00×** |
+| CBR 192 | **113.7× RT** | 51.0× RT | **2.23×** | **840.4× RT** | 723.3× RT | 495.1× RT | **1.70×** |
+| CBR 320 | **106.3× RT** | 44.4× RT | **2.39×** | **652.8× RT** | 552.3× RT | 469.2× RT | **1.39×** |
+| VBR q0 | **111.4× RT** | 73.1× RT | **1.52×** | **898.7× RT** | 773.1× RT | 473.6× RT | **1.90×** |
+| VBR q4 | **128.3× RT** | 87.8× RT | **1.46×** | **1,287.4× RT** | 1,001.9× RT | 545.0× RT | **2.36×** |
+| VBR q9 | **158.3× RT** | 108.4× RT | **1.46×** | **1,665.7× RT** | 1,178.2× RT | 594.3× RT | **2.80×** |
+
+- **ISO/IEC 11172-4 compliance (ARM64 NEON vs native ARM64 `FFmpeg mp3float`):** **0-sample gapless lag** (`0` sample count diff), RMS difference **`1.630×10⁻⁶ – 1.651×10⁻⁶`** (5.3× stricter than the `8.80×10⁻⁶` compliance ceiling), max sample deviation `≤ 5.95×10⁻⁵`.
+- **MP3 perceptual quality on ARM64:** 0 FFmpeg decode errors across all 6 modes; on the 13-track Real-World EBU SQAM + Sintel corpus, `audio-io` leads `libmp3lame` by `+0.51 dB` to `+5.24 dB` Global SNR, `+1.56 dB` to `+9.36 dB` SegSNR (`CBR 192`: `36.71` vs `27.35 dB`), and lower Pre-Echo across all 6 modes; on the 20-track Adversarial Killer corpus, `audio-io` leads `libmp3lame` by up to `+9.62 dB` Global SNR (`CBR 192`: `32.77` vs `23.15 dB`), `+12.81 dB` SegSNR (`CBR 128`: `32.56` vs `19.75 dB`), and higher `sfb21` 16–20 kHz UHF fidelity at `CBR 192` (`7.62` vs `3.45 dB`) and `CBR 320` (`16.79` vs `12.49 dB`).
+
+#### FLAC Lossless Compression, Speed & RFC 9639 Conformance on ARM64
+
+- **IETF RFC 9639 Official Conformance Testbench (ARM64):** **64 / 64 (100%) `subset` streams passed** (sample-for-sample bit-exact match vs FFmpeg PCM plus full CRC-8, CRC-16, and MD5 verification), **11 / 11 (100%) `faulty` streams cleanly rejected**, and 5 / 11 `uncommon` edge streams decoded (`32 bps`, `768 kHz`, `15-bit`, `65535` block size, Rice order `15`, while mid-stream parameter changes or missing `fLaC` headers are explicitly rejected).
+
+180 s 16-bit 44.1 kHz Stereo EBU SQAM Music Stream (ARM64 NEON):
+
+| Encoder | Ratio (% of PCM) ↓ | Encode 1T ↑ | Encode 4T ↑ | Encode 8T ↑ | Decode Stream 1T ↑ | `decodePcm` 1T ↑ | Bit-Exact |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **audio-io FLAC L0** | **28.65%** | **715.0× RT** | **1,637.8× RT** | **1,795.2× RT** | **1,266.1× RT** | 1,023.7× RT | Yes (100%) |
+| **audio-io FLAC L3** | **27.07%** | **518.5× RT** | **1,104.0× RT** | **1,264.0× RT** | **1,103.1× RT** | 926.7× RT | Yes (100%) |
+| **audio-io FLAC L5 (default)** | **26.73%** | 357.3× RT | **837.8× RT** | **957.9× RT** | **982.0× RT** | 834.3× RT | Yes (100%) |
+| **audio-io FLAC L7** | **26.56%** | 176.9× RT | **393.8× RT** | **516.0× RT** | **899.4× RT** | 773.8× RT | Yes (100%) |
+| **audio-io FLAC L8** | **26.52%** | 104.4× RT | **251.6× RT** | **327.5× RT** | **891.0× RT** | 742.4× RT | Yes (100%) |
+| FFmpeg FLAC `-compression_level 0` (1T) | 29.77% | 467.2× RT | — | — | 860.3× RT | — | Yes |
+| FFmpeg FLAC `-compression_level 3` (1T) | 27.49% | 402.3× RT | — | — | 666.2× RT | — | Yes |
+| FFmpeg FLAC `-compression_level 5` (1T) | 27.31% | 361.5× RT | — | — | 603.3× RT | — | Yes |
+| FFmpeg FLAC `-compression_level 7` (1T) | 27.30% | 250.4× RT | — | — | 620.1× RT | — | Yes |
+| FFmpeg FLAC `-compression_level 8` (1T) | 27.21% | 220.2× RT | — | — | 584.9× RT | — | Yes |
+
+60 s 16-bit 48 kHz 5.1 Surround (Xiph Sintel Master, ARM64 NEON):
+
+| Encoder | Ratio (% of PCM) ↓ | Encode 1T ↑ | Encode 4T ↑ | Encode 8T ↑ | Decode Stream 1T ↑ | `decodePcm` 1T ↑ | Bit-Exact |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **audio-io FLAC L0** | **33.49%** | **220.4× RT** | **417.4× RT** | **508.9× RT** | **362.6× RT** | 302.8× RT | Yes (100%) |
+| **audio-io FLAC L5 (default)** | **30.23%** | **122.8× RT** | **256.7× RT** | **317.1× RT** | **300.2× RT** | 248.9× RT | Yes (100%) |
+| **audio-io FLAC L8** | **30.11%** | 55.2× RT | **129.6× RT** | **168.9× RT** | **279.7× RT** | 238.3× RT | Yes (100%) |
+| FFmpeg FLAC `-compression_level 0` (1T) | 34.09% | 114.2× RT | — | — | 266.2× RT | — | Yes |
+| FFmpeg FLAC `-compression_level 5` (1T) | 31.21% | 97.0× RT | — | — | 184.8× RT | — | Yes |
+| FFmpeg FLAC `-compression_level 8` (1T) | 31.10% | 59.2× RT | — | — | 176.3× RT | — | Yes |
+
+On ARM64, **`audio-io` FLAC L3 beats FFmpeg FLAC L8 in both size (`27.07%` vs `27.21%`) and 1T encode speed (`518.5×` vs `220.2×`, `2.35×` faster)**, 8T encoding reaches up to **`1,795.2× RT`** stereo (`317.1× RT` on 5.1 surround L5), and streaming decode beats native ARM64 FFmpeg FLAC by **`1.36×–1.66×`** across all tested levels and channel counts.
+
+#### Kaiser-Sinc Resampler, Vorbis I & Live Streaming on ARM64 (1T, 30–180 s Stereo)
+
+| Benchmark | `audio-io` ARM64 (1T) | Reference / Stopband / Status |
+|---|---:|---|
+| Kaiser-Sinc Resampler `44.1 → 48 kHz` (180 s) | **591.2× RT** Pure NEON (`633.0× RT` E2E) | vs `448.3× RT` native `libswresample` (**1.32× faster**, **`-104.21 dB`** stopband at 23 kHz) |
+| Kaiser-Sinc Resampler `48 → 44.1 kHz` (150 s) | **878.9× RT** Pure NEON (`718.8× RT` E2E) | vs `366.0× RT` native `libswresample` (**2.40× faster**, **`-104.21 dB`** stopband at 23 kHz) |
+| `FlacStreamEncoder` L5 O(1)-RAM (30 s 48 kHz stereo) | **333.3× RT** | ARM64 NEON streaming FLAC encoder (`0.090 s`) |
+| Clean-Room Vorbis I Decode (30 s 48 kHz stereo, `q=0.5`) | **200.2× RT** | `0` FFmpeg decode errors (`0.150 s`) |
+| Clean-Room Vorbis I Encode (30 s 48 kHz stereo / mono, `q=0.5`) | **28.3× RT** stereo / **62.9× RT** mono | `0` FFmpeg `ffmpeg -v error` decode errors |
+| `LiveAudioDecoder` Ogg-Vorbis 4 KB chunks (30 s 48 kHz stereo) | **215.6× RT** | Incremental push/pull streaming RX (`0.139 s`) |
+
 ## Supported formats
 
 ### WAV / RF64
@@ -219,10 +270,10 @@ Reading:
   delay/padding support
 - Complete long, short (all 13 bands), and mixed-block decoding, including
   Mid/Side and intensity-stereo reconstruction
-- 2-level O(1) Huffman lookup tables and batched AVX2+FMA Lee DCT-32 / IMDCT36
+- 2-level O(1) Huffman lookup tables and batched AVX2+FMA / ARM64 NEON Lee DCT-32 / IMDCT36
 - Automatic ID3v2 tag skipping and full-size `APIC` cover art reading
 - In-memory decoding (`AudioReader::readMemory`) and runtime SIMD dispatch
-  (AVX2+FMA, SSE2, and portable scalar fallback)
+  (AVX2+FMA, SSE2, ARM64 NEON, and portable scalar fallback)
 
 Writing:
 
@@ -274,8 +325,9 @@ PCM limits:
 - Up to 2^36 - 1 sample frames, as checked by the encoder
 - Block sizes from 16 to 65,535 samples
 - Compression levels `0` (fastest) through `8` (highest compression, default `5`)
-- Up to 32 encoder threads with runtime-dispatched AVX2+FMA LPC autocorrelation
-  and exact integer residual kernels
+- Up to 32 encoder threads with runtime-dispatched AVX2+FMA and ARM64 NEON LPC
+  autocorrelation, 32-bit/64-bit integer residual kernels, Fixed estimator, and
+  NEON stereo undecorrelation / float scaling
 
 Implemented FLAC features:
 
@@ -295,9 +347,9 @@ For lossless integer PCM, use `FlacCodec::encodePcm()` and
 
 - C++20
 - CMake 3.21 or newer
-- Windows (MSVC), Linux (GCC or Clang), or macOS (Clang)
+- Windows (MSVC or LLVM-MinGW/Clang, x64 & ARM64), Linux (GCC or Clang, x86_64 & aarch64), or macOS (Clang, Apple Silicon & x64)
 
-All platforms share the same native codecs, runtime AVX2+FMA/SSE2/scalar SIMD
+All platforms share the same native codecs, runtime AVX2+FMA/SSE2/ARM64-NEON/scalar SIMD
 dispatch, magic-byte container detection, and unified cross-platform
 `AudioStream` and `AudioWriteStream` implementations.
 
@@ -305,10 +357,7 @@ dispatch, magic-byte container detection, and unified cross-platform
 
 ### Windows
 
-The PowerShell build script builds the library, runs the test suite, validates
-the installed CMake package with an independent consumer, installs the SDK,
-and creates a versioned ZIP package. Generated files and timestamped logs are
-kept separate from source files.
+The PowerShell build script auto-detects Visual Studio MSVC (or falls back automatically to `LLVM-MinGW` + `Ninja` when Visual Studio Build Tools are absent, including Windows ARM64), builds the library, runs the test suite, validates the installed CMake package with an independent consumer, installs the SDK, and creates a versioned ZIP package (`win-arm64` on ARM64, `win-x64` on x64). Generated files and timestamped logs are kept separate from source files.
 
 ```powershell
 .\build.ps1
@@ -371,14 +420,16 @@ target_link_libraries(app PRIVATE audio-io::audio-io)
 | `AUDIO_IO_BUILD_TESTS` | `ON` | Build 19 deterministic CTest targets plus the optional corpus integration test |
 | `AUDIO_IO_BUILD_TOOLS` | `ON` | Build the command-line converter and diagnostic tools |
 | `AUDIO_IO_BUILD_EXAMPLES` | `ON` | Build the example programs |
-| `AUDIO_IO_ENABLE_AVX2` | `ON` | Build isolated AVX2/FMA kernels when supported; turn off for fallback validation |
+| `AUDIO_IO_ENABLE_AVX2` | `ON` | Build isolated x86 AVX2/FMA kernels when supported; turn off for fallback validation |
+| `AUDIO_IO_ENABLE_NEON` | `ON` | Build ARM64 AdvSIMD+FMA (NEON) kernels for MP3, FLAC, WAV, and resampler on AArch64 targets |
 | `AUDIO_IO_ENABLE_WMF` | `OFF` | Enable optional Windows Media Foundation MFT backend (AAC/HE-AAC/WMA on Windows) |
 
 The three build-component options above default to `OFF` when audio-io is
-included as a subproject. `AUDIO_IO_ENABLE_AVX2` remains enabled by default
-when the compiler and target architecture support it.
-Disabling `AUDIO_IO_ENABLE_AVX2` uses the scalar resampler and the MP3 SSE2
-fallback on x86; it does not disable SSE2.
+included as a subproject. `AUDIO_IO_ENABLE_AVX2` (on x86/x64) and
+`AUDIO_IO_ENABLE_NEON` (on ARM64) remain enabled by default when the compiler and
+target architecture support them. Disabling `AUDIO_IO_ENABLE_AVX2` uses the
+scalar resampler and the MP3 SSE2 fallback on x86; disabling
+`AUDIO_IO_ENABLE_NEON` forces portable scalar kernels on ARM64.
 
 ## Public C++ API
 
@@ -452,7 +503,7 @@ Implemented channel conversions:
   mono via unity-peak-safe **ITU-R BS.775** downmixing
 
 Sample-rate conversion uses a zero-copy 64-tap Kaiser-windowed sinc resampler
-with AVX2+FMA acceleration (`-104.21 dB` stopband attenuation).
+with AVX2+FMA / ARM64 NEON acceleration (`-104.21 dB` stopband attenuation).
 
 ### AudioWriter
 
@@ -613,7 +664,7 @@ Windows, Linux, and macOS:
 - True incremental WAV/RF64 streaming (8/16/24/32-bit PCM & IEEE float32/64) with O(1) seeking
 - True incremental MP3 streaming with Xing/Info gapless delay/padding trimming
 - Native FLAC and Ogg-FLAC streaming with bounded decoded-ahead queue (`bufferChunks`)
-- Optional stateful AVX2+FMA resampling across chunk boundaries (reported sample rate,
+- Optional stateful AVX2+FMA / ARM64 NEON resampling across chunk boundaries (reported sample rate,
   duration, positions, and seek targets refer to the resampled output)
 - Position reporting and seeking (O(1) for WAV/RF64, frame-accurate for MP3,
   restart-and-skip for FLAC and resampled streams)

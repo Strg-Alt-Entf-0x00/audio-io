@@ -19,6 +19,43 @@ until a version is formally released.
   and falls back to bounded buffering; requests support resampling, progress,
   cooperative cancellation, metadata warnings, and explicit existing-output
   policies.
+- Full **ARM64 (AArch64 NEON / AdvSIMD+FMA)** SIMD acceleration across MP3,
+  FLAC, Kaiser-Sinc Resampler, and WAV (MSVC ARM64 `<arm64_neon.h>`, Clang, and
+  GCC compatible, zero warnings under `-Wall -Wextra -Wpedantic -Werror`):
+  - **MP3 Encoder & Decoder NEON kernels** (`src/mp3/simd/mpeg_layer3_simd_neon.{h,c}`,
+    `mpeg_layer3_psychoacoustic_model.h`): circular polyphase analysis filterbank
+    with 4-wide DCT-32 Type-III, 4-subband forward MDCT-36, NEON `pow3/4` &
+    scalefactor quantization, `band_sq_err`, fused radix-4 + 4-wide NEON 512-pt
+    psychoacoustic FFT & Johnston SFM `log2f`, batched Lee DCT-32 synthesis with
+    `vst2q_f32` stereo interleaving, and runtime dispatch `MPEG_LAYER3_SIMD_NEON`
+    (`106.3×–158.3× RT` 1T encode — `1.46×–2.39×` faster than native ARM64
+    `libmp3lame`; `652.8×–1,665.7× RT` 1T streaming decode; `1.63×10⁻⁶–1.65×10⁻⁶`
+    RMS vs FFmpeg `mp3float`).
+  - **FLAC Codec NEON kernels** (`src/flac/flac_simd_neon.{h,cpp}`,
+    `src/flac/flac_codec.cpp`): fused 16-lag & 8-lag `float64x2_t` FMA LPC
+    autocorrelation, 16-sample `int32_t` & 64-bit `vmlal_s32` LPC residuals,
+    L1-resident 32-bit `foldAndSumResiduals32Neon` & `evalRiceSums3_32Neon`,
+    NEON Fixed 0..4 order estimator, `vuzp1q_s32`/`vst2q_s32` stereo
+    un-decorrelation, exact `int32 ↔ float` conversion, `FlacStreamEncoder`
+    NEON acceleration (`333.3× RT` L5), and `vqmovn_s32` LE16 MD5 packing (up to
+    `1,795.2× RT` 8T stereo encode, `1,266.1× RT` 1T streaming decode, **64/64
+    IETF RFC 9639 subset** + **11/11 faulty** conformance on ARM64).
+  - **Kaiser-Sinc Resampler & WAV NEON kernels** (`src/resampler/sinc_resampler_neon.cpp`,
+    `src/wave/wave_decoder.cpp`): 4-accumulator `vfmaq_f32` kernels (`mono`,
+    `stereo`, specialized 5.1/7.1 & generic multi-channel), NEON stereo↔mono
+    conversion, and 16-sample unrolled PCM-to-float WAV decoding (`591.2×–878.9× RT`
+    1T pure resampler, `1.32×–2.40×` faster than native ARM64 `FFmpeg libswresample`
+    at `-104.21 dB` stopband rejection).
+- `AUDIO_IO_ENABLE_NEON` CMake option (`ON` by default on ARM64), automatic
+  `LLVM-MinGW` + `Ninja` fallback and RAM-aware parallelism in `build.ps1`, and
+  architecture-accurate CPack ZIP naming (`win-arm64` / `win-x64`).
+
+### Fixed
+
+- Added `-municode` link flags for MinGW Unicode (`wmain`) executables
+  (`audio-io-cli`, `audio-io-example-read`) and avoided the Windows UAC
+  installer-detection heuristic (`"patch"` in `"dispatch"`) on
+  `audio-io-mp3-portable-dispatch-test` via `OUTPUT_NAME`.
 
 ## [1.1.0]
 
