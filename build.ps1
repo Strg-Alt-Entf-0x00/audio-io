@@ -85,8 +85,48 @@ function Invoke-LoggedCommand {
 $exitCode = 0
 try {
     $configureArguments = @()
+    $useNinjaMingw = $false
+    $targetArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { 'ARM64' } else { 'x64' }
+
+    if (-not $Generator) {
+        $vsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        $vsInstalled = $false
+        if (Test-Path -LiteralPath $vsWhere) {
+            $vsPath = & $vsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath 2>$null
+            if ($vsPath) { $vsInstalled = $true }
+        }
+        if (-not $vsInstalled -and (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            $clangPrefix = if ($targetArch -eq 'ARM64') { 'aarch64-w64-mingw32' } else { 'x86_64-w64-mingw32' }
+            $ccExe = "$clangPrefix-clang.exe"
+            $cxxExe = "$clangPrefix-clang++.exe"
+            if (-not (Get-Command $cxxExe -ErrorAction SilentlyContinue)) {
+                $pkgDir = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages\MartinStorsjo.LLVM-MinGW*') -ErrorAction SilentlyContinue |
+                    Select-Object -First 1
+                if ($pkgDir) {
+                    $binDir = Get-ChildItem (Join-Path $pkgDir.FullName '*\bin') -ErrorAction SilentlyContinue |
+                        Select-Object -First 1
+                    if ($binDir -and (Test-Path (Join-Path $binDir.FullName $cxxExe))) {
+                        $env:Path = "$($binDir.FullName);$env:Path"
+                    }
+                }
+            }
+            if ((Get-Command $ccExe -ErrorAction SilentlyContinue) -and (Get-Command $cxxExe -ErrorAction SilentlyContinue)) {
+                $Generator = 'Ninja'
+                $useNinjaMingw = $true
+                $configureArguments += @(
+                    "-DCMAKE_BUILD_TYPE=$Configuration",
+                    "-DCMAKE_C_COMPILER=$ccExe",
+                    "-DCMAKE_CXX_COMPILER=$cxxExe"
+                )
+            }
+        }
+    }
+
     if ($Generator) {
-        $configureArguments += @('-G', $Generator)
+        $configureArguments = @('-G', $Generator) + $configureArguments
+        if ($Generator -eq 'Ninja' -and -not ($configureArguments -contains "-DCMAKE_BUILD_TYPE=$Configuration")) {
+            $configureArguments += "-DCMAKE_BUILD_TYPE=$Configuration"
+        }
     }
     $configureArguments += @(
         '-S', $projectRoot,
@@ -105,11 +145,22 @@ try {
         $configureArguments += "-DAUDIO_IO_CORPUS_DIR=$resolvedCorpusDirectory"
     }
 
+    $parallelJobs = 4
+    try {
+        $totalRamGb = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB
+        if ($totalRamGb -ge 8) {
+            $parallelJobs = [Environment]::ProcessorCount
+        }
+    }
+    catch {
+        $parallelJobs = 4
+    }
+
     Invoke-LoggedCommand -FilePath 'cmake' -Arguments $configureArguments
     Invoke-LoggedCommand -FilePath 'cmake' -Arguments @(
         '--build', $buildDirectory,
         '--config', $Configuration,
-        '--parallel'
+        '--parallel', "$parallelJobs"
     )
     Invoke-LoggedCommand -FilePath 'ctest' -Arguments @(
         '--test-dir', $buildDirectory,

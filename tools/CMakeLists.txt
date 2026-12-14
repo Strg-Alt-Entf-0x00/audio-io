@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.20)
 
 add_executable(audio-io-cli audio_converter.cpp)
 target_link_libraries(audio-io-cli PRIVATE audio-io)
+if(MINGW)
+    target_link_options(audio-io-cli PRIVATE -municode)
+endif()
 audio_io_copy_runtime_dll(audio-io-cli)
 if(APPLE)
     set_property(TARGET audio-io-cli PROPERTY

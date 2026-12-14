@@ -64,6 +64,12 @@ target_compile_definitions(audio-io-mp3-simd-test PRIVATE
 add_executable(audio-io-mp3-portable-dispatch-test
     mp3/test_portable_simd_dispatch.c
 )
+if(WIN32)
+    # Avoid Windows UAC installer-detection heuristic triggered by "patch" in "dispatch".
+    set_target_properties(audio-io-mp3-portable-dispatch-test PROPERTIES
+        OUTPUT_NAME "audio-io-mp3-portable-simd-test"
+    )
+endif()
 target_compile_definitions(audio-io-mp3-portable-dispatch-test PRIVATE
     MPEG_LAYER3_TEST_FORCE_PORTABLE_DISPATCH=1
 )
