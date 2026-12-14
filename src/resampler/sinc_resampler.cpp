@@ -172,6 +172,22 @@ static bool has_avx2() {
     return false;
 }
 
+#if defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+  #if defined(_MSC_VER) && !defined(__clang__)
+    #include <arm64_neon.h>
+  #else
+    #include <arm_neon.h>
+  #endif
+#endif
+
+static bool has_neon() {
+#if defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    return true;
+#else
+    return false;
+#endif
+}
+
 #if defined(AUDIO_IO_HAS_AVX2)
 void resampler_process_mono_avx2(
     const float* __restrict padded_input,
@@ -187,6 +203,39 @@ void resampler_process_stereo_avx2(
     const float* __restrict padded_interleaved,
     const float* __restrict poly_table,
     size_t out_frames,
+    int L,
+    int M,
+    uint64_t start_out_frame,
+    uint64_t physical_origin,
+    float* __restrict output) noexcept;
+#endif
+
+#if defined(AUDIO_IO_HAS_NEON)
+void resampler_process_mono_neon(
+    const float* __restrict padded_input,
+    const float* __restrict poly_table,
+    size_t out_frames,
+    int L,
+    int M,
+    uint64_t start_out_frame,
+    uint64_t physical_origin,
+    float* __restrict output) noexcept;
+
+void resampler_process_stereo_neon(
+    const float* __restrict padded_interleaved,
+    const float* __restrict poly_table_stereo,
+    size_t out_frames,
+    int L,
+    int M,
+    uint64_t start_out_frame,
+    uint64_t physical_origin,
+    float* __restrict output) noexcept;
+
+void resampler_process_multi_neon(
+    const float* __restrict padded_interleaved,
+    const float* __restrict poly_table,
+    size_t out_frames,
+    size_t channel_count,
     int L,
     int M,
     uint64_t start_out_frame,
@@ -425,10 +474,14 @@ static std::vector<float> resample_mono_impl(
     size_t       input_frames,
     int          src_rate_hz,
     int          dst_rate_hz,
-    bool         use_avx2)
+    bool         use_avx2,
+    bool         use_neon)
 {
 #if !defined(AUDIO_IO_HAS_AVX2)
     (void)use_avx2;
+#endif
+#if !defined(AUDIO_IO_HAS_NEON)
+    (void)use_neon;
 #endif
     if (src_rate_hz <= 0 || dst_rate_hz <= 0) {
         return {};
@@ -483,6 +536,13 @@ static std::vector<float> resample_mono_impl(
             output.data());
     } else
 #endif
+#if defined(AUDIO_IO_HAS_NEON)
+    if (use_neon) {
+        resampler_process_mono_neon(
+            padded_input.data(), poly_table->data, out_frames, L, M, 0, 0,
+            output.data());
+    } else
+#endif
     {
         resampler_process_mono_scalar(
             padded_input.data(), poly_table->data, out_frames, L, M, 0, 0,
@@ -499,6 +559,11 @@ bool resampler_avx2_available() {
     return available;
 }
 
+bool resampler_neon_available() {
+    static const bool available = has_neon();
+    return available;
+}
+
 std::vector<float> resample_mono_with_kernel(
     const float* input,
     size_t input_frames,
@@ -507,11 +572,15 @@ std::vector<float> resample_mono_with_kernel(
     ResamplerKernel kernel)
 {
     const bool use_avx2 = kernel == ResamplerKernel::AVX2;
+    const bool use_neon = kernel == ResamplerKernel::NEON;
     if (use_avx2 && !resampler_avx2_available()) {
         return {};
     }
+    if (use_neon && !resampler_neon_available()) {
+        return {};
+    }
     return resample_mono_impl(
-        input, input_frames, src_rate_hz, dst_rate_hz, use_avx2);
+        input, input_frames, src_rate_hz, dst_rate_hz, use_avx2, use_neon);
 }
 
 } // namespace detail
@@ -524,7 +593,8 @@ std::vector<float> resample_mono(
 {
     return resample_mono_impl(
         input, input_frames, src_rate_hz, dst_rate_hz,
-        detail::resampler_avx2_available());
+        detail::resampler_avx2_available(),
+        detail::resampler_neon_available());
 }
 
 // ============================================================================
@@ -553,7 +623,8 @@ static uint64_t ceil_mul_div_u64(uint64_t value, uint64_t mul, uint64_t div) {
 StreamingSincResampler::StreamingSincResampler(
     int src_rate_hz, int dst_rate_hz, size_t channel_count)
     : channel_count_(channel_count),
-      use_avx2_(detail::resampler_avx2_available()) {
+      use_avx2_(detail::resampler_avx2_available()),
+      use_neon_(detail::resampler_neon_available()) {
     if (src_rate_hz <= 0 || dst_rate_hz <= 0 || channel_count == 0) return;
     const int divisor = std::gcd(src_rate_hz, dst_rate_hz);
     upsample_factor_ = dst_rate_hz / divisor;
@@ -646,6 +717,13 @@ std::vector<float> StreamingSincResampler::process(
                         upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
                 } else
 #endif
+#if defined(AUDIO_IO_HAS_NEON)
+                if (use_neon_) {
+                    resampler_process_mono_neon(
+                        padded_src, polyphase_table_->data, count,
+                        upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
+                } else
+#endif
                 {
                     resampler_process_mono_scalar(
                         padded_src, polyphase_table_->data, count,
@@ -659,15 +737,31 @@ std::vector<float> StreamingSincResampler::process(
                         upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
                 } else
 #endif
+#if defined(AUDIO_IO_HAS_NEON)
+                if (use_neon_) {
+                    resampler_process_stereo_neon(
+                        padded_src, polyphase_table_->data_stereo, count,
+                        upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
+                } else
+#endif
                 {
                     resampler_process_stereo_scalar(
                         padded_src, polyphase_table_->data, count,
                         upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
                 }
             } else {
-                resampler_process_multi_scalar(
-                    padded_src, polyphase_table_->data, count, channel_count_,
-                    upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
+#if defined(AUDIO_IO_HAS_NEON)
+                if (use_neon_) {
+                    resampler_process_multi_neon(
+                        padded_src, polyphase_table_->data, count, channel_count_,
+                        upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
+                } else
+#endif
+                {
+                    resampler_process_multi_scalar(
+                        padded_src, polyphase_table_->data, count, channel_count_,
+                        upsample_factor_, downsample_factor_, start_out, phys_origin, dst);
+                }
             }
         };
 
@@ -766,6 +860,14 @@ std::vector<float> StreamingSincResampler::process(
                 physical_origin_, output.data());
         } else
 #endif
+#if defined(AUDIO_IO_HAS_NEON)
+        if (use_neon_) {
+            resampler_process_mono_neon(
+                input_buffer_.data(), polyphase_table_->data, out_frames,
+                upsample_factor_, downsample_factor_, next_output_frame_,
+                physical_origin_, output.data());
+        } else
+#endif
         {
             resampler_process_mono_scalar(
                 input_buffer_.data(), polyphase_table_->data, out_frames,
@@ -781,6 +883,14 @@ std::vector<float> StreamingSincResampler::process(
                 physical_origin_, output.data());
         } else
 #endif
+#if defined(AUDIO_IO_HAS_NEON)
+        if (use_neon_) {
+            resampler_process_stereo_neon(
+                input_buffer_.data(), polyphase_table_->data_stereo, out_frames,
+                upsample_factor_, downsample_factor_, next_output_frame_,
+                physical_origin_, output.data());
+        } else
+#endif
         {
             resampler_process_stereo_scalar(
                 input_buffer_.data(), polyphase_table_->data, out_frames,
@@ -788,10 +898,20 @@ std::vector<float> StreamingSincResampler::process(
                 physical_origin_, output.data());
         }
     } else {
-        resampler_process_multi_scalar(
-            input_buffer_.data(), polyphase_table_->data, out_frames,
-            channel_count_, upsample_factor_, downsample_factor_,
-            next_output_frame_, physical_origin_, output.data());
+#if defined(AUDIO_IO_HAS_NEON)
+        if (use_neon_) {
+            resampler_process_multi_neon(
+                input_buffer_.data(), polyphase_table_->data, out_frames,
+                channel_count_, upsample_factor_, downsample_factor_,
+                next_output_frame_, physical_origin_, output.data());
+        } else
+#endif
+        {
+            resampler_process_multi_scalar(
+                input_buffer_.data(), polyphase_table_->data, out_frames,
+                channel_count_, upsample_factor_, downsample_factor_,
+                next_output_frame_, physical_origin_, output.data());
+        }
     }
 
     next_output_frame_ += out_frames;
@@ -840,7 +960,15 @@ std::vector<float> stereo_to_mono(const float* input, size_t input_frames) {
 
     std::vector<float> mono(input_frames);
     float* __restrict dst = mono.data();
-    for (size_t i = 0; i < input_frames; ++i) {
+    size_t i = 0;
+#if defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    const float32x4_t half = vdupq_n_f32(0.5f);
+    for (; i + 3 < input_frames; i += 4) {
+        const float32x4x2_t lr = vld2q_f32(input + i * 2);
+        vst1q_f32(dst + i, vmulq_f32(vaddq_f32(lr.val[0], lr.val[1]), half));
+    }
+#endif
+    for (; i < input_frames; ++i) {
         dst[i] = (input[i * 2] + input[i * 2 + 1]) * 0.5f;
     }
     return mono;
@@ -853,7 +981,15 @@ std::vector<float> mono_to_stereo(const float* input, size_t input_frames) {
 
     std::vector<float> stereo(input_frames * 2);
     float* __restrict dst = stereo.data();
-    for (size_t i = 0; i < input_frames; ++i) {
+    size_t i = 0;
+#if defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    for (; i + 3 < input_frames; i += 4) {
+        const float32x4_t v = vld1q_f32(input + i);
+        const float32x4x2_t lr = {{v, v}};
+        vst2q_f32(dst + i * 2, lr);
+    }
+#endif
+    for (; i < input_frames; ++i) {
         const float v = input[i];
         dst[i * 2]     = v;
         dst[i * 2 + 1] = v;

@@ -42,6 +42,7 @@ bool valid_output(const std::vector<float>& output, size_t expected_frames) {
 
 bool check_rate_matrix() {
     const bool has_avx2 = audio_io::resampler::detail::resampler_avx2_available();
+    const bool has_neon = audio_io::resampler::detail::resampler_neon_available();
     double maximum_difference = 0.0;
 
     for (const int source_rate : kSampleRates) {
@@ -69,7 +70,7 @@ bool check_rate_matrix() {
                 return false;
             }
 
-            if (!has_avx2) {
+            if (!has_avx2 && !has_neon) {
                 for (size_t i = 0; i < scalar.size(); ++i) {
                     if (std::fabs(static_cast<double>(scalar[i]) -
                                   automatic[i]) > 2.0e-5) {
@@ -82,32 +83,36 @@ bool check_rate_matrix() {
                 continue;
             }
 
-            const auto avx2 =
+            const auto simd_kernel = has_avx2
+                ? audio_io::resampler::detail::ResamplerKernel::AVX2
+                : audio_io::resampler::detail::ResamplerKernel::NEON;
+            const char* simd_name = has_avx2 ? "AVX2" : "NEON";
+            const auto simd_out =
                 audio_io::resampler::detail::resample_mono_with_kernel(
                     input.data(), input.size(), source_rate, destination_rate,
-                    audio_io::resampler::detail::ResamplerKernel::AVX2);
-            if (!valid_output(avx2, expected_frames)) {
-                std::cerr << "AVX2 resampling failed for " << source_rate
+                    simd_kernel);
+            if (!valid_output(simd_out, expected_frames)) {
+                std::cerr << simd_name << " resampling failed for " << source_rate
                           << " -> " << destination_rate << " Hz.\n";
                 return false;
             }
 
-            for (size_t i = 0; i < avx2.size(); ++i) {
+            for (size_t i = 0; i < simd_out.size(); ++i) {
                 const double difference =
-                    std::fabs(static_cast<double>(scalar[i]) - avx2[i]);
+                    std::fabs(static_cast<double>(scalar[i]) - simd_out[i]);
                 maximum_difference =
                     std::max(maximum_difference, difference);
                 if (difference > 2.0e-5) {
-                    std::cerr << "AVX2 differs from Scalar at " << source_rate
+                    std::cerr << simd_name << " differs from Scalar at " << source_rate
                               << " -> " << destination_rate << " Hz, sample "
                               << i << ": " << difference << '\n';
                     return false;
                 }
             }
-            for (size_t i = 0; i < avx2.size(); ++i) {
-                if (std::fabs(static_cast<double>(avx2[i]) -
+            for (size_t i = 0; i < simd_out.size(); ++i) {
+                if (std::fabs(static_cast<double>(simd_out[i]) -
                               automatic[i]) > 2.0e-5) {
-                    std::cerr << "Automatic kernel differs from AVX2 for "
+                    std::cerr << "Automatic kernel differs from " << simd_name << " for "
                               << source_rate << " -> " << destination_rate
                               << " Hz.\n";
                     return false;
@@ -118,8 +123,10 @@ bool check_rate_matrix() {
 
     std::cout << "Validated all " << std::size(kSampleRates) * std::size(kSampleRates)
               << " standard-rate conversions; AVX2 "
-              << (has_avx2 ? "available" : "unavailable");
-    if (has_avx2) {
+              << (has_avx2 ? "available" : "unavailable")
+              << ", NEON "
+              << (has_neon ? "available" : "unavailable");
+    if (has_avx2 || has_neon) {
         std::cout << ", maximum Scalar difference "
                   << maximum_difference;
     }
@@ -243,8 +250,10 @@ double median(std::vector<double> values) {
 }
 
 bool run_benchmark() {
-    if (!audio_io::resampler::detail::resampler_avx2_available()) {
-        std::cout << "AVX2 unavailable; benchmark skipped.\n";
+    const bool has_avx2 = audio_io::resampler::detail::resampler_avx2_available();
+    const bool has_neon = audio_io::resampler::detail::resampler_neon_available();
+    if (!has_avx2 && !has_neon) {
+        std::cout << "AVX2/NEON unavailable; benchmark skipped.\n";
         return true;
     }
 
@@ -254,14 +263,16 @@ bool run_benchmark() {
     constexpr int repetitions = 7;
     const auto input = make_signal(source_rate, input_frames);
     using Kernel = audio_io::resampler::detail::ResamplerKernel;
+    const Kernel simd_kernel = has_avx2 ? Kernel::AVX2 : Kernel::NEON;
+    const char* simd_label = has_avx2 ? "AVX2:  " : "NEON:  ";
 
     std::vector<double> scalar_times;
-    std::vector<double> avx2_times;
+    std::vector<double> simd_times;
     scalar_times.reserve(repetitions);
-    avx2_times.reserve(repetitions);
+    simd_times.reserve(repetitions);
 
     for (int i = 0; i < repetitions; ++i) {
-        for (const Kernel kernel : {Kernel::Scalar, Kernel::AVX2}) {
+        for (const Kernel kernel : {Kernel::Scalar, simd_kernel}) {
             const auto start = std::chrono::steady_clock::now();
             const auto output =
                 audio_io::resampler::detail::resample_mono_with_kernel(
@@ -276,18 +287,18 @@ bool run_benchmark() {
             if (kernel == Kernel::Scalar) {
                 scalar_times.push_back(elapsed);
             } else {
-                avx2_times.push_back(elapsed);
+                simd_times.push_back(elapsed);
             }
         }
     }
 
     const double scalar_median = median(scalar_times);
-    const double avx2_median = median(avx2_times);
+    const double simd_median = median(simd_times);
     std::cout << "48 kHz -> 44.1 kHz, 10 s input, median of "
               << repetitions << " runs:\n"
               << "  Scalar: " << scalar_median << " s\n"
-              << "  AVX2:   " << avx2_median << " s\n"
-              << "  Speedup: " << scalar_median / avx2_median << "x\n";
+              << "  " << simd_label << " " << simd_median << " s\n"
+              << "  Speedup: " << scalar_median / simd_median << "x\n";
     return true;
 }
 

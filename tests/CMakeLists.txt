@@ -132,6 +132,14 @@ if(AUDIO_IO_AVX2_OPTIONS)
         AUDIO_IO_HAS_AVX2=1
     )
 endif()
+if(AUDIO_IO_NEON_ENABLED)
+    target_sources(audio-io-resampler-test PRIVATE
+        ../src/resampler/sinc_resampler_neon.cpp
+    )
+    target_compile_definitions(audio-io-resampler-test PRIVATE
+        AUDIO_IO_HAS_NEON=1
+    )
+endif()
 
 if(UNIX)
     foreach(test_target IN ITEMS

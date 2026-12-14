@@ -22,10 +22,12 @@ struct PolyphaseTable;
 
 enum class ResamplerKernel {
     Scalar,
-    AVX2
+    AVX2,
+    NEON
 };
 
 bool resampler_avx2_available();
+bool resampler_neon_available();
 
 std::vector<float> resample_mono_with_kernel(
     const float* input,
@@ -70,6 +72,7 @@ private:
     uint64_t physical_origin_ = 0;
     bool finished_ = false;
     bool use_avx2_ = false;
+    bool use_neon_ = false;
     std::vector<float> input_buffer_;
     std::shared_ptr<const detail::PolyphaseTable> polyphase_table_;
 };
