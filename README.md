@@ -359,6 +359,10 @@ dispatch, magic-byte container detection, and unified cross-platform
 
 The PowerShell build script auto-detects Visual Studio MSVC (or falls back automatically to `LLVM-MinGW` + `Ninja` when Visual Studio Build Tools are absent, including Windows ARM64), builds the library, runs the test suite, validates the installed CMake package with an independent consumer, installs the SDK, and creates a versioned ZIP package (`win-arm64` on ARM64, `win-x64` on x64). Generated files and timestamped logs are kept separate from source files.
 
+Before configuring, it detects CMake caches that point to an earlier project or
+build location. If the project was moved, only the affected generated build
+directory is recreated automatically.
+
 ```powershell
 .\build.ps1
 .\build.ps1 -Configuration Debug
