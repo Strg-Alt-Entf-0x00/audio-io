@@ -171,7 +171,9 @@ option(AUDIO_IO_ENABLE_AVX2 "Build isolated AVX2/FMA kernels when supported" ON)
 set(AUDIO_IO_AVX2_OPTIONS "")
 set(AUDIO_IO_AVX2_FMA_OPTIONS "")
 if(AUDIO_IO_ENABLE_AVX2 AND
-   CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x64|X64|x86_64|i.86|x86)$")
+   NOT CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64" AND
+   (CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x64|X64|x86_64|i.86|x86|X86)$" OR
+    CMAKE_VS_PLATFORM_NAME MATCHES "^(Win32|x64)$"))
     if(MSVC)
         check_c_compiler_flag("/arch:AVX2" AUDIO_IO_C_HAS_ARCH_AVX2)
         check_cxx_compiler_flag("/arch:AVX2" AUDIO_IO_CXX_HAS_ARCH_AVX2)
@@ -307,6 +309,12 @@ else()
     target_compile_definitions(audio-io PUBLIC AUDIO_IO_STATIC)
 endif()
 
+set_target_properties(audio-io PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+
 # ============================================================================
 # Runtime DLL Handling
 # ============================================================================
@@ -434,6 +442,10 @@ if(PROJECT_IS_TOP_LEVEL)
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|AARCH64|aarch64)$" OR
            CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64")
             set(CPACK_SYSTEM_NAME "win-arm64")
+        elseif(CMAKE_VS_PLATFORM_NAME STREQUAL "Win32" OR
+               CMAKE_SIZEOF_VOID_P EQUAL 4 OR
+               CMAKE_SYSTEM_PROCESSOR MATCHES "^(i.86|x86|X86)$")
+            set(CPACK_SYSTEM_NAME "win-x86")
         else()
             set(CPACK_SYSTEM_NAME "win-x64")
         endif()

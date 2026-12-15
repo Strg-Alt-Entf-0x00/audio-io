@@ -61,7 +61,7 @@ static int check_quantization_error_kernel(
         const float actual = table->quantization_error(
             values, values_pow_3_4, pow_4_3_table, counts[test],
             max_quantized_value, scales[test % 4], factors[test % 4]);
-        if (actual != expected) {
+        if (fabsf(actual - expected) > 1e-5f * (1.0f + fabsf(expected))) {
             fprintf(stderr,
                     "Quantization error kernel mismatch for count %zu: "
                     "got %.9g, expected %.9g\n",

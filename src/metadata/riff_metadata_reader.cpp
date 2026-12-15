@@ -5,6 +5,8 @@
 #include "riff_metadata_reader.h"
 #include "../io/file_reader.h"
 #include <cstring>
+#include <fstream>
+#include <vector>
 
 namespace audio_io {
 namespace metadata {
@@ -283,20 +285,119 @@ std::optional<AudioMetadata> RiffMetadataReader::readFromMemory(const uint8_t* d
 // ===================================================================
 
 std::optional<AudioMetadata> RiffMetadataReader::readFromFile(const std::filesystem::path& filePath) {
-    // Read file using portable I/O
-    auto fileDataResult = io::readEntireFile(filePath);
-    
-    if (!fileDataResult) {
+    std::ifstream file(filePath, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) {
         return std::nullopt;
     }
-    
-    const auto& fileData = *fileDataResult;
-    
-    if (fileData.size() < 12) {
+    const std::streamoff endPos = file.tellg();
+    if (endPos < 12) {
         return std::nullopt;
     }
-    
-    return readFromMemory(fileData.data(), fileData.size());
+    const uint64_t fileSize = static_cast<uint64_t>(endPos);
+    file.seekg(0, std::ios::beg);
+
+    uint8_t riffBuf[12]{};
+    if (!file.read(reinterpret_cast<char*>(riffBuf), 12) || file.gcount() != 12) {
+        return std::nullopt;
+    }
+    const bool isRiff = std::memcmp(riffBuf, "RIFF", 4) == 0;
+    const bool isRf64 = std::memcmp(riffBuf, "RF64", 4) == 0;
+    if ((!isRiff && !isRf64) || std::memcmp(riffBuf + 8, "WAVE", 4) != 0) {
+        return std::nullopt;
+    }
+
+    auto readU64LE = [](const uint8_t* p) -> uint64_t {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) {
+            v |= static_cast<uint64_t>(p[i]) << (8 * i);
+        }
+        return v;
+    };
+
+    AudioMetadata metadata;
+    uint64_t ds64DataSize = 0;
+    bool hasDs64 = false;
+    std::vector<uint8_t> lastInfoList;
+
+    uint64_t offset = 12;
+    while (offset + 8 <= fileSize) {
+        file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        uint8_t hdr[8]{};
+        if (!file.read(reinterpret_cast<char*>(hdr), 8) || file.gcount() != 8) {
+            break;
+        }
+        const uint32_t rawSize = readUInt32LE(hdr + 4);
+        const uint64_t chunkDataOffset = offset + 8;
+        uint64_t effectiveSize = static_cast<uint64_t>(rawSize);
+
+        if (isRf64 && !hasDs64 && std::memcmp(hdr, "ds64", 4) == 0 && rawSize >= 28 &&
+            chunkDataOffset + rawSize <= fileSize) {
+            uint8_t dsBuf[28]{};
+            if (file.read(reinterpret_cast<char*>(dsBuf), 28) && file.gcount() == 28) {
+                ds64DataSize = readU64LE(dsBuf + 8);
+                hasDs64 = true;
+            }
+        } else if (isRf64 && hasDs64 && rawSize == 0xFFFFFFFFu && std::memcmp(hdr, "data", 4) == 0) {
+            effectiveSize = ds64DataSize;
+        }
+
+        if (effectiveSize > fileSize - chunkDataOffset) {
+            break;
+        }
+
+        if (std::memcmp(hdr, "LIST", 4) == 0 && effectiveSize >= 4 && effectiveSize <= 16u * 1024u * 1024u) {
+            char listType[4]{};
+            if (file.read(listType, 4) && file.gcount() == 4 && std::memcmp(listType, "INFO", 4) == 0) {
+                lastInfoList.resize(static_cast<size_t>(effectiveSize));
+                std::memcpy(lastInfoList.data(), listType, 4);
+                const size_t rem = static_cast<size_t>(effectiveSize) - 4;
+                if (rem == 0 ||
+                    (file.read(reinterpret_cast<char*>(lastInfoList.data() + 4), static_cast<std::streamsize>(rem)) &&
+                     static_cast<size_t>(file.gcount()) == rem)) {
+                    // Keep last INFO list to match readFromMemory behavior
+                } else {
+                    lastInfoList.clear();
+                }
+            }
+        } else if (std::memcmp(hdr, "bext", 4) == 0 && effectiveSize >= 602 && effectiveSize <= 1024u * 1024u) {
+            std::vector<uint8_t> bextBuf(602);
+            if (file.read(reinterpret_cast<char*>(bextBuf.data()), 602) && file.gcount() == 602) {
+                auto readStr = [](const uint8_t* src, size_t maxLen) {
+                    size_t len = 0;
+                    while (len < maxLen && src[len] != '\0') len++;
+                    return std::string(reinterpret_cast<const char*>(src), len);
+                };
+                const uint8_t* bextData = bextBuf.data();
+                metadata.bwf.description = readStr(bextData, 256);
+                metadata.bwf.originator = readStr(bextData + 256, 32);
+                metadata.bwf.originatorReference = readStr(bextData + 288, 32);
+                metadata.bwf.originationDate = readStr(bextData + 320, 10);
+                metadata.bwf.originationTime = readStr(bextData + 330, 8);
+                uint32_t timeRefLow = readUInt32LE(bextData + 338);
+                uint32_t timeRefHigh = readUInt32LE(bextData + 342);
+                metadata.bwf.timeReference = (static_cast<uint64_t>(timeRefHigh) << 32) | timeRefLow;
+                metadata.bwf.version = static_cast<uint16_t>(bextData[346] | (bextData[347] << 8));
+                metadata.bwf.umid.assign(reinterpret_cast<const char*>(bextData + 348), 64);
+                while (!metadata.bwf.umid.empty() && metadata.bwf.umid.back() == '\0') {
+                    metadata.bwf.umid.pop_back();
+                }
+                metadata.bwf.hasData = true;
+            }
+        }
+
+        const uint64_t padding = effectiveSize & 1u;
+        if (padding > fileSize - (chunkDataOffset + effectiveSize)) {
+            break;
+        }
+        offset = chunkDataOffset + effectiveSize + padding;
+    }
+
+    if (!lastInfoList.empty()) {
+        parseInfoListChunk(lastInfoList.data(), lastInfoList.size(), 0,
+                           static_cast<uint32_t>(lastInfoList.size()), metadata);
+    }
+
+    return metadata;
 }
 
 } // namespace metadata

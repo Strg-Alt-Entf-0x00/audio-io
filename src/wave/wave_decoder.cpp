@@ -4,11 +4,15 @@
 
 #include "wave_decoder.h"
 #include "../io/file_reader.h"
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <fstream>
 #include <limits>
+#include <utility>
 #include <new>
 #include <stdexcept>
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <immintrin.h>
 #elif defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -278,11 +282,143 @@ Expected<AudioFormat, AudioError> WaveDecoder::readFormat(std::span<const uint8_
 }
 
 Expected<AudioFormat, AudioError> WaveDecoder::readFormat(const std::filesystem::path& filePath) {
-    auto fileDataResult = readEntireFile(filePath);
-    if (!fileDataResult) {
-        return makeUnexpected(fileDataResult.error());
+    std::ifstream file(filePath, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) {
+        return makeUnexpected(AudioError{"Failed to open WAV file: " + filePath.string(), 0});
     }
-    return readFormat(std::span<const uint8_t>{*fileDataResult});
+    const std::streamoff endPos = file.tellg();
+    if (endPos < 12) {
+        return makeUnexpected(AudioError{"File too small to be valid WAV", 0});
+    }
+    const uint64_t fileSize = static_cast<uint64_t>(endPos);
+    file.seekg(0, std::ios::beg);
+
+    uint8_t riffBuf[12]{};
+    if (!file.read(reinterpret_cast<char*>(riffBuf), 12) || file.gcount() != 12) {
+        return makeUnexpected(AudioError{"Failed to read WAV header", 0});
+    }
+    const bool isRiff = std::memcmp(riffBuf, "RIFF", 4) == 0;
+    const bool isRf64 = std::memcmp(riffBuf, "RF64", 4) == 0;
+    if (!isRiff && !isRf64) {
+        return makeUnexpected(AudioError{"Not a valid WAV file (missing RIFF/RF64)", 0});
+    }
+    if (std::memcmp(riffBuf + 8, "WAVE", 4) != 0) {
+        return makeUnexpected(AudioError{"Not a valid WAV file (missing WAVE)", 0});
+    }
+
+    uint64_t ds64DataSize = 0;
+    bool hasDs64 = false;
+    std::vector<std::pair<std::array<char, 4>, uint64_t>> ds64Table;
+
+    bool foundFmt = false;
+    AudioFormat format{};
+    bool foundData = false;
+    uint64_t dataChunkOffset = 0;
+    uint64_t dataChunkSize = 0;
+
+    uint64_t offset = 12;
+    while (offset + 8 <= fileSize) {
+        file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        uint8_t hdr[8]{};
+        if (!file.read(reinterpret_cast<char*>(hdr), 8) || file.gcount() != 8) {
+            break;
+        }
+        const uint32_t rawSize = readUint32LE(hdr + 4);
+        const uint64_t payloadOffset = offset + 8;
+        uint64_t effectiveSize = static_cast<uint64_t>(rawSize);
+
+        if (isRf64 && !hasDs64 && std::memcmp(hdr, "ds64", 4) == 0 && rawSize >= 28 &&
+            payloadOffset + rawSize <= fileSize) {
+            const size_t readLen = static_cast<size_t>(std::min<uint64_t>(rawSize, 65536u));
+            std::vector<uint8_t> dsBuf(readLen);
+            if (file.read(reinterpret_cast<char*>(dsBuf.data()), static_cast<std::streamsize>(readLen)) &&
+                static_cast<size_t>(file.gcount()) == readLen) {
+                ds64DataSize = readUint64LE(dsBuf.data() + 8);
+                const uint32_t tableLen = readUint32LE(dsBuf.data() + 24);
+                size_t tableOff = 28;
+                for (uint32_t ti = 0; ti < tableLen && tableOff + 12 <= readLen; ++ti, tableOff += 12) {
+                    std::array<char, 4> tid{};
+                    std::memcpy(tid.data(), dsBuf.data() + tableOff, 4);
+                    ds64Table.emplace_back(tid, readUint64LE(dsBuf.data() + tableOff + 4));
+                }
+                hasDs64 = true;
+            }
+        } else if (isRf64 && hasDs64 && rawSize == 0xFFFFFFFFu) {
+            if (std::memcmp(hdr, "data", 4) == 0) {
+                effectiveSize = ds64DataSize;
+            } else {
+                for (const auto& entry : ds64Table) {
+                    if (std::memcmp(hdr, entry.first.data(), 4) == 0) {
+                        effectiveSize = entry.second;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!foundFmt && std::memcmp(hdr, "fmt ", 4) == 0) {
+            if (effectiveSize > fileSize - payloadOffset) {
+                return makeUnexpected(AudioError{"Truncated WAV fmt chunk", 0});
+            }
+            if (effectiveSize > 1024u * 1024u) {
+                return makeUnexpected(AudioError{"WAV fmt chunk unexpectedly large", 0});
+            }
+            std::vector<uint8_t> fmtBuf(static_cast<size_t>(effectiveSize));
+            if (effectiveSize > 0 &&
+                (!file.read(reinterpret_cast<char*>(fmtBuf.data()), static_cast<std::streamsize>(effectiveSize)) ||
+                 static_cast<uint64_t>(file.gcount()) != effectiveSize)) {
+                return makeUnexpected(AudioError{"Failed to read WAV fmt chunk", 0});
+            }
+            auto fmtRes = parseFmtChunk(fmtBuf.data(), fmtBuf.size());
+            if (!fmtRes) {
+                return makeUnexpected(fmtRes.error());
+            }
+            format = *fmtRes;
+            foundFmt = true;
+        } else if (!foundData && std::memcmp(hdr, "data", 4) == 0) {
+            dataChunkOffset = payloadOffset;
+            dataChunkSize = effectiveSize;
+            foundData = true;
+        }
+
+        if (foundFmt && foundData) {
+            break;
+        }
+        if (effectiveSize > fileSize - payloadOffset) {
+            break;
+        }
+        const uint64_t padding = effectiveSize & 1u;
+        if (padding > fileSize - (payloadOffset + effectiveSize)) {
+            break;
+        }
+        offset = payloadOffset + effectiveSize + padding;
+    }
+
+    if (!foundFmt) {
+        return makeUnexpected(AudioError{"WAV file missing fmt chunk", 0});
+    }
+    if (!foundData) {
+        return makeUnexpected(AudioError{"WAV file missing data chunk", 0});
+    }
+    if (dataChunkOffset > fileSize || dataChunkSize > fileSize - dataChunkOffset) {
+        return makeUnexpected(AudioError{"Truncated WAV data chunk", 0});
+    }
+
+    const int bytesPerFrame = format.bytesPerSampleFrame();
+    if (bytesPerFrame == 0) {
+        return makeUnexpected(AudioError{"Invalid WAV format", 0});
+    }
+    if (dataChunkSize % static_cast<uint64_t>(bytesPerFrame) != 0) {
+        return makeUnexpected(AudioError{
+            "WAV data chunk ends with an incomplete sample frame", 0});
+    }
+    if (dataChunkSize / static_cast<uint64_t>(bytesPerFrame) >
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return makeUnexpected(AudioError{"WAV data chunk frame count overflow", 0});
+    }
+
+    format.totalSampleFrames = static_cast<int64_t>(dataChunkSize / static_cast<uint64_t>(bytesPerFrame));
+    return format;
 }
 
 // Convert samples to normalized float
@@ -368,7 +504,7 @@ void WaveDecoder::convertInt8ToFloat(const uint8_t* input, float* output, size_t
 
 // 16-bit PCM: signed -32768 to 32767
 void WaveDecoder::convertInt16ToFloat(const uint8_t* input, float* output, size_t sampleCount) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
     size_t i = 0;
     __m128 scale = _mm_set1_ps(1.0f / 32768.0f);
     

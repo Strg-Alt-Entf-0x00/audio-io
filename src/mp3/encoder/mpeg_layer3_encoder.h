@@ -221,7 +221,7 @@ mpeg_layer3_encoder *mpeg_layer3_encoder_create(
             powf((float)magnitude, 4.0f / 3.0f);
     }
 
-#if defined(_WIN32)
+#if defined(_MSC_VER)
     char *trace_path = NULL;
     size_t trace_path_length = 0;
     if (_dupenv_s(
@@ -232,7 +232,7 @@ mpeg_layer3_encoder *mpeg_layer3_encoder_create(
 #endif
     if (trace_path && trace_path[0] != '\0') {
         int trace_opened = 0;
-#if defined(_WIN32)
+#if defined(_MSC_VER)
         trace_opened = fopen_s(&enc->trace_file, trace_path, "w") == 0;
 #else
         enc->trace_file = fopen(trace_path, "w");
@@ -258,7 +258,7 @@ mpeg_layer3_encoder *mpeg_layer3_encoder_create(
             fputc('\n', enc->trace_file);
         }
     }
-#if defined(_WIN32)
+#if defined(_MSC_VER)
     free(trace_path);
 #endif
     return enc;

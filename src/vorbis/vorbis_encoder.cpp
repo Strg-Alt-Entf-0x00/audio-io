@@ -93,40 +93,52 @@ constexpr float kFloor1FromDbLookup[256] = {
     8.2788260e-01f, 8.8168307e-01f, 9.3897980e-01f, 1.0000000e+00f
 };
 
-// LSB-first Vorbis bitstream writer.
+// Fast 64-bit LSB-first Vorbis bitstream writer.
 class BitWriter {
 public:
-    void writeBits(uint32_t value, int bits) {
-        for (int i = 0; i < bits; ++i) {
-            if (bitPos_ == 0) {
-                bytes_.push_back(0);
-            }
-            if ((value >> i) & 1u) {
-                bytes_.back() |= static_cast<uint8_t>(1u << bitPos_);
-            }
-            bitPos_ = (bitPos_ + 1) & 7;
+    BitWriter() {
+        bytes_.reserve(1024);
+    }
+
+    inline void writeBits(uint32_t value, int bits) {
+        if (bits <= 0) return;
+        const uint64_t mask = (bits >= 32) ? 0xFFFFFFFFull : ((uint64_t{1} << bits) - 1ull);
+        bitBuf_ |= (static_cast<uint64_t>(value) & mask) << bitCount_;
+        bitCount_ += bits;
+        while (bitCount_ >= 8) {
+            bytes_.push_back(static_cast<uint8_t>(bitBuf_ & 0xFFu));
+            bitBuf_ >>= 8;
+            bitCount_ -= 8;
         }
     }
 
     void writeBytes(const uint8_t* data, size_t size) {
+        if (bitCount_ == 0) {
+            bytes_.insert(bytes_.end(), data, data + size);
+            return;
+        }
         for (size_t i = 0; i < size; ++i) {
             writeBits(data[i], 8);
         }
     }
 
     std::vector<uint8_t> takeBytes() {
-        bitPos_ = 0;
+        if (bitCount_ > 0) {
+            bytes_.push_back(static_cast<uint8_t>(bitBuf_ & 0xFFu));
+            bitBuf_ = 0;
+            bitCount_ = 0;
+        }
         return std::move(bytes_);
     }
 
     size_t bitCount() const noexcept {
-        if (bytes_.empty()) return 0;
-        return (bytes_.size() - 1) * 8 + (bitPos_ == 0 ? 8 : static_cast<size_t>(bitPos_));
+        return bytes_.size() * 8 + static_cast<size_t>(bitCount_);
     }
 
 private:
     std::vector<uint8_t> bytes_;
-    int bitPos_ = 0;
+    uint64_t bitBuf_ = 0;
+    int bitCount_ = 0;
 };
 
 int ilog(int v) noexcept {
@@ -493,38 +505,55 @@ int smpteToVorbisChannel(int channels, int vorbisCh) noexcept {
     }
 }
 
-// Balanced ternary decomposition of an integer `v` into `passes` digits in {-1, 0, +1}
-// such that v == sum_{p=0}^{passes-1} digit[p] * 3^p.
-// Returns digits shifted by +1 -> {0, 1, 2} corresponding to {-1, 0, +1}.
-void encodeBalancedTernary(int v, int passes, int* outDigits012) noexcept {
-    int x = v;
-    for (int p = 0; p < passes; ++p) {
-        int r = x % 3;
-        if (r < 0) r += 3;
-        int d = 0;
-        if (r == 0) {
-            d = 0;
-        } else if (r == 1) {
-            d = 1;
-            x -= 1;
-        } else { // r == 2
-            d = -1;
-            x += 1;
-        }
-        x /= 3;
-        outDigits012[p] = d + 1; // 0 => -1, 1 => 0, 2 => +1
-    }
+// Decompose integer `q` in [-1093..+1093] into 5 mixed-radix balanced digits:
+//   d0 in [-1..+1] (mod 3,  step 1)
+//   d1 in [-4..+4] (mod 9,  step 3)
+//   d2 in [-1..+1] (mod 3,  step 27)
+//   d3 in [-1..+1] (mod 3,  step 81)
+//   d4 in [-4..+4] (        step 243)
+// Satisfies: q == d0 + 3*d1 + 27*d2 + 81*d3 + 243*d4 identically.
+// Outputs non-negative codebook indices shifted by half-range (+1 for mod 3, +4 for mod 9).
+void encodeMixedRadix(int q, int outIdx[5]) noexcept {
+    int x = q;
+    // Pass 0: mod 3 -> {-1, 0, +1} shifted to {0, 1, 2}
+    int r = x % 3;
+    if (r < 0) r += 3;
+    int d0 = (r == 2) ? -1 : r;
+    x = (x - d0) / 3;
+    outIdx[0] = d0 + 1;
+
+    // Pass 1: mod 9 -> {-4..+4} shifted to {0..8}
+    r = x % 9;
+    if (r < 0) r += 9;
+    int d1 = (r > 4) ? (r - 9) : r;
+    x = (x - d1) / 9;
+    outIdx[1] = d1 + 4;
+
+    // Pass 2: mod 3 -> {-1, 0, +1}
+    r = x % 3;
+    if (r < 0) r += 3;
+    int d2 = (r == 2) ? -1 : r;
+    x = (x - d2) / 3;
+    outIdx[2] = d2 + 1;
+
+    // Pass 3: mod 3 -> {-1, 0, +1}
+    r = x % 3;
+    if (r < 0) r += 3;
+    int d3 = (r == 2) ? -1 : r;
+    x = (x - d3) / 3;
+    outIdx[3] = d3 + 1;
+
+    // Pass 4: remaining in {-4..+4}
+    outIdx[4] = std::clamp(x, -4, 4) + 4;
 }
 
-// Lookup 1 index for balanced ternary vector of dimension `dim` (each coord in {0, 1, 2}):
-// Vorbis lookup_type=1 unpacks dim j via: idx = (entry / 3^j) % 3.
-// So entry = sum_{j=0}^{dim-1} coord[j] * 3^j.
-uint32_t packTernarySymbol(const int* coords012, int dim) noexcept {
+// Vorbis lookup_type=1 packs dim j via: entry = sum_{j=0}^{dim-1} coord[j] * radix^j.
+uint32_t packRadixSymbol(const int* coords, int dim, uint32_t radix) noexcept {
     uint32_t sym = 0;
     uint32_t mul = 1;
     for (int j = 0; j < dim; ++j) {
-        sym += static_cast<uint32_t>(coords012[j]) * mul;
-        mul *= 3u;
+        sym += static_cast<uint32_t>(coords[j]) * mul;
+        mul *= radix;
     }
     return sym;
 }
@@ -532,34 +561,53 @@ uint32_t packTernarySymbol(const int* coords012, int dim) noexcept {
 constexpr int kShortN = 256;
 constexpr int kLongN = 2048;
 constexpr int kShortPartSize = 16;
-constexpr int kLongPartSize = 32;
+constexpr int kLongPartSize = 16;
 constexpr int kNumResidueClasses = 8; // classes 0..7
-constexpr int kNumResiduePasses = 7;  // passes 0..6 (3^0..3^6 = 1..729, covers [-1093..+1093])
+constexpr int kNumResiduePasses = 5;  // passes 0..4 (covers [-1093..+1093])
 constexpr int kMaxQuantAbs = 1093;
 
-// Cascade bitmask per residue class:
-// class 0: 0 passes (all zeros)
-// class c (1..7): passes 0..(c-1) active -> covers [-((3^c - 1)/2) .. +((3^c - 1)/2)]
+// Multi-alphabet direct-VQ cascade:
+//   class 0: max=0    -> 0 passes
+//   class 1: max<=1   -> 1 pass  (book 2: dim=4, {-1..+1}, step=1,  81 entries)
+//   class 2: max<=2   -> 1 pass  (book 3: dim=4, {-2..+2}, step=1, 625 entries)
+//   class 3: max<=4   -> 1 pass  (book 4: dim=2, {-4..+4}, step=1,  81 entries)
+//   class 4: max<=13  -> 2 passes (books 5,6: step=1,3)
+//   class 5: max<=40  -> 3 passes (books 5,6,7: step=1,3,27)
+//   class 6: max<=121 -> 4 passes (books 5,6,7,8: step=1,3,27,81)
+//   class 7: max<=1093-> 5 passes (books 5,6,7,8,9: step=1,3,27,81,243)
 constexpr uint8_t kClassCascade[kNumResidueClasses] = {
-    0x00, 0x01, 0x03, 0x07, 0x0F, 0x1F, 0x3F, 0x7F
+    0x00, 0x01, 0x01, 0x01, 0x03, 0x07, 0x0F, 0x1F
 };
 constexpr int kClassMaxVal[kNumResidueClasses] = {
-    0, 1, 4, 13, 40, 121, 364, 1093
-};
-constexpr int kPassStep[kNumResiduePasses] = {
-    1, 3, 9, 27, 81, 243, 729
-};
-constexpr int kPassDim[kNumResiduePasses] = {
-    4, 4, 4, 2, 2, 2, 2
+    0, 1, 2, 4, 13, 40, 121, 1093
 };
 
 // Book IDs in Setup Header:
 //   0: Floor 1 Y zigzag scalar book (dim=1, 256 entries)
 //   1: Residue classword book (dim=2, 64 entries = 8^2)
-//   2..8: Residue pass 0..6 VQ books (lookup_type=1)
+//   2..9: Residue VQ books (lookup_type=1)
 constexpr uint8_t kFloorBookId = 0;
 constexpr uint8_t kClassBookId = 1;
-constexpr uint8_t kPassBookBaseId = 2;
+constexpr uint8_t kBookC1P0    = 2; // dim=4, radix=3, step=1
+constexpr uint8_t kBookC2P0    = 3; // dim=4, radix=5, step=1
+constexpr uint8_t kBookC3P0    = 4; // dim=2, radix=9, step=1
+constexpr uint8_t kBookBaseP0  = 5; // dim=2, radix=3, step=1
+constexpr uint8_t kBookBaseP1  = 6; // dim=2, radix=9, step=3
+constexpr uint8_t kBookBaseP2  = 7; // dim=2, radix=3, step=27
+constexpr uint8_t kBookBaseP3  = 8; // dim=2, radix=3, step=81
+constexpr uint8_t kBookBaseP4  = 9; // dim=2, radix=9, step=243
+constexpr int kTotalCodebooks  = 10;
+
+constexpr uint8_t kClassPassBook[kNumResidueClasses][kNumResiduePasses] = {
+    { 0,           0,           0,           0,           0           }, // class 0
+    { kBookC1P0,   0,           0,           0,           0           }, // class 1
+    { kBookC2P0,   0,           0,           0,           0           }, // class 2
+    { kBookC3P0,   0,           0,           0,           0           }, // class 3
+    { kBookBaseP0, kBookBaseP1, 0,           0,           0           }, // class 4
+    { kBookBaseP0, kBookBaseP1, kBookBaseP2, 0,           0           }, // class 5
+    { kBookBaseP0, kBookBaseP1, kBookBaseP2, kBookBaseP3, 0           }, // class 6
+    { kBookBaseP0, kBookBaseP1, kBookBaseP2, kBookBaseP3, kBookBaseP4 }, // class 7
+};
 
 } // namespace
 
@@ -573,6 +621,9 @@ struct VorbisStreamEncoder::Impl {
     float floorScaleBias = 1.0f;
     float deadZone = 0.50f;
     float cutoffRatio = 1.0f;
+    float qualityNorm = 0.55f; // [0..1] mapped from quality [-0.1..1.0]
+    int shortEndBin = kShortN / 2;
+    int longEndBin = kLongN / 2;
 
     detail::VorbisMdctPlan mdctShort;
     detail::VorbisMdctPlan mdctLong;
@@ -582,7 +633,7 @@ struct VorbisStreamEncoder::Impl {
     Floor1Spec floorShort;
     Floor1Spec floorLong;
     std::vector<EncCodebook> books;
-    std::array<float, kNumResiduePasses> actualPassStep{};
+    float actualBaseStep = 0.25f;
 
     ogg::OggStreamMuxer muxer;
 
@@ -601,11 +652,44 @@ struct VorbisStreamEncoder::Impl {
     int64_t currCenter = 0;
     int64_t granulePos = 0;
 
-    // Scratch buffers for encoding one frame.
+    // Reusable scratch buffers for encoding one frame (zero per-frame heap churn).
     std::vector<float> windowed;
     std::vector<std::vector<float>> mdctBins;
     std::vector<std::vector<float>> floorCurves;
+    std::vector<std::vector<float>> normResScratch;
     std::vector<std::vector<int>> quantRes;
+    std::vector<std::vector<int>> classesScratch;
+    std::vector<std::vector<int>> digitsScratch;
+
+    // Gentle per-frequency psychoacoustic floor multiplier: flat up to 5 kHz,
+    // smoothly follows upper-frequency auditory masking sensitivity.
+    float perceptualFloorMultiplier(float freqHz) const noexcept {
+        if (freqHz <= 5000.0f) return 1.0f;
+        const float relaxation = 1.0f - 0.78f * qualityNorm;
+        const float fKhz = freqHz * 0.001f;
+        float boostDb = 0.0f;
+        if (fKhz <= 12.0f) {
+            boostDb = (fKhz - 5.0f) * 0.35f * relaxation;
+        } else {
+            boostDb = (2.45f + (fKhz - 12.0f) * 0.75f) * relaxation;
+        }
+        return std::pow(10.0f, boostDb * 0.05f);
+    }
+
+    // Terhardt ATH amplitude floor scaled to Vorbis 1/N-normalized MDCT bins.
+    float athFloorAmplitude(float freqHz, int halfN) const noexcept {
+        const float fKhz = std::clamp(freqHz * 0.001f, 0.04f, 20.0f);
+        const float fc = std::min(fKhz, 12.0f);
+        float athDb = 3.64f * std::pow(fc, -0.8f)
+                    - 6.5f * std::exp(-0.6f * (fc - 3.3f) * (fc - 3.3f))
+                    + 0.001f * fc * fc * fc * fc;
+        if (fKhz > 12.0f) athDb += 2.2f * (fKhz - 12.0f);
+        const float refSpl = 78.0f + 24.0f * qualityNorm;
+        const float dbFs = athDb - refSpl;
+        const float lin = std::pow(10.0f, dbFs * 0.05f);
+        const float mdctScale = 1.0f / std::sqrt(static_cast<float>(halfN) * 2.0f);
+        return lin * mdctScale;
+    }
 
     void configureQuality() {
         float q = std::clamp(options.quality, -0.1f, 1.0f);
@@ -613,7 +697,6 @@ struct VorbisStreamEncoder::Impl {
             // Map stereo-equivalent nominal bitrate to quality scale [-0.1..1.0].
             const float perCh = static_cast<float>(options.targetBitrateKbps) /
                                 static_cast<float>(std::max(1, channels));
-            // ~32 kbps/ch -> q=0.0, ~80 kbps/ch -> q=0.5, ~250 kbps/ch -> q=1.0
             if (perCh <= 32.0f) {
                 q = -0.1f + 0.1f * std::clamp((perCh - 20.0f) / 12.0f, 0.0f, 1.0f);
             } else if (perCh <= 96.0f) {
@@ -624,24 +707,40 @@ struct VorbisStreamEncoder::Impl {
             q = std::clamp(q, -0.1f, 1.0f);
         }
 
-        // Quantization fineness and masking dead-zone mapped smoothly across quality:
-        // Higher quality -> smaller quantization step relative to local floor.
-        // At q=1.0: baseDelta=0.10 (ultra-transparent, >55 dB SNR)
-        // At q=0.5: baseDelta=0.32 (~130-170 kbps stereo, crisp & clean)
-        // At q=0.0: baseDelta=0.72 (~70-96 kbps stereo)
+        // Calibrated for Xiph Vorbis VBR quality curve (~90-105 kbps @ q=0.3,
+        // ~125-145 kbps @ q=0.5, ~165-190 kbps @ q=0.7, transparent @ q=1.0).
         const float t = std::clamp((q + 0.1f) / 1.1f, 0.0f, 1.0f);
-        baseDelta = static_cast<float>(0.85 * std::pow(0.115, static_cast<double>(t)));
-        deadZone = 0.56f - 0.10f * t; // 0.56 at low q -> 0.46 at high q
-        cutoffRatio = (t < 0.35f) ? (0.72f + 0.28f * (t / 0.35f)) : 1.0f;
-        floorScaleBias = 1.0f;
+        qualityNorm = t;
+        baseDelta = static_cast<float>(1.65 * std::pow(0.088, static_cast<double>(t)));
+        deadZone = 0.62f - 0.16f * t; // 0.62 at low q -> 0.46 at high q
+
+        // Quality-scaled bandwidth cutoff (Hz) aligned to Nyquist.
+        const float nyquist = 0.5f * static_cast<float>(std::max(8000, sampleRate));
+        float targetCutoffHz = nyquist;
+        if (q < 0.75f) {
+            const float u = std::clamp((q + 0.1f) / 0.85f, 0.0f, 1.0f);
+            targetCutoffHz = 15800.0f + 5400.0f * u; // 15.8 kHz @ q=-0.1 -> 19.6 kHz @ q=0.5 -> 21.2 kHz @ q=0.75
+        }
+        cutoffRatio = std::clamp(targetCutoffHz / nyquist, 0.65f, 1.0f);
+
+        auto alignPart = [](int bins, int partSize, int maxBins) {
+            int aligned = ((bins + partSize - 1) / partSize) * partSize;
+            return std::clamp(aligned, partSize, maxBins);
+        };
+        shortEndBin = alignPart(
+            static_cast<int>(std::round(static_cast<float>(kShortN / 2) * cutoffRatio)),
+            kShortPartSize, kShortN / 2);
+        longEndBin = alignPart(
+            static_cast<int>(std::round(static_cast<float>(kLongN / 2) * cutoffRatio)),
+            kLongPartSize, kLongN / 2);
+        floorScaleBias = 1.10f - 0.15f * t;
     }
 
     void buildCodebooks() {
         books.clear();
-        books.resize(static_cast<size_t>(kPassBookBaseId + kNumResiduePasses));
+        books.resize(static_cast<size_t>(kTotalCodebooks));
 
         // Book 0: Floor 1 zigzag Y-value scalar book (256 entries).
-        // Strongly favor small deltas near predicted curve (0, 1, 2, 3...).
         {
             EncCodebook& b = books[kFloorBookId];
             b.dimensions = 1;
@@ -656,22 +755,19 @@ struct VorbisStreamEncoder::Impl {
         }
 
         // Book 1: Residue classword book (dim=2, 64 entries = 8 * 8).
-        // Class 0 (zero partition) and Class 1-2 dominate typical music spectra.
         {
             EncCodebook& b = books[kClassBookId];
             b.dimensions = 2;
             b.entries = 64;
             b.lookupType = 0;
             constexpr double kClassProb[8] = {
-                0.42, 0.24, 0.16, 0.09, 0.05, 0.025, 0.01, 0.005
+                0.42, 0.24, 0.16, 0.10, 0.055, 0.017, 0.006, 0.002
             };
             std::vector<double> w(64);
             for (int c0 = 0; c0 < 8; ++c0) {
                 for (int c1 = 0; c1 < 8; ++c1) {
-                    // Vorbis classword packs first partition in MSB base-8, second in LSB:
-                    //   idx = c0 * 8 + c1
                     double p = kClassProb[c0] * kClassProb[c1];
-                    if (c0 == c1) p *= 1.5; // adjacent partitions strongly correlate
+                    if (c0 == c1) p *= 1.85;
                     w[static_cast<size_t>(c0 * 8 + c1)] = p;
                 }
             }
@@ -679,41 +775,55 @@ struct VorbisStreamEncoder::Impl {
             b.buildCodes();
         }
 
-        // Books 2..8: Balanced-ternary VQ books for Residue passes 0..6.
-        // We pack `delta` via Vorbis float32 and read back the exact unpacked float
-        // so encoder and decoder share bit-identical step sizes!
-        for (int p = 0; p < kNumResiduePasses; ++p) {
-            EncCodebook& b = books[static_cast<size_t>(kPassBookBaseId + p)];
-            const int dim = kPassDim[p];
-            const float step = unpackVorbisFloat32(
-                packVorbisFloat32(baseDelta * static_cast<float>(kPassStep[p])));
-            actualPassStep[static_cast<size_t>(p)] = step;
+        // Helper to build a symmetric lookup_type=1 VQ codebook for {-halfR..+halfR}^dim.
+        // Because halfR is always a power of 2 (1, 2, or 4), -halfR * step has the exact
+        // same 21-bit mantissa as step, so minimumValue + halfR * deltaValue == 0.0f bit-exact.
+        actualBaseStep = unpackVorbisFloat32(packVorbisFloat32(baseDelta));
+
+        auto buildVqBook = [&](uint8_t id, int dim, int halfR, float stepScale,
+                               const std::vector<double>& absProbs, int maxLen) {
+            EncCodebook& b = books[id];
+            const uint32_t radix = static_cast<uint32_t>(2 * halfR + 1);
+            uint32_t entries = 1;
+            for (int d = 0; d < dim; ++d) entries *= radix;
+            const float step = unpackVorbisFloat32(packVorbisFloat32(actualBaseStep * stepScale));
 
             b.dimensions = static_cast<uint16_t>(dim);
-            b.entries = (dim == 4) ? 81u : 9u;
+            b.entries = entries;
             b.lookupType = 1;
-            b.minimumValue = -step;
+            b.minimumValue = -static_cast<float>(halfR) * step;
             b.deltaValue = step;
-            b.valueBits = 2;
-            b.multiplicands = {0u, 1u, 2u}; // -> {-step, 0, +step}
+            b.valueBits = static_cast<uint8_t>(std::max(1, ilog(static_cast<int>(radix - 1))));
+            b.multiplicands.resize(radix);
+            for (uint32_t m = 0; m < radix; ++m) b.multiplicands[m] = m;
 
-            // Probability model: 0 is more frequent than +-1, especially on finer passes.
-            const double pZero = (p == 0) ? 0.56 : (p == 1 ? 0.50 : 0.44);
-            const double pNonZero = 0.5 * (1.0 - pZero);
-            std::vector<double> w(b.entries);
-            for (uint32_t e = 0; e < b.entries; ++e) {
+            std::vector<double> w(entries);
+            for (uint32_t e = 0; e < entries; ++e) {
                 double prob = 1.0;
                 uint32_t tmp = e;
                 for (int d = 0; d < dim; ++d) {
-                    const uint32_t digit = tmp % 3u;
-                    tmp /= 3u;
-                    prob *= (digit == 1u) ? pZero : pNonZero;
+                    const int val = static_cast<int>(tmp % radix) - halfR;
+                    tmp /= radix;
+                    const int aval = std::abs(val);
+                    prob *= (aval == 0) ? absProbs[0] : (0.5 * absProbs[static_cast<size_t>(aval)]);
                 }
                 w[e] = prob;
             }
-            b.lengths = buildHuffmanLengths(w, 14);
+            b.lengths = buildHuffmanLengths(w, maxLen);
             b.buildCodes();
-        }
+        };
+
+        // Direct single-pass VQ books for the 3 dominant classes (1, 2, 3):
+        buildVqBook(kBookC1P0,   4, 1,   1.0f, {0.72, 0.28}, 15);
+        buildVqBook(kBookC2P0,   4, 2,   1.0f, {0.56, 0.30, 0.14}, 18);
+        buildVqBook(kBookC3P0,   2, 4,   1.0f, {0.42, 0.27, 0.16, 0.09, 0.06}, 14);
+
+        // Multi-pass mixed-radix VQ books for high-dynamic-range classes (4..7):
+        buildVqBook(kBookBaseP0, 2, 1,   1.0f, {0.48, 0.52}, 10);
+        buildVqBook(kBookBaseP1, 2, 4,   3.0f, {0.54, 0.24, 0.11, 0.065, 0.045}, 14);
+        buildVqBook(kBookBaseP2, 2, 1,  27.0f, {0.82, 0.18}, 10);
+        buildVqBook(kBookBaseP3, 2, 1,  81.0f, {0.90, 0.10}, 10);
+        buildVqBook(kBookBaseP4, 2, 4, 243.0f, {0.86, 0.07, 0.035, 0.02, 0.015}, 14);
     }
 
     void buildFloors() {
@@ -801,13 +911,13 @@ struct VorbisStreamEncoder::Impl {
             for (int c = 0; c < kNumResidueClasses; ++c) {
                 for (int p = 0; p < 8; ++p) {
                     if (kClassCascade[c] & (1u << p)) {
-                        bw.writeBits(static_cast<uint32_t>(kPassBookBaseId + p), 8);
+                        bw.writeBits(static_cast<uint32_t>(kClassPassBook[c][p]), 8);
                     }
                 }
             }
         };
-        writeResidue(kShortN / 2, kShortPartSize);
-        writeResidue(kLongN / 2, kLongPartSize);
+        writeResidue(shortEndBin, kShortPartSize);
+        writeResidue(longEndBin, kLongPartSize);
 
         // Mappings (2: short, long)
         bw.writeBits(1, 6);
@@ -955,9 +1065,12 @@ struct VorbisStreamEncoder::Impl {
 
         bw.writeBits(1, 1); // nonzero = 1
 
-        // Estimate smooth target amplitude at each anchor X_list[i] by taking
-        // geometric/RMS-blended energy across the neighborhood around X_list[i].
-        std::vector<int> yTarget(numPts, 0);
+        // Estimate smooth target amplitude at each anchor X_list[i] via geometric/RMS
+        // blend, then apply Bark-domain upward & broadband simultaneous masking so
+        // inaudible -65 dB HF noise floors are masked rather than wasting bits.
+        std::vector<float> anchorEnv(numPts, 0.0f);
+        std::vector<float> anchorFreq(numPts, 0.0f);
+        float maxAnchorRms = 0.0f;
         for (size_t sIdx = 0; sIdx < numPts; ++sIdx) {
             const int idx = spec.sortOrder[sIdx];
             const int x = spec.xList[static_cast<size_t>(idx)];
@@ -972,17 +1085,46 @@ struct VorbisStreamEncoder::Impl {
             const int hi = std::clamp((x + xNext + 1) / 2, lo + 1, halfN);
 
             double sumSq = 0.0;
-            float peak = 0.0f;
+            double sumLog = 0.0;
+            const int count = hi - lo;
             for (int k = lo; k < hi; ++k) {
                 const float a = std::abs(spectrum[k]);
                 sumSq += static_cast<double>(a) * static_cast<double>(a);
-                if (a > peak) peak = a;
             }
-            const float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(hi - lo)));
-            // Keep floor slightly below local peak so normalized residue stays compact
-            // around O(1..4), maximizing balanced-ternary VQ efficiency!
-            const float targetAmp = std::max(rms * 0.72f, peak * 0.28f) * floorScaleBias;
-            yTarget[static_cast<size_t>(idx)] = ampToFloorIndex(targetAmp);
+            const float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(count)));
+            if (rms > maxAnchorRms) maxAnchorRms = rms;
+            const float logFloor = std::max(rms * 0.08f, 1e-8f);
+            for (int k = lo; k < hi; ++k) {
+                const float a = std::max(std::abs(spectrum[k]), logFloor);
+                sumLog += std::log(static_cast<double>(a));
+            }
+            const float geom = static_cast<float>(std::exp(sumLog / static_cast<double>(count)));
+            anchorEnv[sIdx] = std::sqrt(geom * rms);
+            anchorFreq[sIdx] = (static_cast<float>(x) + 0.5f) *
+                               (0.5f * static_cast<float>(sampleRate) / static_cast<float>(halfN));
+        }
+
+        // Simultaneous masking spread across sorted Bark anchors:
+        //   - Upward masking: -14 dB/anchor at low q -> -24 dB/anchor at high q
+        //   - Broadband masking: -38 dB below frame peak band at low q -> -64 dB at high q
+        const float upwardMask = std::pow(10.0f, -(14.0f + 10.0f * qualityNorm) * 0.05f);
+        const float broadMaskBase = std::pow(10.0f, -(38.0f + 26.0f * qualityNorm) * 0.05f);
+        std::vector<int> yTarget(numPts, 0);
+        float spreadMask = 0.0f;
+        for (size_t sIdx = 0; sIdx < numPts; ++sIdx) {
+            const int idx = spec.sortOrder[sIdx];
+            const float freqHz = anchorFreq[sIdx];
+            const float hfMult = perceptualFloorMultiplier(freqHz);
+            const float athAmp = athFloorAmplitude(freqHz, halfN);
+            const float broadMask = maxAnchorRms * broadMaskBase * hfMult;
+            const float maskedAmp = std::max({
+                anchorEnv[sIdx] * floorScaleBias * hfMult,
+                spreadMask,
+                broadMask,
+                athAmp
+            });
+            spreadMask = std::max(spreadMask * upwardMask, anchorEnv[sIdx] * upwardMask);
+            yTarget[static_cast<size_t>(idx)] = ampToFloorIndex(maskedAmp);
         }
 
         // Write Y[0] and Y[1] (8 bits each since range = 256).
@@ -1063,29 +1205,30 @@ struct VorbisStreamEncoder::Impl {
     }
 
     // Quantize normalized residue and encode via Residue 1.
-    void encodeResidue1(BitWriter& bw, int halfN, int partSize,
+    void encodeResidue1(BitWriter& bw, int halfN, int endBin, int partSize,
                         const std::vector<bool>& channelActive) {
-        std::vector<int> activeCh;
-        for (int ch = 0; ch < channels; ++ch) {
-            if (channelActive[static_cast<size_t>(ch)]) activeCh.push_back(ch);
+        int activeCh[8];
+        int chCount = 0;
+        for (int ch = 0; ch < channels && chCount < 8; ++ch) {
+            if (channelActive[static_cast<size_t>(ch)]) activeCh[chCount++] = ch;
         }
-        const int chCount = static_cast<int>(activeCh.size());
         if (chCount == 0) return;
 
-        const int numParts = halfN / partSize;
+        const int numParts = endBin / partSize;
         const int cutoffBin = std::clamp(
             static_cast<int>(std::round(static_cast<float>(halfN) * cutoffRatio)),
-            partSize, halfN);
-        const float invStep = 1.0f / actualPassStep[0];
+            partSize, endBin);
+        const float invStep = 1.0f / actualBaseStep;
+        const float hzPerBin = 0.5f * static_cast<float>(sampleRate) / static_cast<float>(halfN);
 
         // 1. Normalize spectrum by Floor 1 curve per active channel.
-        std::vector<std::vector<float>> normRes(
-            static_cast<size_t>(chCount), std::vector<float>(static_cast<size_t>(halfN), 0.0f));
+        normResScratch.resize(static_cast<size_t>(chCount));
         for (int ci = 0; ci < chCount; ++ci) {
-            const int ch = activeCh[static_cast<size_t>(ci)];
+            const int ch = activeCh[ci];
             const auto& spec = mdctBins[static_cast<size_t>(ch)];
             const auto& fl = floorCurves[static_cast<size_t>(ch)];
-            auto& nr = normRes[static_cast<size_t>(ci)];
+            auto& nr = normResScratch[static_cast<size_t>(ci)];
+            nr.assign(static_cast<size_t>(endBin), 0.0f);
             for (int k = 0; k < cutoffBin; ++k) {
                 const float f = fl[static_cast<size_t>(k)];
                 if (f > 1e-12f) {
@@ -1096,9 +1239,10 @@ struct VorbisStreamEncoder::Impl {
 
         // 1b. Forward square-polar stereo coupling in the NORMALIZED residue domain
         //     (exact inverse of Vorbis I spec §4.3.4, which uncouples BEFORE dot-product with Floor 1!).
-        if (useCoupling && chCount == 2 && activeCh[0] == 0 && activeCh[1] == 1) {
-            auto& L = normRes[0];
-            auto& R = normRes[1];
+        const bool coupledPair = (useCoupling && chCount == 2 && activeCh[0] == 0 && activeCh[1] == 1);
+        if (coupledPair) {
+            auto& L = normResScratch[0];
+            auto& R = normResScratch[1];
             for (int k = 0; k < cutoffBin; ++k) {
                 const float l = L[static_cast<size_t>(k)];
                 const float r = R[static_cast<size_t>(k)];
@@ -1116,24 +1260,34 @@ struct VorbisStreamEncoder::Impl {
             }
         }
 
-        // 1c. Quantize (coupled) normalized residue with dead-zone.
+        // 1c. Unbiased dead-zone quantization: [-dz, +dz) -> 0, otherwise nearest integer.
         quantRes.resize(static_cast<size_t>(chCount));
-        std::vector<std::vector<int>> classes(
-            static_cast<size_t>(chCount), std::vector<int>(static_cast<size_t>(numParts), 0));
+        classesScratch.resize(static_cast<size_t>(chCount));
 
         for (int ci = 0; ci < chCount; ++ci) {
             auto& qv = quantRes[static_cast<size_t>(ci)];
-            qv.assign(static_cast<size_t>(halfN), 0);
-            const auto& nr = normRes[static_cast<size_t>(ci)];
+            qv.assign(static_cast<size_t>(endBin), 0);
+            classesScratch[static_cast<size_t>(ci)].assign(static_cast<size_t>(numParts), 0);
+            const auto& nr = normResScratch[static_cast<size_t>(ci)];
+            const bool isAngleCh = (coupledPair && ci == 1);
+            const float angleRelax = 1.0f - 0.78f * qualityNorm;
 
             const float maxQuantF = static_cast<float>(kMaxQuantAbs);
             for (int k = 0; k < cutoffBin; ++k) {
                 const float scaled = nr[static_cast<size_t>(k)] * invStep;
                 const float absS = std::abs(scaled);
+                float dz = deadZone;
+                if (isAngleCh) {
+                    const float fHz = (static_cast<float>(k) + 0.5f) * hzPerBin;
+                    if (fHz > 5000.0f) {
+                        const float hf = std::min((fHz - 5000.0f) / 10000.0f, 1.0f);
+                        dz = std::min(0.90f, deadZone + 0.22f * hf * angleRelax);
+                    }
+                }
                 int q = 0;
-                if (std::isfinite(absS) && absS >= deadZone) {
-                    const float clamped = std::min(absS + (1.0f - deadZone), maxQuantF);
-                    q = static_cast<int>(std::floor(clamped));
+                if (std::isfinite(absS) && absS >= dz) {
+                    const float rounded = std::min(std::max(1.0f, std::floor(absS + 0.5f)), maxQuantF);
+                    q = static_cast<int>(rounded);
                     if (scaled < 0.0f) q = -q;
                 }
                 qv[static_cast<size_t>(k)] = std::clamp(q, -kMaxQuantAbs, kMaxQuantAbs);
@@ -1142,10 +1296,7 @@ struct VorbisStreamEncoder::Impl {
 
         // Enforce exact square-polar coupling geometric invariant:
         // Since |L| <= |M| and |R| <= |M|, |A| = |L - R| <= 2*|M|.
-        // In particular, qM == 0 MUST imply qA == 0 (prevents impossible polar bins,
-        // saves bitrate, improves SNR, and guarantees bit-exact compatibility with
-        // both Xiph libvorbis and FFmpeg's x86 SSE sign-bit coupling decoder).
-        if (useCoupling && chCount == 2 && activeCh[0] == 0 && activeCh[1] == 1) {
+        if (coupledPair) {
             auto& qM = quantRes[0];
             auto& qA = quantRes[1];
             for (int k = 0; k < cutoffBin; ++k) {
@@ -1159,12 +1310,13 @@ struct VorbisStreamEncoder::Impl {
             }
         }
 
+        // Partition class selection + lazy mixed-radix decomposition ONLY for classes >= 4.
+        bool hasHighClass = false;
         for (int ci = 0; ci < chCount; ++ci) {
             const auto& qv = quantRes[static_cast<size_t>(ci)];
-            // Pick minimum class covering each partition's peak |q|.
             for (int p = 0; p < numParts; ++p) {
-                int maxAbs = 0;
                 const int base = p * partSize;
+                int maxAbs = 0;
                 for (int i = 0; i < partSize; ++i) {
                     const int a = std::abs(qv[static_cast<size_t>(base + i)]);
                     if (a > maxAbs) maxAbs = a;
@@ -1173,39 +1325,42 @@ struct VorbisStreamEncoder::Impl {
                 while (cls < kNumResidueClasses - 1 && maxAbs > kClassMaxVal[cls]) {
                     ++cls;
                 }
-                classes[static_cast<size_t>(ci)][static_cast<size_t>(p)] = cls;
+                if (cls >= 4) hasHighClass = true;
+                classesScratch[static_cast<size_t>(ci)][static_cast<size_t>(p)] = cls;
             }
         }
 
-        // Precompute balanced-ternary digits per sample for all active channels.
-        // digits[ci][k * kNumResiduePasses + pass] in {0, 1, 2}.
-        std::vector<std::vector<int>> digits(static_cast<size_t>(chCount));
-        for (int ci = 0; ci < chCount; ++ci) {
-            digits[static_cast<size_t>(ci)].assign(
-                static_cast<size_t>(halfN) * kNumResiduePasses, 1);
-            for (int k = 0; k < halfN; ++k) {
-                const int q = quantRes[static_cast<size_t>(ci)][static_cast<size_t>(k)];
-                if (q != 0) {
-                    encodeBalancedTernary(
-                        q, kNumResiduePasses,
-                        &digits[static_cast<size_t>(ci)][static_cast<size_t>(k) * kNumResiduePasses]);
+        if (hasHighClass) {
+            digitsScratch.resize(static_cast<size_t>(chCount));
+            for (int ci = 0; ci < chCount; ++ci) {
+                auto& chDig = digitsScratch[static_cast<size_t>(ci)];
+                chDig.resize(static_cast<size_t>(endBin) * kNumResiduePasses);
+                const auto& qv = quantRes[static_cast<size_t>(ci)];
+                for (int p = 0; p < numParts; ++p) {
+                    if (classesScratch[static_cast<size_t>(ci)][static_cast<size_t>(p)] < 4) continue;
+                    const int base = p * partSize;
+                    for (int i = 0; i < partSize; ++i) {
+                        encodeMixedRadix(
+                            qv[static_cast<size_t>(base + i)],
+                            &chDig[static_cast<size_t>(base + i) * kNumResiduePasses]);
+                    }
                 }
             }
         }
 
         // 2. Write Residue 1 passes (spec section 8.6.2):
-        // Classword book has dim = 2 -> `classvalsPerWord = 2`.
         const EncCodebook& classBook = books[kClassBookId];
         constexpr int kCpw = 2;
+        const int maxPasses = hasHighClass ? kNumResiduePasses : 1;
 
-        for (int pass = 0; pass < kNumResiduePasses; ++pass) {
+        for (int pass = 0; pass < maxPasses; ++pass) {
             int p = 0;
             while (p < numParts) {
                 if (pass == 0) {
                     for (int ci = 0; ci < chCount; ++ci) {
-                        const int c0 = classes[static_cast<size_t>(ci)][static_cast<size_t>(p)];
+                        const int c0 = classesScratch[static_cast<size_t>(ci)][static_cast<size_t>(p)];
                         const int c1 = (p + 1 < numParts)
-                            ? classes[static_cast<size_t>(ci)][static_cast<size_t>(p + 1)]
+                            ? classesScratch[static_cast<size_t>(ci)][static_cast<size_t>(p + 1)]
                             : 0;
                         const uint32_t cw = static_cast<uint32_t>(c0 * kNumResidueClasses + c1);
                         classBook.writeSymbol(bw, cw);
@@ -1214,21 +1369,36 @@ struct VorbisStreamEncoder::Impl {
 
                 for (int k = 0; k < kCpw && p < numParts; ++k, ++p) {
                     for (int ci = 0; ci < chCount; ++ci) {
-                        const int cls = classes[static_cast<size_t>(ci)][static_cast<size_t>(p)];
+                        const int cls = classesScratch[static_cast<size_t>(ci)][static_cast<size_t>(p)];
                         if ((kClassCascade[cls] & (1u << pass)) == 0) continue;
 
-                        const EncCodebook& vq = books[static_cast<size_t>(kPassBookBaseId + pass)];
-                        const int dim = kPassDim[pass];
+                        const uint8_t bookId = kClassPassBook[cls][pass];
+                        const EncCodebook& vq = books[bookId];
+                        const int dim = static_cast<int>(vq.dimensions);
+                        const uint32_t radix = static_cast<uint32_t>(vq.multiplicands.size());
                         const int base = p * partSize;
-                        const auto& chDig = digits[static_cast<size_t>(ci)];
 
-                        for (int offset = 0; offset < partSize; offset += dim) {
-                            int coords[4] = {1, 1, 1, 1};
-                            for (int d = 0; d < dim; ++d) {
-                                coords[d] = chDig[static_cast<size_t>(base + offset + d) * kNumResiduePasses + pass];
+                        if (cls <= 3) {
+                            // Direct single-pass VQ (pass == 0): shift q by halfR directly!
+                            const int halfR = static_cast<int>(radix >> 1);
+                            const auto& qv = quantRes[static_cast<size_t>(ci)];
+                            for (int offset = 0; offset < partSize; offset += dim) {
+                                int coords[4];
+                                for (int d = 0; d < dim; ++d) {
+                                    coords[d] = qv[static_cast<size_t>(base + offset + d)] + halfR;
+                                }
+                                vq.writeSymbol(bw, packRadixSymbol(coords, dim, radix));
                             }
-                            const uint32_t sym = packTernarySymbol(coords, dim);
-                            vq.writeSymbol(bw, sym);
+                        } else {
+                            // Multi-pass mixed-radix VQ for high-dynamic-range partitions (cls 4..7).
+                            const auto& chDig = digitsScratch[static_cast<size_t>(ci)];
+                            for (int offset = 0; offset < partSize; offset += dim) {
+                                int coords[2];
+                                for (int d = 0; d < dim; ++d) {
+                                    coords[d] = chDig[static_cast<size_t>(base + offset + d) * kNumResiduePasses + pass];
+                                }
+                                vq.writeSymbol(bw, packRadixSymbol(coords, dim, radix));
+                            }
                         }
                     }
                 }
@@ -1287,15 +1457,17 @@ struct VorbisStreamEncoder::Impl {
         }
 
         // 5. Encode Residue 1 for all active channels.
-        encodeResidue1(bw, halfN, partSize, chActive);
+        const int endBin = blockFlag ? longEndBin : shortEndBin;
+        encodeResidue1(bw, halfN, endBin, partSize, chActive);
 
         return bw.takeBytes();
     }
 
     void trimConsumedPcm() {
-        // Keep at least kLongN samples behind currCenter.
+        // Keep at least kLongN samples behind currCenter; compact in batches
+        // to avoid frequent front-erases on large buffers.
         const int64_t keepFrom = currCenter - kLongN;
-        if (keepFrom > pcmBaseIndex + kLongN) {
+        if (keepFrom >= pcmBaseIndex + kLongN * 2) {
             const size_t drop = static_cast<size_t>(keepFrom - pcmBaseIndex);
             for (int ch = 0; ch < channels; ++ch) {
                 auto& v = pcm[static_cast<size_t>(ch)];
@@ -1441,21 +1613,27 @@ Expected<std::vector<uint8_t>, AudioError> VorbisStreamEncoder::encodeChunk(
     }
 
     const int chCount = impl_->channels;
-    for (int vch = 0; vch < chCount; ++vch) {
-        auto& dst = impl_->pcm[static_cast<size_t>(vch)];
-        const size_t oldSize = dst.size();
-        dst.resize(oldSize + sampleFrameCount);
-        const int srcCh = smpteToVorbisChannel(chCount, vch);
-        for (size_t f = 0; f < sampleFrameCount; ++f) {
-            const float s = interleavedPcm[f * static_cast<size_t>(chCount) + static_cast<size_t>(srcCh)];
-            dst[oldSize + f] = std::isfinite(s) ? std::clamp(s, -16.0f, 16.0f) : 0.0f;
-        }
-    }
-    impl_->totalInputFrames += static_cast<int64_t>(sampleFrameCount);
-
     std::vector<uint8_t> outBytes;
-    auto res = impl_->pumpFrames(false, outBytes);
-    if (!res) return Unexpected(res.error());
+    constexpr size_t kMaxSliceFrames = 16384;
+    size_t offset = 0;
+    while (offset < sampleFrameCount) {
+        const size_t slice = std::min(kMaxSliceFrames, sampleFrameCount - offset);
+        const float* slicePtr = interleavedPcm + offset * static_cast<size_t>(chCount);
+        for (int vch = 0; vch < chCount; ++vch) {
+            auto& dst = impl_->pcm[static_cast<size_t>(vch)];
+            const size_t oldSize = dst.size();
+            dst.resize(oldSize + slice);
+            const int srcCh = smpteToVorbisChannel(chCount, vch);
+            for (size_t f = 0; f < slice; ++f) {
+                const float s = slicePtr[f * static_cast<size_t>(chCount) + static_cast<size_t>(srcCh)];
+                dst[oldSize + f] = std::isfinite(s) ? std::clamp(s, -16.0f, 16.0f) : 0.0f;
+            }
+        }
+        impl_->totalInputFrames += static_cast<int64_t>(slice);
+        auto res = impl_->pumpFrames(false, outBytes);
+        if (!res) return Unexpected(res.error());
+        offset += slice;
+    }
     return outBytes;
 }
 

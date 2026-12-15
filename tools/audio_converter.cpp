@@ -1,4 +1,5 @@
 #include <audio_io/audio_reader.h>
+#include <audio_io/audio_transcoder.h>
 #include <audio_io/audio_writer.h>
 
 #include <algorithm>
@@ -89,6 +90,76 @@ int convertFile(const std::filesystem::path& inputPath,
         return 2;
     }
 
+    const std::string ext = lowercaseExt(outputPath);
+    if (opts.hasVbr && ext != "mp3") {
+        std::cerr << "--vbr is only supported for .mp3 outputs.\n";
+        return 2;
+    }
+    if (opts.hasFlacLevel && ext != "flac" && ext != "oga" && ext != "ogg") {
+        std::cerr << "--flac-level is only supported for .flac/.oga/.ogg outputs.\n";
+        return 2;
+    }
+    if (opts.hasVorbisQuality && ext != "ogg") {
+        std::cerr << "--vorbis-quality is only supported for .ogg outputs.\n";
+        return 2;
+    }
+
+    // Standard formats stream in O(1) memory through AudioTranscoder.
+    const bool isOggFlacViaOggExt = (opts.hasFlacLevel && ext == "ogg");
+    if (!isOggFlacViaOggExt &&
+        (ext == "wav" || ext == "wave" || ext == "mp3" ||
+         ext == "flac" || ext == "oga" || ext == "ogg")) {
+        audio_io::AudioTranscodeRequest req;
+        req.sourcePath = inputPath;
+        req.destinationPath = outputPath;
+        req.options.existingOutputPolicy = opts.overwrite
+            ? audio_io::ExistingOutputPolicy::Replace
+            : audio_io::ExistingOutputPolicy::FailIfExists;
+        req.options.targetSampleRateHz = opts.targetRate;
+        req.options.targetChannelCount = opts.targetChannels;
+        req.options.preserveMetadata = true;
+
+        if (ext == "wav" || ext == "wave") {
+            req.options.outputFormat = audio_io::AudioTranscodeOutputFormat::Wav;
+            req.options.wavBitDepth = opts.hasQuality ? opts.quality : 16;
+        } else if (ext == "mp3") {
+            req.options.outputFormat = audio_io::AudioTranscodeOutputFormat::Mp3;
+            if (opts.hasVbr) {
+                req.options.mp3.rateMode = audio_io::Mp3RateMode::VariableBitrate;
+                req.options.mp3.vbrQuality = opts.vbrQuality;
+                if (opts.hasQuality) req.options.mp3.bitrateKbps = opts.quality;
+            } else if (opts.hasQuality) {
+                req.options.mp3.bitrateKbps = opts.quality;
+            }
+        } else if (ext == "flac") {
+            req.options.outputFormat = audio_io::AudioTranscodeOutputFormat::Flac;
+            req.options.flac.container = audio_io::flac::FlacContainer::Native;
+            req.options.flac.compressionLevel = opts.flacLevel;
+            req.options.flacBitDepth = opts.hasQuality ? opts.quality : 16;
+        } else if (ext == "oga") {
+            req.options.outputFormat = audio_io::AudioTranscodeOutputFormat::OggFlac;
+            req.options.flac.container = audio_io::flac::FlacContainer::Ogg;
+            req.options.flac.compressionLevel = opts.flacLevel;
+            req.options.flacBitDepth = opts.hasQuality ? opts.quality : 16;
+        } else {
+            req.options.outputFormat = audio_io::AudioTranscodeOutputFormat::OggVorbis;
+            req.options.vorbis.quality = opts.vorbisQuality;
+            if (opts.hasQuality && opts.quality >= 32) {
+                req.options.vorbis.targetBitrateKbps = opts.quality;
+            }
+        }
+
+        audio_io::AudioTranscoder transcoder;
+        const auto res = transcoder.transcode(req);
+        if (res.status != audio_io::AudioTranscodeStatus::Succeeded) {
+            std::cerr << "Conversion failed: " << res.message << '\n';
+            return 1;
+        }
+        std::cout << "Conversion completed.\n";
+        return 0;
+    }
+
+    // Legacy fallback (e.g., explicit Ogg-FLAC with .ogg extension or other extensions)
     audio_io::AudioReader reader;
     audio_io::ReadOptions readOpts;
     readOpts.targetSampleRateHz = opts.targetRate;
@@ -107,36 +178,9 @@ int convertFile(const std::filesystem::path& inputPath,
     }
 
     audio_io::AudioWriter writer;
-    const std::string ext = lowercaseExt(outputPath);
-
-    if (opts.hasVbr) {
-        if (ext != "mp3") {
-            std::cerr << "--vbr is only supported for .mp3 outputs.\n";
-            return 2;
-        }
-        audio_io::Mp3EncodeOptions mp3Opts;
-        mp3Opts.rateMode = audio_io::Mp3RateMode::VariableBitrate;
-        mp3Opts.vbrQuality = opts.vbrQuality;
-        if (opts.hasQuality) mp3Opts.bitrateKbps = opts.quality;
-        auto encoded = writer.encodeMp3(*audio, mp3Opts, &*metadata);
-        if (!encoded) {
-            std::cerr << "Could not encode MP3: " << encoded.error().message << '\n';
-            return 1;
-        }
-        auto saved = writer.writeToFile(outputPath, *encoded);
-        if (!saved) {
-            std::cerr << "Could not write output: " << saved.error().message << '\n';
-            return 1;
-        }
-    } else if (opts.hasFlacLevel) {
-        if (ext != "flac" && ext != "oga" && ext != "ogg") {
-            std::cerr << "--flac-level is only supported for .flac/.oga/.ogg outputs.\n";
-            return 2;
-        }
+    if (isOggFlacViaOggExt) {
         audio_io::flac::FlacEncodeOptions flacOpts;
-        flacOpts.container = ext == "flac"
-            ? audio_io::flac::FlacContainer::Native
-            : audio_io::flac::FlacContainer::Ogg;
+        flacOpts.container = audio_io::flac::FlacContainer::Ogg;
         flacOpts.compressionLevel = opts.flacLevel;
         const int bitDepth = opts.hasQuality ? opts.quality : 16;
         auto encoded = writer.encodeFlac(*audio, bitDepth, &*metadata, flacOpts);
@@ -149,36 +193,14 @@ int convertFile(const std::filesystem::path& inputPath,
             std::cerr << "Could not write output: " << saved.error().message << '\n';
             return 1;
         }
-    } else if (opts.hasVorbisQuality) {
-        if (ext != "ogg") {
-            std::cerr << "--vorbis-quality is only supported for .ogg outputs.\n";
-            return 2;
-        }
-        audio_io::vorbis::VorbisEncodeOptions vOpts;
-        vOpts.quality = opts.vorbisQuality;
-        if (opts.hasQuality && opts.quality >= 32) {
-            vOpts.targetBitrateKbps = opts.quality;
-        }
-        auto encoded = writer.encodeVorbis(*audio, vOpts, &*metadata);
-        if (!encoded) {
-            std::cerr << "Could not encode Vorbis: " << encoded.error().message << '\n';
-            return 1;
-        }
-        auto saved = writer.writeToFile(outputPath, *encoded);
-        if (!saved) {
-            std::cerr << "Could not write output: " << saved.error().message << '\n';
-            return 1;
-        }
     } else {
         auto written = opts.hasQuality
             ? writer.writeFile(outputPath, *audio, opts.quality, &*metadata)
             : writer.writeFile(outputPath, *audio, &*metadata);
-        if (!written) {
-            std::cerr << "Could not write output: " << written.error().message << '\n';
-            return 1;
-        }
-        if (!*written) {
-            std::cerr << "The writer did not confirm output creation.\n";
+        if (!written || !*written) {
+            std::cerr << "Could not write output: "
+                      << (written ? std::string("The writer did not confirm output creation.") : written.error().message)
+                      << '\n';
             return 1;
         }
     }

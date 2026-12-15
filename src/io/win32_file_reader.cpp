@@ -3,6 +3,8 @@
 
 #ifdef _WIN32
 
+#include <algorithm>
+#include <limits>
 #include <string>
 
 namespace audio_io {
@@ -107,11 +109,9 @@ Expected<std::vector<uint8_t>, AudioError> Win32FileReader::readEntireFile() {
         return std::vector<uint8_t>{};
     }
 
-    // Check if file is too large (compare as unsigned)
-    // Note: SIZE_MAX is ULONG_MAX on 64-bit, we need to check against signed max
-    const LONGLONG MAX_FILE_SIZE = LLONG_MAX;  // Maximum signed 64-bit value
-    
-    if (fileSize.QuadPart < 0 || fileSize.QuadPart > MAX_FILE_SIZE) {
+    // Validate against the process address space (important on 32-bit x86)
+    const uint64_t maxAllocSize = static_cast<uint64_t>((std::numeric_limits<size_t>::max)());
+    if (fileSize.QuadPart < 0 || static_cast<uint64_t>(fileSize.QuadPart) > maxAllocSize) {
         CloseHandle(handle);
         return Unexpected<AudioError>{AudioError{
             "File size out of valid range: " + m_path.string(),
@@ -119,11 +119,11 @@ Expected<std::vector<uint8_t>, AudioError> Win32FileReader::readEntireFile() {
         }};
     }
 
-    // Try to allocate buffer - use raw allocation
     size_t bufferSize = static_cast<size_t>(fileSize.QuadPart);
-    uint8_t* rawBuffer = new (std::nothrow) uint8_t[bufferSize];
-    
-    if (rawBuffer == nullptr) {
+    std::vector<uint8_t> buffer;
+    try {
+        buffer.resize(bufferSize);
+    } catch (const std::bad_alloc&) {
         CloseHandle(handle);
         return Unexpected<AudioError>{AudioError{
             "Failed to allocate memory for file: " + m_path.string(),
@@ -131,36 +131,35 @@ Expected<std::vector<uint8_t>, AudioError> Win32FileReader::readEntireFile() {
         }};
     }
 
-    DWORD bytesRead = 0;
-    
-    // Single ReadFile call - no retry for now
-    if (!ReadFile(handle, rawBuffer, static_cast<DWORD>(bufferSize), &bytesRead, nullptr)) {
-        DWORD error = GetLastError();
-        delete[] rawBuffer;
-        CloseHandle(handle);
-        
-        // DEBUG: Add specific error message
-        std::string errorMsg = "ReadFile failed (error " + std::to_string(error) + 
-                               ", requested " + std::to_string(bufferSize) + 
-                               " bytes, file size " + std::to_string(fileSize.QuadPart) + "): " + 
-                               m_path.string();
-        
-        return Unexpected<AudioError>{AudioError{errorMsg, static_cast<int>(error)}};
+    size_t totalRead = 0;
+    constexpr size_t kMaxReadChunk = static_cast<size_t>(0x40000000u); // 1 GiB per ReadFile call
+    while (totalRead < bufferSize) {
+        const DWORD chunkSize = static_cast<DWORD>(
+            (std::min)(bufferSize - totalRead, kMaxReadChunk));
+        DWORD bytesRead = 0;
+        if (!ReadFile(handle, buffer.data() + totalRead, chunkSize, &bytesRead, nullptr)) {
+            DWORD error = GetLastError();
+            CloseHandle(handle);
+            std::string errorMsg = "ReadFile failed (error " + std::to_string(error) +
+                                   ", requested " + std::to_string(chunkSize) +
+                                   " bytes, file size " + std::to_string(fileSize.QuadPart) + "): " +
+                                   m_path.string();
+            return Unexpected<AudioError>{AudioError{errorMsg, static_cast<int>(error)}};
+        }
+        if (bytesRead == 0) {
+            break;
+        }
+        totalRead += static_cast<size_t>(bytesRead);
     }
 
     CloseHandle(handle);
 
-    if (bytesRead != bufferSize) {
-        delete[] rawBuffer;
+    if (totalRead != bufferSize) {
         return Unexpected<AudioError>{AudioError{
             "Incomplete file read: " + m_path.string(),
             ERROR_HANDLE_EOF
         }};
     }
-
-    // Copy to vector and free raw buffer
-    std::vector<uint8_t> buffer(rawBuffer, rawBuffer + bufferSize);
-    delete[] rawBuffer;
 
     return buffer;
 }
@@ -186,21 +185,30 @@ Expected<std::vector<uint8_t>, AudioError> Win32FileReader::readBytes(int64_t of
     }
 
     std::vector<uint8_t> buffer(count);
-    DWORD bytesRead = 0;
-
-    if (!ReadFile(handle, buffer.data(), static_cast<DWORD>(count), &bytesRead, nullptr)) {
-        DWORD error = GetLastError();
-        CloseHandle(handle);
-        return Unexpected<AudioError>{AudioError{
-            "Failed to read file: " + m_path.string(),
-            static_cast<int>(error)
-        }};
+    size_t totalRead = 0;
+    constexpr size_t kMaxReadChunk = static_cast<size_t>(0x40000000u);
+    while (totalRead < count) {
+        const DWORD chunkSize = static_cast<DWORD>(
+            (std::min)(count - totalRead, kMaxReadChunk));
+        DWORD bytesRead = 0;
+        if (!ReadFile(handle, buffer.data() + totalRead, chunkSize, &bytesRead, nullptr)) {
+            DWORD error = GetLastError();
+            CloseHandle(handle);
+            return Unexpected<AudioError>{AudioError{
+                "Failed to read file: " + m_path.string(),
+                static_cast<int>(error)
+            }};
+        }
+        if (bytesRead == 0) {
+            break;
+        }
+        totalRead += static_cast<size_t>(bytesRead);
     }
 
     CloseHandle(handle);
 
-    if (bytesRead < count) {
-        buffer.resize(bytesRead);
+    if (totalRead < count) {
+        buffer.resize(totalRead);
     }
 
     return buffer;

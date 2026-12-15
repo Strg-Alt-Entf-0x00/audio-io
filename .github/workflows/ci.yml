@@ -30,6 +30,16 @@ jobs:
             -DAUDIO_IO_BUILD_EXAMPLES=OFF
           cmake --build .builds/win-wmf --config Release --parallel
           ctest --test-dir .builds/win-wmf -C Release -R containers-and-backend --output-on-failure
+      - name: Verify 32-bit x86 (Win32) build and tests
+        shell: pwsh
+        run: |
+          cmake -S . -B .builds/win-x86 -A Win32 `
+            -DAUDIO_IO_BUILD_SHARED=ON `
+            -DAUDIO_IO_BUILD_TESTS=ON `
+            -DAUDIO_IO_BUILD_TOOLS=OFF `
+            -DAUDIO_IO_BUILD_EXAMPLES=OFF
+          cmake --build .builds/win-x86 --config Release --parallel
+          ctest --test-dir .builds/win-x86 -C Release --output-on-failure
 
   linux-x64:
     runs-on: ubuntu-latest

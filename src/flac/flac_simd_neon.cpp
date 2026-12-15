@@ -251,7 +251,7 @@ void autocorrelationNeon(
             const size_t idx = static_cast<size_t>(lag) + k;
             if (idx >= n) break;
             const double x = windowed[idx];
-            if (k >= 0) s0 += x * windowed[k];
+            s0 += x * windowed[k];
             if (k >= 1) s1 += x * windowed[k - 1];
             if (k >= 2) s2 += x * windowed[k - 2];
             if (k >= 3) s3 += x * windowed[k - 3];

@@ -49,15 +49,16 @@ static inline float mpeg_layer3_ath_db(float f_hz) {
     float f = f_hz * 0.001f;   /* kHz */
     if (f < 0.02f) f = 0.02f;
     if (f > 22.0f) f = 22.0f;
-    float f_core = (f <= 12.0f) ? f : 12.0f;
+    float f_core = (f <= 10.5f) ? f : 10.5f;
     float f2 = f_core * f_core;
     float t = 3.64f * powf(f_core, -0.8f)
             - 6.5f  * expf(-0.6f * (f_core - 3.3f) * (f_core - 3.3f))
             + 0.001f * f2 * f2;
-    /* Terhardt's 0.001*f^4 diverges unphysically above 12 kHz (+130 dB at 19 kHz).
-     * Follow ISO 226 young-adult HF threshold slope (+2.5 dB/kHz) above 12 kHz. */
-    if (f > 12.0f) {
-        t += 3.2f * (f - 12.0f);
+    /* Terhardt's 0.001*f^4 diverges unphysically above 10.5 kHz. Follow a
+     * conservative young-adult ISO 226 HF threshold slope (+1.8 dB/kHz) so
+     * quiet 12-16 kHz harmonics remain faithfully encoded. */
+    if (f > 10.5f) {
+        t += 1.8f * (f - 10.5f);
     }
     return t;
 }
@@ -151,7 +152,8 @@ static inline void mpeg_layer3_psy_build_tables(void)
             /* MDCT Parseval calibration: 0 dBFS sine (~96 dB SPL) produces
              * total MDCT band energy scaling with band width. */
             double ath_db = (double)mpeg_layer3_ath_db((float)center_hz);
-            double ath_lin = pow(10.0, (ath_db - 103.0) * 0.1) * (double)(s1 - s0);
+            double ath_offset = (sfb == 21) ? 102.0 : 112.0;
+            double ath_lin = pow(10.0, (ath_db - ath_offset) * 0.1) * (double)(s1 - s0);
             if (ath_lin < 1e-13) ath_lin = 1e-13;
             t->ath_long[r][sfb] = (float)ath_lin;
         }
@@ -161,9 +163,11 @@ static inline void mpeg_layer3_psy_build_tables(void)
             for (int j = 0; j < 22; ++j) {
                 double dz = bark_l[i] - bark_l[j];
                 /* Schroeder asymmetric Bark spreading (ISO/Zwicker):
-                 * upward masking (maskee > masker, dz > 0): -10 dB/Bark
+                 * upward masking (maskee > masker, dz > 0): -10 dB/Bark (-14 dB/Bark
+                 * above 20.5 Bark where critical bands compress tightly in 10-16 kHz)
                  * downward masking (maskee < masker, dz < 0): -25 dB/Bark */
-                double sp_db = (dz >= 0.0) ? (-10.0 * dz) : (25.0 * dz);
+                double up_slope = (bark_l[i] > 20.5) ? -14.0 : -10.0;
+                double sp_db = (dz >= 0.0) ? (up_slope * dz) : (25.0 * dz);
                 double w = (sp_db > -65.0) ? pow(10.0, sp_db * 0.1) : 0.0;
                 t->spread_long[r][i][j] = (float)w;
                 row_sum += w;

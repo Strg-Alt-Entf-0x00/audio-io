@@ -79,6 +79,34 @@ until a version is formally released.
   1..4097-frame edge matrix across WAV/FLAC/MP3/Vorbis (native + resampled),
   60 s native + 44.1→48 kHz random-access seeking latency & bit-exactness checks,
   and 448 deterministic mutation/truncation + NaN/Inf fuzz cases.
+- **First-class 32-bit x86 (`Win32` / `i686`) support** across `CMakeLists.txt`,
+  `build.ps1`, `.github/workflows/ci.yml`, Win32 file I/O (64-bit `LARGE_INTEGER`
+  offsets & safe `size_t` guards), and AVX2+FMA / Scalar SIMD kernels (verified on
+  Linux `i686` via `qemu-i386` and Windows 32-bit `MinGW-w64` + WMF under `-Werror`).
+- **FLAC 8-wide 32-bit AVX2+FMA encode fast path & deferred Fixed predictor**
+  (`src/flac/flac_simd_avx2.{h,cpp}`, `src/flac/flac_codec.cpp`): L1-resident
+  `int32_t` LPC residual, folding, and 3-parameter Rice evaluation on x86/x64 AVX2
+  (`201.9× RT` L5 at `-0.75%` smaller file size than `flac 1.4.2 -5` and `+48%`
+  faster / `-2.15%` smaller than `FFmpeg 5.1.9 -5` on EBU SQAM; `248.4× RT` L4;
+  `100%` bit-exact verified against `flac -d`).
+- **Ogg-Vorbis encoder overhaul & O(N²) streaming fix** (`src/vorbis/vorbis_encoder.cpp`):
+  5-pass multi-alphabet direct-VQ Residue 1 coding, tonality-adaptive Floor 1,
+  Bark masking + MDCT-normalized Terhardt ATH, dead-zone quantization (`-50%` to
+  `-70%` bitrate, lower LSD than `libvorbis 1.3.7` at `q=0.5`/`q=0.7`), and
+  16,384-frame chunked PCM slicing (`34.1×` speedup on 300 s stereo streams:
+  `192.7× RT` vs `oggenc 1.4.2` `70.0× RT` at `7.37 MiB` Peak RSS).
+- **MP3 12–16 kHz psychoacoustic & RD quantizer tuning**
+  (`src/mp3/encoder/mpeg_layer3_psychoacoustic_model.h`, `mpeg_layer3_quantizer.h`):
+  EBU SQAM VBR V2 achieves `64.1× RT` (`1.98×` faster than `LAME 3.100`),
+  `+4.27 dB` higher SNR, `+4.77 dB` higher SegSNR, and lower overall & 12–16 kHz
+  LSD (`3.41 / 4.28 dB` vs `LAME 4.09 / 4.68 dB`).
+- **O(1)-RAM WAV scanning, streaming `audio-io-cli`, and ABI symbol visibility hardening**
+  (`src/wave/wave_decoder.cpp`, `src/metadata/riff_metadata_reader.cpp`,
+  `tools/audio_converter.cpp`, `CMakeLists.txt`): `audio-io-cli` now routes
+  conversions through `AudioTranscoder` (`7.37–8.81 MiB` Peak RSS on 300 s / 53 MB
+  stereo WAV — `10–11×` less RAM than `FFmpeg`), and hidden default ELF/Mach-O
+  visibility reduced exported dynamic symbols in `libaudio-io.so` by `61%`
+  (`637 → 249`).
 
 ### Fixed
 

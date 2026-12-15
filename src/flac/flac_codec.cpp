@@ -33,64 +33,29 @@
 #endif
 #endif
 
+#include "common/cpu_features.h"
+
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <intrin.h>
 #else
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && defined(AUDIO_IO_HAS_AVX2_FMA)
-#include <cpuid.h>
-#endif
 #endif
 
 namespace audio_io::flac::simd {
 
 bool hasAvx2Fma() noexcept {
 #if defined(AUDIO_IO_HAS_AVX2_FMA) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    static const bool supported = []() noexcept -> bool {
-        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
-#if defined(_MSC_VER)
-        int regs[4]{};
-        __cpuid(regs, 0);
-        if (regs[0] < 7) return false;
-        __cpuid(regs, 1);
-        eax = static_cast<uint32_t>(regs[0]);
-        ebx = static_cast<uint32_t>(regs[1]);
-        ecx = static_cast<uint32_t>(regs[2]);
-        edx = static_cast<uint32_t>(regs[3]);
-        const bool hasOsxsave = (ecx & (1u << 27)) != 0;
-        const bool hasAvx = (ecx & (1u << 28)) != 0;
-        const bool hasFma = (ecx & (1u << 12)) != 0;
-        if (!hasOsxsave || !hasAvx || !hasFma) return false;
-        const uint64_t xcr0 = _xgetbv(0);
-        if ((xcr0 & 0x6u) != 0x6u) return false;
-        __cpuidex(regs, 7, 0);
-        ebx = static_cast<uint32_t>(regs[1]);
-        (void)eax; (void)edx;
-        return (ebx & (1u << 5)) != 0;
-#else
-        if (__get_cpuid_max(0, nullptr) < 7) return false;
-        __cpuid(1, eax, ebx, ecx, edx);
-        const bool hasOsxsave = (ecx & (1u << 27)) != 0;
-        const bool hasAvx = (ecx & (1u << 28)) != 0;
-        const bool hasFma = (ecx & (1u << 12)) != 0;
-        if (!hasOsxsave || !hasAvx || !hasFma) return false;
-        uint32_t xcrLo = 0, xcrHi = 0;
-        __asm__ volatile("xgetbv" : "=a"(xcrLo), "=d"(xcrHi) : "c"(0));
-        if ((xcrLo & 0x6u) != 0x6u) return false;
-        __cpuid_count(7, 0, eax, ebx, ecx, edx);
-        (void)eax; (void)ecx; (void)edx;
-        return (ebx & (1u << 5)) != 0;
-#endif
-    }();
-    return supported;
+    return audio_io::simd::useAvx2Fma();
 #else
     return false;
 #endif
@@ -98,7 +63,7 @@ bool hasAvx2Fma() noexcept {
 
 bool hasNeon() noexcept {
 #if defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
-    return true;
+    return audio_io::simd::useNeon();
 #else
     return false;
 #endif
@@ -2883,9 +2848,9 @@ inline uint64_t evalRicePartitionExact(
                 }
             }
 #elif defined(AUDIO_IO_HAS_AVX2_FMA)
-            if constexpr (std::is_same_v<FoldT, uint64_t>) {
+            if constexpr (std::is_same_v<FoldT, uint32_t>) {
                 if (useAvx2 && count >= 8) {
-                    simd::evalRiceSums3Avx2(folded + start, count, s0, q0, q1, q2);
+                    simd::evalRiceSums3_32Avx2(folded + start, count, s0, q0, q1, q2);
                 } else {
                     for (size_t i = start; i < start + count; ++i) {
                         const uint64_t f = folded[i];
@@ -2894,6 +2859,8 @@ inline uint64_t evalRicePartitionExact(
                         q2 += f >> s2;
                     }
                 }
+            } else if (useAvx2 && count >= 8) {
+                simd::evalRiceSums3Avx2(folded + start, count, s0, q0, q1, q2);
             } else {
                 for (size_t i = start; i < start + count; ++i) {
                     const uint64_t f = folded[i];
@@ -3010,20 +2977,22 @@ bool chooseRicePlanFast(
             }
         }
 #elif defined(AUDIO_IO_HAS_AVX2_FMA)
-        if constexpr (std::is_same_v<FoldT, uint64_t>) {
+        if constexpr (std::is_same_v<FoldT, uint32_t>) {
             if (useAvx2 && cnt >= 8) {
-                simd::foldAndSumResidualsAvx2(res + pos, cnt, folded + pos, sum, orv);
+                simd::foldAndSumResiduals32Avx2(res + pos, cnt, folded + pos, sum, orv);
             } else {
                 for (size_t i = 0; i < cnt; ++i) {
-                    const uint64_t f = foldSigned(res[pos + i]);
+                    const uint32_t f = static_cast<uint32_t>(foldSigned(res[pos + i]));
                     folded[pos + i] = f;
                     sum += f;
                     orv |= f;
                 }
             }
+        } else if (useAvx2 && cnt >= 8) {
+            simd::foldAndSumResidualsAvx2(res + pos, cnt, folded + pos, sum, orv);
         } else {
             for (size_t i = 0; i < cnt; ++i) {
-                const FoldT f = static_cast<FoldT>(foldSigned(res[pos + i]));
+                const uint64_t f = foldSigned(res[pos + i]);
                 folded[pos + i] = f;
                 sum += f;
                 orv |= f;
@@ -3601,7 +3570,7 @@ bool tryLpcCandidate(
     if (headerBits >= best.totalBits) return false;
 
     RicePlan rice{};
-#if defined(AUDIO_IO_HAS_NEON)
+#if defined(AUDIO_IO_HAS_NEON) || defined(AUDIO_IO_HAS_AVX2_FMA)
     bool usedFast32 = false;
     if (useAvx2 && samples32 != nullptr && order > 0 && effBitDepth <= 20) {
         uint64_t sumAbsQ = 0;
@@ -3613,8 +3582,13 @@ bool tryLpcCandidate(
             && ((sumAbsQ * maxAbsSample) >> shift) + maxAbsSample < 0x3FFF0000ULL) {
             usedFast32 = true;
             scratch.residuals32.resize(n - order);
+#if defined(AUDIO_IO_HAS_NEON)
             simd::computeLpcResiduals32Neon(
                 samples32, n, quantized.data(), order, shift, scratch.residuals32.data());
+#else
+            simd::computeLpcResiduals32Avx2(
+                samples32, n, quantized.data(), order, shift, scratch.residuals32.data());
+#endif
             if (!chooseRicePlanFast(
                     scratch.residuals32.data(), n, order,
                     best.totalBits - headerBits,
@@ -3677,7 +3651,8 @@ void planSubframe(
     const std::vector<int64_t>& rawSamples, unsigned bitDepth,
     const LpcWindowBank& windows, const FlacLevelProfile& profile,
     bool useAvx2, FrameScratch& scratch,
-    SubframePlan& best, int precomputedFixedOrder = -1) {
+    SubframePlan& best, int precomputedFixedOrder = -1,
+    uint64_t precomputedFixedEst = 0) {
     const size_t n = rawSamples.size();
     const int64_t* raw = rawSamples.data();
 
@@ -3736,12 +3711,14 @@ void planSubframe(
         }
     }
 
-    /* Evaluate best Fixed predictor order (reusing stereo pre-estimate when available). */
+    /* Determine best Fixed predictor order (reusing stereo pre-estimate when available). */
     unsigned bestFixedOrder = 0;
+    uint64_t fixedEstBits = 0;
     if (wastedBits == 0 && precomputedFixedOrder >= 0) {
         bestFixedOrder = static_cast<unsigned>(precomputedFixedOrder);
+        fixedEstBits = precomputedFixedEst;
     } else {
-        estimateFixedOrdersFast(samples, n, effBitDepth, bestFixedOrder);
+        fixedEstBits = estimateFixedOrdersFast(samples, n, effBitDepth, bestFixedOrder);
     }
     auto tryFixed = [&](unsigned order) {
         if (order > n) return;
@@ -3767,7 +3744,10 @@ void planSubframe(
             }
         }
     };
-    tryFixed(bestFixedOrder);
+    const bool runLpc = (n > 4 && profile.windowCount > 0);
+    if (!runLpc) {
+        tryFixed(bestFixedOrder);
+    }
 
     /* LPC search configured by compression level profile. */
     if (n > 4 && profile.windowCount > 0) {
@@ -3882,6 +3862,13 @@ void planSubframe(
                 samples, samples32, n, effBitDepth, wastedBits,
                 bestLpcFloatCoeffs.data(), bestLpcOrder, 14u,
                 profile, useAvx2, scratch, best);
+        }
+
+        /* Only evaluate Fixed predictor if LPC didn't clearly beat the Fixed
+         * bit-cost estimate (with a generous 12.5% margin for Rice partitioning). */
+        if (best.kind != SubframeKind::Lpc || fixedEstBits == 0
+            || fixedEstBits <= best.totalBits + (best.totalBits >> 3)) {
+            tryFixed(bestFixedOrder);
         }
     }
 }
@@ -4377,13 +4364,15 @@ Expected<std::vector<uint8_t>, FlacError> FlacCodec::encodePcm(
                 return estimatedBits[a] < estimatedBits[b];
             });
 
+            const std::array<uint64_t, 4> slotFixedEst{estL, estR, estM, estS};
             scratch.stereoReady.fill(false);
             auto ensureSlot = [&](unsigned slot) -> const SubframePlan& {
                 if (!scratch.stereoReady[slot]) {
                     planSubframe(*slotBufs[slot], slotDepths[slot], lpcWindows,
                                  levelProfile, useAvx2, scratch,
                                  scratch.stereoPlans[slot],
-                                 static_cast<int>(slotFixedOrders[slot]));
+                                 static_cast<int>(slotFixedOrders[slot]),
+                                 slotFixedEst[slot]);
                     scratch.stereoReady[slot] = true;
                 }
                 return scratch.stereoPlans[slot];
@@ -5593,13 +5582,15 @@ struct FlacStreamEncoder::Impl {
             std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) {
                 return estimatedBits[a] < estimatedBits[b];
             });
+            const std::array<uint64_t, 4> slotFixedEst{estL, estR, estM, estS};
             scratch.stereoReady.fill(false);
             auto ensureSlot = [&](unsigned slot) -> const SubframePlan& {
                 if (!scratch.stereoReady[slot]) {
                     planSubframe(*slotBufs[slot], slotDepths[slot], lpcWindows,
                                  levelProfile, useAvx2, scratch,
                                  scratch.stereoPlans[slot],
-                                 static_cast<int>(slotFixedOrders[slot]));
+                                 static_cast<int>(slotFixedOrders[slot]),
+                                 slotFixedEst[slot]);
                     scratch.stereoReady[slot] = true;
                 }
                 return scratch.stereoPlans[slot];

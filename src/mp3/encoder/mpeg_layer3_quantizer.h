@@ -494,9 +494,9 @@ static inline mpeg_layer3_nmr_eval mpeg_layer3_eval_nmr_abs(
              + over_sum * 12.0
              + (double)ev.max_nmr * 6.0
              + mean_nmr * 3.0
-             + mean_log * 0.65
-             + log_err * 0.07
-             + tot_err * 0.09;
+             + mean_log * 1.15
+             + log_err * 0.04
+             + tot_err * 0.025;
     return ev;
 }
 
@@ -984,7 +984,7 @@ static inline void mpeg_layer3_quantize_granule(
                 ? (is_short
                     ? (bit_budget >= 1000 ? 11 : 8)
                     : ((best_ev.over_count == 0 && best_ev.max_nmr < 0.05f)
-                        ? (bit_budget >= 1300 ? 9 : 4) : 8))
+                        ? (bit_budget >= 900 ? 8 : 4) : 8))
                 : 5;
 
             int cur_sf[57];
@@ -1011,11 +1011,12 @@ static inline void mpeg_layer3_quantize_granule(
 
             int stale_iters = 0;
             for (int iter = 0; iter < max_iters; ++iter) {
-                /* Terminal band (sfb21 / sfb12) guard: don't starve unscalable band */
+                /* Terminal band (sfb21 / sfb12) guard: only stop when unscalable
+                 * ultrasonic band approaches unmasking, not while deeply masked. */
                 if (!is_short) {
-                    float term_lim = (bit_budget >= 1200) ? 0.14f : 0.35f;
+                    float term_lim = (bit_budget >= 1200) ? 0.35f : 0.75f;
                     if (cur_ev.over_count == 0 &&
-                        cur_ev.term_nmr > cur_ev.max_nmr * 1.15f &&
+                        cur_ev.term_nmr > cur_ev.max_nmr * 1.35f &&
                         cur_ev.term_nmr > term_lim)
                         break;
                 } else {
@@ -1054,7 +1055,7 @@ static inline void mpeg_layer3_quantize_granule(
                         float sbw = sqrtf((float)bw);
                         p = is_short
                             ? (p / sbw)
-                            : (sqrtf(p) / (sbw * sqrtf(sbw)));
+                            : (sqrtf(p) / sqrtf(sbw));
                     }
                     band_prio[b] = p;
                     if (p > max_prio) max_prio = p;

@@ -98,7 +98,7 @@ mpeg_layer3_decoder *mpeg_layer3_decoder_create(void) {
     dec->synth_pos[0] = MPEG_LAYER3_SYNTHESIS_FIFO_TOP;
     dec->synth_pos[1] = MPEG_LAYER3_SYNTHESIS_FIFO_TOP;
     mpeg_layer3_simd_table_init(&dec->simd, -1);
-#if defined(_WIN32)
+#if defined(_MSC_VER)
     char *trace_path = NULL;
     size_t trace_path_length = 0;
     if (_dupenv_s(
@@ -109,7 +109,7 @@ mpeg_layer3_decoder *mpeg_layer3_decoder_create(void) {
 #endif
     if (trace_path && trace_path[0] != '\0') {
         int trace_opened = 0;
-#if defined(_WIN32)
+#if defined(_MSC_VER)
         trace_opened = fopen_s(&dec->trace_file, trace_path, "w") == 0;
 #else
         dec->trace_file = fopen(trace_path, "w");
@@ -122,7 +122,7 @@ mpeg_layer3_decoder *mpeg_layer3_decoder_create(void) {
                 "quant_energy\n");
         }
     }
-#if defined(_WIN32)
+#if defined(_MSC_VER)
     free(trace_path);
 #endif
     return dec;
