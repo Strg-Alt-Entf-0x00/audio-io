@@ -1126,12 +1126,14 @@ struct VorbisStreamEncoder::Impl {
             qv.assign(static_cast<size_t>(halfN), 0);
             const auto& nr = normRes[static_cast<size_t>(ci)];
 
+            const float maxQuantF = static_cast<float>(kMaxQuantAbs);
             for (int k = 0; k < cutoffBin; ++k) {
                 const float scaled = nr[static_cast<size_t>(k)] * invStep;
                 const float absS = std::abs(scaled);
                 int q = 0;
-                if (absS >= deadZone) {
-                    q = static_cast<int>(std::floor(absS + (1.0f - deadZone)));
+                if (std::isfinite(absS) && absS >= deadZone) {
+                    const float clamped = std::min(absS + (1.0f - deadZone), maxQuantF);
+                    q = static_cast<int>(std::floor(clamped));
                     if (scaled < 0.0f) q = -q;
                 }
                 qv[static_cast<size_t>(k)] = std::clamp(q, -kMaxQuantAbs, kMaxQuantAbs);
@@ -1445,7 +1447,8 @@ Expected<std::vector<uint8_t>, AudioError> VorbisStreamEncoder::encodeChunk(
         dst.resize(oldSize + sampleFrameCount);
         const int srcCh = smpteToVorbisChannel(chCount, vch);
         for (size_t f = 0; f < sampleFrameCount; ++f) {
-            dst[oldSize + f] = interleavedPcm[f * static_cast<size_t>(chCount) + static_cast<size_t>(srcCh)];
+            const float s = interleavedPcm[f * static_cast<size_t>(chCount) + static_cast<size_t>(srcCh)];
+            dst[oldSize + f] = std::isfinite(s) ? std::clamp(s, -16.0f, 16.0f) : 0.0f;
         }
     }
     impl_->totalInputFrames += static_cast<int64_t>(sampleFrameCount);

@@ -221,6 +221,100 @@ int main() {
             batch.results[2].status == audio_io::AudioTranscodeStatus::Succeeded,
             "Batch continues after individual job failures")) return 1;
 
-    std::cout << "[PASS] audio transcoder streaming, metadata, memory limit, and conflict checks\n";
+    // Verify O(1)-RAM StreamingOnly path preserves metadata across all 5 output formats
+    // including Ogg-FLAC and non-default codec options (MP3 VBR, FLAC L8, Vorbis q=0.75).
+    for (size_t i = 0; i < std::size(outputCases); ++i) {
+        const auto& outputCase = outputCases[i];
+        audio_io::AudioTranscodeRequest streamFormatReq;
+        streamFormatReq.sourcePath = sourcePath;
+        streamFormatReq.destinationPath =
+            testDirectory / ("stream-format-" + std::to_string(i) + outputCase.extension);
+        streamFormatReq.options.outputFormat = outputCase.format;
+        streamFormatReq.options.mode = audio_io::AudioTranscodeMode::StreamingOnly;
+        streamFormatReq.options.preserveMetadata = true;
+        if (outputCase.format == audio_io::AudioTranscodeOutputFormat::Mp3) {
+            streamFormatReq.options.mp3.rateMode = audio_io::Mp3RateMode::VariableBitrate;
+            streamFormatReq.options.mp3.vbrQuality = 2;
+        } else if (outputCase.format == audio_io::AudioTranscodeOutputFormat::Flac) {
+            streamFormatReq.options.flac.compressionLevel = 8;
+        } else if (outputCase.format == audio_io::AudioTranscodeOutputFormat::OggVorbis) {
+            streamFormatReq.options.vorbis.quality = 0.75f;
+        }
+        auto streamFormatRes = transcoder.transcode(streamFormatReq);
+        if (!check(streamFormatRes.status == audio_io::AudioTranscodeStatus::Succeeded &&
+                streamFormatRes.executionPath == audio_io::AudioTranscodeExecutionPath::Streaming,
+                "StreamingOnly encodes every advertised output format with metadata and codec options")) {
+            std::cerr << "Streaming format error: " << streamFormatRes.message << '\n';
+            return 1;
+        }
+        auto writtenMeta = reader.readMetadata(streamFormatReq.destinationPath);
+        if (!check(writtenMeta.has_value() && writtenMeta->title == metadata.title,
+                "StreamingOnly preserves metadata across all encoded formats")) return 1;
+    }
+
+    // Verify StreamingOnly mono->stereo upmix and stereo->mono downmix with metadata
+    const auto stereoStreamPath = testDirectory / "stream-upmix-stereo.wav";
+    const auto monoDownmixPath = testDirectory / "stream-downmix-mono.flac";
+    {
+        audio_io::AudioTranscodeRequest upmixReq;
+        upmixReq.sourcePath = sourcePath;
+        upmixReq.destinationPath = stereoStreamPath;
+        upmixReq.options.outputFormat = audio_io::AudioTranscodeOutputFormat::Wav;
+        upmixReq.options.mode = audio_io::AudioTranscodeMode::StreamingOnly;
+        upmixReq.options.targetChannelCount = 2;
+        upmixReq.options.preserveMetadata = true;
+        auto upmixRes = transcoder.transcode(upmixReq);
+        if (!check(upmixRes.status == audio_io::AudioTranscodeStatus::Succeeded &&
+                upmixRes.executionPath == audio_io::AudioTranscodeExecutionPath::Streaming &&
+                upmixRes.outputFormat.channelCount == 2,
+                "StreamingOnly mono->stereo remix succeeds")) return 1;
+        auto stereoAudio = reader.readFile(stereoStreamPath);
+        auto stereoMeta = reader.readMetadata(stereoStreamPath);
+        if (!check(stereoAudio.has_value() && stereoAudio->format.channelCount == 2 &&
+                stereoAudio->format.totalSampleFrames == 8000 &&
+                stereoMeta.has_value() && stereoMeta->title == metadata.title,
+                "StreamingOnly mono->stereo output has expected channels, frames, and metadata")) return 1;
+
+        audio_io::AudioTranscodeRequest downmixReq;
+        downmixReq.sourcePath = stereoStreamPath;
+        downmixReq.destinationPath = monoDownmixPath;
+        downmixReq.options.outputFormat = audio_io::AudioTranscodeOutputFormat::Flac;
+        downmixReq.options.mode = audio_io::AudioTranscodeMode::StreamingOnly;
+        downmixReq.options.targetChannelCount = 1;
+        downmixReq.options.preserveMetadata = true;
+        auto downmixRes = transcoder.transcode(downmixReq);
+        if (!check(downmixRes.status == audio_io::AudioTranscodeStatus::Succeeded &&
+                downmixRes.executionPath == audio_io::AudioTranscodeExecutionPath::Streaming &&
+                downmixRes.outputFormat.channelCount == 1,
+                "StreamingOnly stereo->mono remix to FLAC succeeds")) return 1;
+        auto monoAudio = reader.readFile(monoDownmixPath);
+        if (!check(monoAudio.has_value() && monoAudio->format.channelCount == 1 &&
+                monoAudio->format.totalSampleFrames == 8000,
+                "StreamingOnly stereo->mono FLAC output has exact channels and frames")) return 1;
+    }
+
+    // Verify metadataWarning fires on StreamingOnly WAV when source carries lyrics
+    {
+        const auto lyricsFlacPath = testDirectory / "source-lyrics.flac";
+        const auto lyricsWavPath = testDirectory / "streamed-from-lyrics.wav";
+        audio_io::AudioMetadata richMeta;
+        richMeta.title = "Lyrics Track";
+        richMeta.lyrics = "Line one\nLine two";
+        if (!check(writer.writeFile(lyricsFlacPath, source, 16, &richMeta).has_value(),
+                "Write FLAC source with lyrics")) return 1;
+        audio_io::AudioTranscodeRequest warnReq;
+        warnReq.sourcePath = lyricsFlacPath;
+        warnReq.destinationPath = lyricsWavPath;
+        warnReq.options.outputFormat = audio_io::AudioTranscodeOutputFormat::Wav;
+        warnReq.options.mode = audio_io::AudioTranscodeMode::StreamingOnly;
+        warnReq.options.preserveMetadata = true;
+        auto warnRes = transcoder.transcode(warnReq);
+        if (!check(warnRes.status == audio_io::AudioTranscodeStatus::Succeeded &&
+                warnRes.executionPath == audio_io::AudioTranscodeExecutionPath::Streaming &&
+                warnRes.warning.find("lyrics") != std::string::npos,
+                "StreamingOnly WAV reports metadata warning for unsupported lyrics")) return 1;
+    }
+
+    std::cout << "[PASS] audio transcoder streaming, metadata, remix, memory limit, and conflict checks\n";
     return 0;
 }

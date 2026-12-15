@@ -19,12 +19,23 @@ jobs:
       - name: Build, test, install, and package
         shell: pwsh
         run: .\build.ps1
+      - name: Verify WMF backend build
+        shell: pwsh
+        run: |
+          cmake -S . -B .builds/win-wmf -A x64 `
+            -DAUDIO_IO_ENABLE_WMF=ON `
+            -DAUDIO_IO_BUILD_SHARED=ON `
+            -DAUDIO_IO_BUILD_TESTS=ON `
+            -DAUDIO_IO_BUILD_TOOLS=OFF `
+            -DAUDIO_IO_BUILD_EXAMPLES=OFF
+          cmake --build .builds/win-wmf --config Release --parallel
+          ctest --test-dir .builds/win-wmf -C Release -R containers-and-backend --output-on-failure
 
-  linux:
+  linux-x64:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Configure
+      - name: Configure (AVX2+FMA)
         run: >-
           cmake -S . -B .builds/linux
           -DCMAKE_BUILD_TYPE=Release
@@ -32,9 +43,9 @@ jobs:
           -DAUDIO_IO_BUILD_TESTS=ON
           -DAUDIO_IO_BUILD_TOOLS=ON
           -DAUDIO_IO_BUILD_EXAMPLES=ON
-      - name: Build
+      - name: Build (AVX2+FMA)
         run: cmake --build .builds/linux --parallel
-      - name: Test
+      - name: Test (AVX2+FMA)
         run: ctest --test-dir .builds/linux --output-on-failure
       - name: Validate installed package
         run: >-
@@ -47,3 +58,38 @@ jobs:
           cmake --install .builds/linux --prefix .dist/install
           cpack --config .builds/linux/CPackConfig.cmake \
             -C Release -B .dist/packages
+      - name: Configure & test portable scalar build (AVX2 OFF)
+        run: |
+          cmake -S . -B .builds/linux-scalar \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAUDIO_IO_ENABLE_AVX2=OFF \
+            -DAUDIO_IO_BUILD_SHARED=ON \
+            -DAUDIO_IO_BUILD_TESTS=ON \
+            -DAUDIO_IO_BUILD_TOOLS=OFF \
+            -DAUDIO_IO_BUILD_EXAMPLES=OFF
+          cmake --build .builds/linux-scalar --parallel
+          ctest --test-dir .builds/linux-scalar --output-on-failure
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (ARM64 NEON)
+        run: >-
+          cmake -S . -B .builds/linux-arm64
+          -DCMAKE_BUILD_TYPE=Release
+          -DAUDIO_IO_ENABLE_NEON=ON
+          -DAUDIO_IO_BUILD_SHARED=ON
+          -DAUDIO_IO_BUILD_TESTS=ON
+          -DAUDIO_IO_BUILD_TOOLS=ON
+          -DAUDIO_IO_BUILD_EXAMPLES=ON
+      - name: Build (ARM64 NEON)
+        run: cmake --build .builds/linux-arm64 --parallel
+      - name: Test (ARM64 NEON)
+        run: ctest --test-dir .builds/linux-arm64 --output-on-failure
+      - name: Validate installed package
+        run: >-
+          cmake -DAUDIO_IO_SOURCE_DIR="${{ github.workspace }}"
+          -DAUDIO_IO_BUILD_DIR="${{ github.workspace }}/.builds/linux-arm64"
+          -DAUDIO_IO_CONFIG=Release
+          -P tests/package_consumer/validate.cmake

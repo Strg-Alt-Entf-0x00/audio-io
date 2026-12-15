@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include "common/cpu_features.h"
+#include "vorbis/vorbis_mdct_simd.h"
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -50,14 +53,19 @@ public:
             twiddleSin_[k] = static_cast<float>(std::sin(angle));
         }
 
-        // Radix-2 FFT stage twiddles: exp(-j * 2*pi * m / stageLen)
-        fftCos_.resize(n4_ / 2);
-        fftSin_.resize(n4_ / 2);
-        const double fftStep = (2.0 * kPi) / static_cast<double>(n4_);
-        for (size_t k = 0; k < n4_ / 2; ++k) {
-            const double a = fftStep * static_cast<double>(k);
-            fftCos_[k] = static_cast<float>(std::cos(a));
-            fftSin_[k] = static_cast<float>(std::sin(a));
+        // Contiguous per-stage radix-2 FFT twiddles:
+        // Stage with half = 1, 2, 4, ..., n4_/2 occupies [half - 1 .. 2*half - 2].
+        stageCos_.resize(n4_ > 1 ? n4_ - 1 : 0);
+        stageSin_.resize(n4_ > 1 ? n4_ - 1 : 0);
+        for (size_t len = 2; len <= n4_; len <<= 1) {
+            const size_t half = len >> 1;
+            const size_t offset = half - 1;
+            const double stageStep = (2.0 * kPi) / static_cast<double>(len);
+            for (size_t j = 0; j < half; ++j) {
+                const double a = stageStep * static_cast<double>(j);
+                stageCos_[offset + j] = static_cast<float>(std::cos(a));
+                stageSin_[offset + j] = static_cast<float>(std::sin(a));
+            }
         }
 
         // Vorbis slope window for half-window size n/2:
@@ -221,18 +229,74 @@ public:
 
 private:
     void fftInPlace(float* re, float* im) const noexcept {
-        for (size_t len = 2; len <= n4_; len <<= 1) {
+#if defined(AUDIO_IO_HAS_AVX2_FMA)
+        if (audio_io::simd::useAvx2Fma()) {
+            simd::fftRadix2Avx2Fma(re, im, n4_, stageCos_.data(), stageSin_.data());
+            return;
+        }
+#endif
+#if defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        if (audio_io::simd::useNeon()) {
+            simd::fftRadix2Neon(re, im, n4_, stageCos_.data(), stageSin_.data());
+            return;
+        }
+#endif
+        fftRadix2Scalar(re, im);
+    }
+
+    void fftRadix2Scalar(float* re, float* im) const noexcept {
+        if (n4_ < 2) return;
+
+        // Stage 1: half = 1 (twiddle = 1 + 0j)
+        for (size_t base = 0; base < n4_; base += 2) {
+            const float ur = re[base];
+            const float ui = im[base];
+            const float vr = re[base + 1];
+            const float vi = im[base + 1];
+            re[base]     = ur + vr;
+            im[base]     = ui + vi;
+            re[base + 1] = ur - vr;
+            im[base + 1] = ui - vi;
+        }
+
+        if (n4_ < 4) return;
+
+        // Stage 2: half = 2 (j=0: w=1, j=1: w=-j)
+        for (size_t base = 0; base < n4_; base += 4) {
+            const float ur0 = re[base + 0];
+            const float ui0 = im[base + 0];
+            const float vr0 = re[base + 2];
+            const float vi0 = im[base + 2];
+            re[base + 0] = ur0 + vr0;
+            im[base + 0] = ui0 + vi0;
+            re[base + 2] = ur0 - vr0;
+            im[base + 2] = ui0 - vi0;
+
+            const float ur1 = re[base + 1];
+            const float ui1 = im[base + 1];
+            const float vr1 = re[base + 3];
+            const float vi1 = im[base + 3];
+            re[base + 1] = ur1 + vi1;
+            im[base + 1] = ui1 - vr1;
+            re[base + 3] = ur1 - vi1;
+            im[base + 3] = ui1 + vr1;
+        }
+
+        // Stages 3+: half >= 4 with contiguous stage twiddles
+        for (size_t len = 8; len <= n4_; len <<= 1) {
             const size_t half = len >> 1;
-            const size_t stride = n4_ / len;
+            const float* twCos = stageCos_.data() + (half - 1);
+            const float* twSin = stageSin_.data() + (half - 1);
             for (size_t base = 0; base < n4_; base += len) {
                 for (size_t j = 0; j < half; ++j) {
-                    const size_t tw = j * stride;
-                    const float wr = fftCos_[tw];
-                    const float wi = -fftSin_[tw]; // exp(-j*2*pi*j/len)
+                    const float c = twCos[j];
+                    const float s = twSin[j];
                     const size_t u = base + j;
                     const size_t v = u + half;
-                    const float tr = re[v] * wr - im[v] * wi;
-                    const float ti = re[v] * wi + im[v] * wr;
+                    const float vr = re[v];
+                    const float vi = im[v];
+                    const float tr = vr * c + vi * s;
+                    const float ti = vi * c - vr * s;
                     re[v] = re[u] - tr;
                     im[v] = im[u] - ti;
                     re[u] += tr;
@@ -250,8 +314,8 @@ private:
     std::vector<size_t> bitRev_;
     std::vector<float> twiddleCos_;
     std::vector<float> twiddleSin_;
-    std::vector<float> fftCos_;
-    std::vector<float> fftSin_;
+    std::vector<float> stageCos_;
+    std::vector<float> stageSin_;
     std::vector<float> slopeWindow_;
 };
 

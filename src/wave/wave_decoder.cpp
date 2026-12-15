@@ -10,7 +10,7 @@
 #include <stdexcept>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
-#elif defined(__aarch64__) || defined(_M_ARM64)
+#elif defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <arm64_neon.h>
 #else
@@ -399,7 +399,7 @@ void WaveDecoder::convertInt16ToFloat(const uint8_t* input, float* output, size_
             : static_cast<int32_t>(raw) - 0x10000;
         output[i] = static_cast<float>(sample) * (1.0f / 32768.0f);
     }
-#elif defined(__aarch64__) || defined(_M_ARM64)
+#elif defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
     size_t i = 0;
     const float32x4_t scale = vdupq_n_f32(1.0f / 32768.0f);
     for (; i + 15 < sampleCount; i += 16) {
@@ -456,7 +456,7 @@ void WaveDecoder::convertInt24ToFloat(const uint8_t* input, float* output, size_
 
 // 32-bit PCM: signed -2147483648 to 2147483647
 void WaveDecoder::convertInt32ToFloat(const uint8_t* input, float* output, size_t sampleCount) {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
     size_t i = 0;
     const float32x4_t scale = vdupq_n_f32(1.0f / 2147483648.0f);
     for (; i + 7 < sampleCount; i += 8) {

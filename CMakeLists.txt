@@ -152,6 +152,7 @@ add_library(audio-io ${AUDIO_IO_LIB_TYPE}
 
     # Vorbis I codec (decode + encode)
     src/vorbis/vorbis_mdct.h
+    src/vorbis/vorbis_mdct_simd.h
     src/vorbis/vorbis_decoder.cpp
     src/vorbis/vorbis_encoder.cpp
     
@@ -216,21 +217,23 @@ if(AUDIO_IO_AVX2_FMA_OPTIONS)
     target_sources(audio-io PRIVATE
         src/mp3/simd/mpeg_layer3_simd_avx2_fma.c
         src/flac/flac_simd_avx2.cpp
+        src/vorbis/vorbis_mdct_avx2.cpp
     )
     set_source_files_properties(
         src/mp3/simd/mpeg_layer3_simd_avx2_fma.c
         src/flac/flac_simd_avx2.cpp
+        src/vorbis/vorbis_mdct_avx2.cpp
         PROPERTIES
             COMPILE_OPTIONS "${AUDIO_IO_AVX2_FMA_OPTIONS}"
             COMPILE_DEFINITIONS AUDIO_IO_HAS_AVX2_FMA=1
     )
     target_compile_definitions(audio-io PRIVATE AUDIO_IO_HAS_AVX2_FMA=1)
-    message(STATUS "MP3 & FLAC AVX2+FMA kernels: enabled in isolated translation units")
+    message(STATUS "MP3, FLAC & Vorbis AVX2+FMA kernels: enabled in isolated translation units")
 else()
     if(AUDIO_IO_ENABLE_AVX2)
-        message(STATUS "MP3 & FLAC AVX2+FMA kernels: unavailable; runtime dispatch uses portable fallback")
+        message(STATUS "MP3, FLAC & Vorbis AVX2+FMA kernels: unavailable; runtime dispatch uses portable fallback")
     else()
-        message(STATUS "MP3 & FLAC AVX2+FMA kernels: disabled; runtime dispatch uses portable fallback")
+        message(STATUS "MP3, FLAC & Vorbis AVX2+FMA kernels: disabled; runtime dispatch uses portable fallback")
     endif()
 endif()
 
@@ -244,9 +247,10 @@ if(AUDIO_IO_ENABLE_NEON AND
         src/resampler/sinc_resampler_neon.cpp
         src/mp3/simd/mpeg_layer3_simd_neon.c
         src/flac/flac_simd_neon.cpp
+        src/vorbis/vorbis_mdct_neon.cpp
     )
     target_compile_definitions(audio-io PRIVATE AUDIO_IO_HAS_NEON=1)
-    message(STATUS "Resampler, MP3 & FLAC NEON kernels: enabled (ARM64 AdvSIMD+FMA)")
+    message(STATUS "Resampler, MP3, FLAC & Vorbis NEON kernels: enabled (ARM64 AdvSIMD+FMA)")
 else()
     if(AUDIO_IO_ENABLE_NEON)
         message(STATUS "ARM64 NEON kernels: not applicable for ${CMAKE_SYSTEM_PROCESSOR}")

@@ -176,58 +176,115 @@ bool estimateBufferedBytes(
     return true;
 }
 
-bool streamQualitySupported(
-    AudioTranscodeOutputFormat format,
-    const AudioTranscodeOptions& options)
-{
-    switch (format) {
-        case AudioTranscodeOutputFormat::Wav:
-            return options.wavBitDepth == 16 || options.wavBitDepth == 24 ||
-                options.wavBitDepth == 32;
-        case AudioTranscodeOutputFormat::Mp3:
-            return options.mp3.rateMode == Mp3RateMode::ConstantBitrate &&
-                !options.mp3.enableCrc && options.mp3.writeXingHeader &&
-                options.mp3.writeGaplessInfo;
-        case AudioTranscodeOutputFormat::Flac:
-            return options.flac.threadCount == 0 &&
-                options.flac.blockSize == flac::kFlacDefaultBlockSize &&
-                options.flac.compressionLevel == flac::kFlacDefaultCompressionLevel;
-        case AudioTranscodeOutputFormat::OggVorbis: {
-            if (options.vorbis.targetBitrateKbps != 0 ||
-                !options.vorbis.enableCoupling ||
-                options.vorbis.serialNumber != 0x564F5242u) return false;
-            const float scaledQuality = options.vorbis.quality * 10.0f;
-            return scaledQuality >= 0.0f && scaledQuality <= 10.0f &&
-                std::abs(scaledQuality - std::round(scaledQuality)) < 0.0001f;
-        }
-        case AudioTranscodeOutputFormat::OggFlac:
-            return false;
-    }
+bool supportsChannelRemix(int srcChannels, int dstChannels) {
+    if (dstChannels == 0 || dstChannels == srcChannels) return true;
+    if (srcChannels == 1 && dstChannels == 2) return true;
+    if (srcChannels >= 2 && (dstChannels == 1 || dstChannels == 2)) return true;
     return false;
 }
 
-int streamQuality(
-    AudioTranscodeOutputFormat format,
-    const AudioTranscodeOptions& options,
-    int sampleRateHz)
+void remixChunk(
+    const float* input,
+    size_t frameCount,
+    int srcChannels,
+    int dstChannels,
+    std::vector<float>& output)
 {
-    switch (format) {
-        case AudioTranscodeOutputFormat::Wav:
-            return options.wavBitDepth;
-        case AudioTranscodeOutputFormat::Mp3:
-            return options.mp3.bitrateKbps == 0
-                ? (sampleRateHz >= 32000 ? 320 : 128)
-                : options.mp3.bitrateKbps;
-        case AudioTranscodeOutputFormat::Flac:
-            return options.flacBitDepth;
-        case AudioTranscodeOutputFormat::OggVorbis:
-            return options.vorbis.targetBitrateKbps != 0
-                ? options.vorbis.targetBitrateKbps
-                : static_cast<int>(std::lround(options.vorbis.quality * 10.0f));
-        case AudioTranscodeOutputFormat::OggFlac:
-            break;
+    constexpr float kInvSqrt2 = 0.7071067811865475f;
+    output.resize(frameCount * static_cast<size_t>(dstChannels));
+    if (srcChannels == 1 && dstChannels == 2) {
+        for (size_t f = 0; f < frameCount; ++f) {
+            output[f * 2 + 0] = input[f];
+            output[f * 2 + 1] = input[f];
+        }
+        return;
     }
-    return 0;
+    if (srcChannels == 2 && dstChannels == 1) {
+        for (size_t f = 0; f < frameCount; ++f) {
+            output[f] = 0.5f * (input[f * 2 + 0] + input[f * 2 + 1]);
+        }
+        return;
+    }
+    // ITU-R BS.775 surround downmix (3..8 channels -> stereo, then optionally mono)
+    std::vector<float> stereoBuf;
+    float* stereo = (dstChannels == 2) ? output.data() : nullptr;
+    if (dstChannels == 1) {
+        stereoBuf.resize(frameCount * 2);
+        stereo = stereoBuf.data();
+    }
+    if (srcChannels == 3) {
+        const float norm = 1.0f / (1.0f + kInvSqrt2);
+        for (size_t f = 0; f < frameCount; ++f) {
+            const float* s = input + f * 3;
+            const float c = kInvSqrt2 * s[2];
+            stereo[f * 2 + 0] = (s[0] + c) * norm;
+            stereo[f * 2 + 1] = (s[1] + c) * norm;
+        }
+    } else if (srcChannels == 4) {
+        const float norm = 1.0f / (1.0f + kInvSqrt2);
+        for (size_t f = 0; f < frameCount; ++f) {
+            const float* s = input + f * 4;
+            stereo[f * 2 + 0] = (s[0] + kInvSqrt2 * s[2]) * norm;
+            stereo[f * 2 + 1] = (s[1] + kInvSqrt2 * s[3]) * norm;
+        }
+    } else if (srcChannels == 5) {
+        const float norm = 1.0f / (1.0f + 2.0f * kInvSqrt2);
+        for (size_t f = 0; f < frameCount; ++f) {
+            const float* s = input + f * 5;
+            const float c = kInvSqrt2 * s[2];
+            stereo[f * 2 + 0] = (s[0] + c + kInvSqrt2 * s[3]) * norm;
+            stereo[f * 2 + 1] = (s[1] + c + kInvSqrt2 * s[4]) * norm;
+        }
+    } else if (srcChannels == 6) {
+        const float norm = 1.0f / (1.0f + 2.0f * kInvSqrt2);
+        for (size_t f = 0; f < frameCount; ++f) {
+            const float* s = input + f * 6;
+            const float c = kInvSqrt2 * s[2];
+            stereo[f * 2 + 0] = (s[0] + c + kInvSqrt2 * s[4]) * norm;
+            stereo[f * 2 + 1] = (s[1] + c + kInvSqrt2 * s[5]) * norm;
+        }
+    } else if (srcChannels == 7) {
+        const float norm = 1.0f / (1.0f + 2.0f * kInvSqrt2 + 0.5f);
+        for (size_t f = 0; f < frameCount; ++f) {
+            const float* s = input + f * 7;
+            const float c = kInvSqrt2 * s[2] + 0.5f * s[4];
+            stereo[f * 2 + 0] = (s[0] + c + kInvSqrt2 * s[5]) * norm;
+            stereo[f * 2 + 1] = (s[1] + c + kInvSqrt2 * s[6]) * norm;
+        }
+    } else if (srcChannels == 8) {
+        const float norm = 1.0f / (1.0f + 3.0f * kInvSqrt2);
+        for (size_t f = 0; f < frameCount; ++f) {
+            const float* s = input + f * 8;
+            const float c = kInvSqrt2 * s[2];
+            stereo[f * 2 + 0] = (s[0] + c + kInvSqrt2 * (s[4] + s[6])) * norm;
+            stereo[f * 2 + 1] = (s[1] + c + kInvSqrt2 * (s[5] + s[7])) * norm;
+        }
+    }
+    if (dstChannels == 1) {
+        for (size_t f = 0; f < frameCount; ++f) {
+            output[f] = 0.5f * (stereo[f * 2 + 0] + stereo[f * 2 + 1]);
+        }
+    }
+}
+
+AudioWriteStreamOptions buildWriteStreamOptions(
+    const AudioTranscodeOptions& options,
+    int sampleRateHz,
+    int channelCount)
+{
+    AudioWriteStreamOptions ws;
+    ws.format = fileFormat(options.outputFormat);
+    ws.sampleRateHz = sampleRateHz;
+    ws.channelCount = channelCount;
+    ws.wavBitDepth = options.wavBitDepth;
+    ws.flacBitDepth = options.flacBitDepth;
+    ws.mp3 = options.mp3;
+    ws.flac = options.flac;
+    ws.flac.container = (options.outputFormat == AudioTranscodeOutputFormat::OggFlac)
+        ? flac::FlacContainer::Ogg
+        : flac::FlacContainer::Native;
+    ws.vorbis = options.vorbis;
+    return ws;
 }
 
 AudioFormat describeOutputFormat(
@@ -281,82 +338,59 @@ AudioFormat describeOutputFormat(
     return format;
 }
 
-bool hasStreamableMetadata(const AudioMetadata& metadata) {
-    return !metadata.title.empty() || !metadata.artist.empty() ||
-        !metadata.album.empty() || !metadata.genre.empty() ||
-        !metadata.comment.empty() || !metadata.lyrics.empty() ||
-        !metadata.syncedLyrics.empty() || metadata.year != 0 ||
-        metadata.trackNumber != 0 || !metadata.coverArtData.empty() ||
-        !metadata.coverArtMimeType.empty() || metadata.bwf.hasData ||
-        !metadata.streamUrl.empty();
+void appendWarning(std::string& target, const std::string& extra) {
+    if (extra.empty()) return;
+    if (!target.empty()) target += "; ";
+    target += extra;
 }
 
 std::string metadataWarning(
     AudioTranscodeOutputFormat format,
     const AudioMetadata& metadata)
 {
-    std::vector<std::string> unsupported;
-    const auto add = [&unsupported](bool present, const char* field) {
-        if (present) unsupported.emplace_back(field);
+    if (metadata.isEmpty()) return {};
+    std::string dropped;
+    auto addField = [&dropped](const char* name) {
+        if (!dropped.empty()) dropped += ", ";
+        dropped += name;
     };
-    switch (format) {
-        case AudioTranscodeOutputFormat::Wav:
-            add(!metadata.lyrics.empty(), "lyrics");
-            add(!metadata.syncedLyrics.empty(), "synced lyrics");
-            add(!metadata.coverArtData.empty() || !metadata.coverArtMimeType.empty(),
-                "cover art");
-            add(!metadata.streamUrl.empty(), "stream URL");
-            break;
-        case AudioTranscodeOutputFormat::Mp3:
-            add(!metadata.streamUrl.empty(), "stream URL");
-            break;
-        case AudioTranscodeOutputFormat::Flac:
-        case AudioTranscodeOutputFormat::OggFlac:
-            add(!metadata.syncedLyrics.empty(), "synced lyrics");
-            add(metadata.coverArtData.empty() && !metadata.coverArtMimeType.empty(),
-                "cover-art MIME type without image data");
-            add(!metadata.streamUrl.empty(), "stream URL");
-            break;
-        case AudioTranscodeOutputFormat::OggVorbis:
-            add(metadata.bwf.hasData, "BWF metadata");
-            add(metadata.coverArtData.empty() && !metadata.coverArtMimeType.empty(),
-                "cover-art MIME type without image data");
-            add(!metadata.streamUrl.empty(), "stream URL");
-            add(!metadata.lyrics.empty() && !metadata.syncedLyrics.empty(),
-                "synced lyrics when plain lyrics are also present");
-            break;
+    if (format == AudioTranscodeOutputFormat::Wav) {
+        if (!metadata.coverArtData.empty()) addField("cover art");
+        if (!metadata.lyrics.empty()) addField("lyrics");
+        if (!metadata.syncedLyrics.empty()) addField("synced lyrics");
+        if (!metadata.streamUrl.empty()) addField("stream URL");
+    } else {
+        if (metadata.bwf.hasData) addField("BWF broadcast extension");
+        if (!metadata.streamUrl.empty()) addField("stream URL");
     }
-    if (unsupported.empty()) return {};
-
-    std::string warning = "Output format cannot represent: ";
-    for (size_t i = 0; i < unsupported.size(); ++i) {
-        if (i != 0) warning += ", ";
-        warning += unsupported[i];
-    }
-    return warning;
-}
-
-void appendWarning(std::string& destination, const std::string& warning) {
-    if (warning.empty()) return;
-    if (!destination.empty()) destination += "; ";
-    destination += warning;
+    if (dropped.empty()) return {};
+    return "Target format cannot store some metadata fields (" + dropped + ")";
 }
 
 bool supportsStreaming(
     const AudioFormat& source,
     const AudioTranscodeOptions& options,
-    const AudioMetadata& metadata)
+    const AudioMetadata& /*metadata*/)
 {
-    if (!isStreamableInput(source.fileFormat) ||
-        options.outputFormat == AudioTranscodeOutputFormat::OggFlac ||
-        !streamQualitySupported(options.outputFormat, options) ||
-        (options.preserveMetadata && hasStreamableMetadata(metadata))) {
+    if (!isStreamableInput(source.fileFormat)) {
         return false;
     }
-    const int targetChannels = options.targetChannelCount;
-    if (targetChannels != 0 && targetChannels != source.channelCount) return false;
+    const int dstChannels = options.targetChannelCount != 0
+        ? options.targetChannelCount
+        : source.channelCount;
+    if (!supportsChannelRemix(source.channelCount, dstChannels)) {
+        return false;
+    }
+    if (options.outputFormat == AudioTranscodeOutputFormat::Wav) {
+        if (options.wavBitDepth != 16 && options.wavBitDepth != 24 &&
+            options.wavBitDepth != 32) {
+            return false;
+        }
+    }
     if (options.outputFormat == AudioTranscodeOutputFormat::Mp3 &&
-        (source.channelCount < 1 || source.channelCount > 2)) return false;
+        (dstChannels < 1 || dstChannels > 2)) {
+        return false;
+    }
     return true;
 }
 
@@ -595,17 +629,23 @@ AudioTranscodeResult transcodeOne(
         streamConfig.targetSampleRateHz = options.targetSampleRateHz;
         auto openedInput = input.open(request.sourcePath, streamConfig);
         if (!openedInput) return failure(request, openedInput.error().message, executionPath);
-        const auto outputStreamFormat = fileFormat(options.outputFormat);
+        const int srcChannels = input.getFormat().channelCount;
+        const int dstChannels = options.targetChannelCount != 0
+            ? options.targetChannelCount
+            : srcChannels;
+        const AudioMetadata* metadataPtr =
+            options.preserveMetadata && !metadata.isEmpty() ? &metadata : nullptr;
+
         AudioWriteStream output;
-        auto openedOutput = output.open(
-            temporary.path(), outputStreamFormat,
-            input.getFormat().sampleRateHz, input.getFormat().channelCount,
-            streamQuality(options.outputFormat, options, input.getFormat().sampleRateHz));
+        const AudioWriteStreamOptions wsOptions = buildWriteStreamOptions(
+            options, input.getFormat().sampleRateHz, dstChannels);
+        auto openedOutput = output.open(temporary.path(), wsOptions, metadataPtr);
         if (!openedOutput) return failure(request, openedOutput.error().message, executionPath);
 
         const uint64_t totalFrames = input.getFormat().totalSampleFrames > 0
             ? static_cast<uint64_t>(input.getFormat().totalSampleFrames) : 0;
         uint64_t processedFrames = 0;
+        std::vector<float> remixedChunk;
         while (!stopToken.stop_requested()) {
             auto chunk = input.readChunk();
             if (!chunk) {
@@ -619,7 +659,7 @@ AudioTranscodeResult transcodeOne(
                 return failure(request, chunk.error().message, executionPath);
             }
             if (chunk->empty()) break;
-            const auto channels = static_cast<size_t>(input.getFormat().channelCount);
+            const auto channels = static_cast<size_t>(srcChannels);
             if (channels == 0 || chunk->size() % channels != 0) {
                 const std::string message = "Decoded stream returned an invalid interleaved chunk";
                 if (output.isOpen()) {
@@ -632,7 +672,12 @@ AudioTranscodeResult transcodeOne(
                 return failure(request, message, executionPath);
             }
             const auto frameCount = chunk->size() / channels;
-            auto written = output.writeChunk(chunk->data(), frameCount);
+            const float* writePtr = chunk->data();
+            if (dstChannels != srcChannels) {
+                remixChunk(chunk->data(), frameCount, srcChannels, dstChannels, remixedChunk);
+                writePtr = remixedChunk.data();
+            }
+            auto written = output.writeChunk(writePtr, frameCount);
             if (!written) {
                 std::string message = written.error().message;
                 if (output.isOpen()) {
@@ -661,8 +706,10 @@ AudioTranscodeResult transcodeOne(
         }
         auto closed = output.close();
         if (!closed) return failure(request, closed.error().message, executionPath);
+        AudioFormat streamedOutFormat = input.getFormat();
+        streamedOutFormat.channelCount = dstChannels;
         const AudioFormat outputFormat =
-            describeOutputFormat(input.getFormat(), options);
+            describeOutputFormat(streamedOutFormat, options);
 
         if (stopToken.stop_requested()) return cancelled(request, executionPath);
         std::string warning;
@@ -679,7 +726,10 @@ AudioTranscodeResult transcodeOne(
         result.destinationPath = request.destinationPath;
         result.sourceFormat = *sourceFormat;
         result.outputFormat = outputFormat;
-        result.warning = std::move(warning);
+        if (options.preserveMetadata) {
+            appendWarning(result.warning, metadataWarning(options.outputFormat, metadata));
+        }
+        appendWarning(result.warning, warning);
         return result;
     }
 

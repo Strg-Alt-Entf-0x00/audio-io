@@ -168,7 +168,15 @@ try {
         $vsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
         $vsInstalled = $false
         if (Test-Path -LiteralPath $vsWhere) {
-            $vsPath = & $vsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath 2>$null
+            $requiredVcTools = if ($targetArch -eq 'ARM64') {
+                'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+            } else {
+                'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+            }
+            $vsPath = & $vsWhere -latest -products * -requires $requiredVcTools -property installationPath 2>$null
+            if (-not $vsPath) {
+                $vsPath = & $vsWhere -latest -products * -requiresAny -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath 2>$null
+            }
             if ($vsPath) { $vsInstalled = $true }
         }
         if (-not $vsInstalled -and (Get-Command ninja -ErrorAction SilentlyContinue)) {

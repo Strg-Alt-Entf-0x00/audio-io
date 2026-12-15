@@ -129,6 +129,21 @@ public:
         std::span<const uint8_t> flacBytes,
         const FlacPcmFrameCallback& callback) const;
 
+    // Fast random-access streaming decode starting at or immediately before
+    // `startSampleFrame` using SEEKTABLE and/or O(log N) byte-range bisection
+    // with CRC-8 and CRC-16 frame verification. Writes the exact first sample
+    // frame index emitted to `outFirstFrameSample` (always <= startSampleFrame).
+    Expected<FlacFormat, FlacError> decodePcmFramesFromSample(
+        const std::filesystem::path& filePath,
+        uint64_t startSampleFrame,
+        const FlacPcmFrameCallback& callback,
+        uint64_t* outFirstFrameSample = nullptr) const;
+    Expected<FlacFormat, FlacError> decodePcmFramesFromSample(
+        std::span<const uint8_t> flacBytes,
+        uint64_t startSampleFrame,
+        const FlacPcmFrameCallback& callback,
+        uint64_t* outFirstFrameSample = nullptr) const;
+
     Expected<FlacFormat, FlacError> readFormat(
         const std::filesystem::path& filePath) const;
 

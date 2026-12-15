@@ -4570,37 +4570,321 @@ Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
 
 namespace {
 
+struct ProbedFlacFrame {
+    size_t offset = 0;
+    size_t endOffset = 0;
+    uint64_t firstSample = 0;
+    uint64_t blockSize = 0;
+    bool variableBlocking = false;
+};
+
+bool verifyFlacFrameAt(
+    std::span<const uint8_t> bytes,
+    size_t offset,
+    const StreamInfo& info,
+    uint64_t fixedBlockSize,
+    std::array<std::vector<int64_t>, 8>& scratchChannels,
+    ProbedFlacFrame& out) {
+    if (offset + 6 > bytes.size()) return false;
+    if (bytes[offset] != 0xFF || (bytes[offset + 1] & 0xFE) != 0xF8) return false;
+
+    BitReader bits(bytes.data(), bytes.size(), offset * 8);
+    uint64_t sync = 0;
+    uint64_t reservedFirst = 0, reservedLast = 0, blockingStrategy = 0, blockCode = 0;
+    uint64_t sampleRateCode = 0, channelAssignment = 0, sampleSizeCode = 0;
+    if (!bits.read(14, sync) || sync != 0x3FFE
+        || !bits.read(1, reservedFirst) || !bits.read(1, blockingStrategy)
+        || !bits.read(4, blockCode) || !bits.read(4, sampleRateCode)
+        || !bits.read(4, channelAssignment) || !bits.read(3, sampleSizeCode)
+        || !bits.read(1, reservedLast) || reservedFirst != 0 || reservedLast != 0) {
+        return false;
+    }
+    if (blockCode == 0 || sampleRateCode == 15 || channelAssignment > 10) return false;
+
+    uint64_t codedNumber = 0;
+    if (!readUtf8Integer(bits, codedNumber)) return false;
+
+    uint64_t blockSize = 0;
+    if (blockCode == 1) blockSize = 192;
+    else if (blockCode >= 2 && blockCode <= 5) blockSize = 576ULL << (blockCode - 2);
+    else if (blockCode == 6) {
+        if (!bits.read(8, blockSize)) return false;
+        ++blockSize;
+    } else if (blockCode == 7) {
+        if (!bits.read(16, blockSize)) return false;
+        ++blockSize;
+    } else {
+        blockSize = 256ULL << (blockCode - 8);
+    }
+
+    uint64_t sampleRate = info.sampleRate;
+    if (sampleRateCode == 12) {
+        if (!bits.read(8, sampleRate)) return false;
+        sampleRate *= 1000;
+    } else if (sampleRateCode == 13 || sampleRateCode == 14) {
+        if (!bits.read(16, sampleRate)) return false;
+        if (sampleRateCode == 14) sampleRate *= 10;
+    } else if (sampleRateCode != 0) {
+        constexpr std::array<uint32_t, 12> rates{
+            0, 88200, 176400, 192000, 8000, 16000,
+            22050, 24000, 32000, 44100, 48000, 96000
+        };
+        if (sampleRateCode >= rates.size()) return false;
+        sampleRate = rates[sampleRateCode];
+    }
+    const unsigned bitDepth = sampleSizeCode == 0 ? info.bitsPerSample
+        : sampleSizeCode == 1 ? 8 : sampleSizeCode == 2 ? 12
+        : sampleSizeCode == 4 ? 16 : sampleSizeCode == 5 ? 20
+        : sampleSizeCode == 6 ? 24 : sampleSizeCode == 7 ? 32 : 0;
+    const uint64_t frameChannels = channelAssignment <= 7 ? channelAssignment + 1 : 2;
+    if (blockSize == 0 || blockSize > 65535 || blockSize > info.maximumBlockSize
+        || frameChannels != info.channels
+        || sampleRate != info.sampleRate
+        || bitDepth != info.bitsPerSample) {
+        return false;
+    }
+
+    const size_t crcByte = bits.byteOffset();
+    if (crcByte >= bytes.size() || crc8(bytes.data() + offset, crcByte - offset) != bytes[crcByte]) {
+        return false;
+    }
+
+    const bool variableBlocking = blockingStrategy != 0;
+    uint64_t firstSample = 0;
+    if (variableBlocking) {
+        firstSample = codedNumber;
+    } else {
+        const uint64_t fbs = fixedBlockSize != 0 ? fixedBlockSize
+            : (info.minimumBlockSize == info.maximumBlockSize ? info.minimumBlockSize : 0);
+        if (fbs == 0) return false;
+        if (codedNumber > std::numeric_limits<uint64_t>::max() / fbs) return false;
+        firstSample = codedNumber * fbs;
+    }
+    if (info.totalSamples != 0 && firstSample >= info.totalSamples) return false;
+
+    // Decode subframes + verify full-frame CRC-16 to eliminate any false sync match.
+    bits = BitReader(bytes.data(), bytes.size(), (crcByte + 1) * 8);
+    for (uint8_t channel = 0; channel < info.channels; ++channel) {
+        const bool sideChannel = (channelAssignment == 8 && channel == 1)
+            || (channelAssignment == 9 && channel == 0)
+            || (channelAssignment == 10 && channel == 1);
+        auto decoded = decodeSubframe(
+            bits, static_cast<size_t>(blockSize),
+            bitDepth + (sideChannel ? 1U : 0U), scratchChannels[channel]);
+        if (!decoded) return false;
+    }
+    if (!bits.alignZero()) return false;
+    const size_t crcEnd = bits.byteOffset();
+    uint64_t storedCrc = 0;
+    if (!bits.read(16, storedCrc) || crcEnd < offset
+        || crc16(bytes.data() + offset, crcEnd - offset) != storedCrc) {
+        return false;
+    }
+    const size_t endOffset = bits.byteOffset();
+    const size_t frameByteSize = endOffset - offset;
+    if (info.maximumFrameSize != 0 && frameByteSize > info.maximumFrameSize) return false;
+    if (info.minimumFrameSize != 0 && frameByteSize < info.minimumFrameSize) return false;
+
+    out.offset = offset;
+    out.endOffset = endOffset;
+    out.firstSample = firstSample;
+    out.blockSize = blockSize;
+    out.variableBlocking = variableBlocking;
+    return true;
+}
+
+bool findVerifiedFlacFrameForward(
+    std::span<const uint8_t> bytes,
+    size_t startOffset,
+    size_t endOffset,
+    const StreamInfo& info,
+    uint64_t fixedBlockSize,
+    std::array<std::vector<int64_t>, 8>& scratchChannels,
+    ProbedFlacFrame& out) {
+    const size_t limit = std::min(endOffset, bytes.size());
+    size_t pos = startOffset;
+    while (pos + 6 <= limit) {
+        const void* found = std::memchr(bytes.data() + pos, 0xFF, limit - pos);
+        if (!found) return false;
+        pos = static_cast<size_t>(static_cast<const uint8_t*>(found) - bytes.data());
+        if (pos + 6 > limit) return false;
+        if ((bytes[pos + 1] & 0xFE) == 0xF8) {
+            if (verifyFlacFrameAt(bytes, pos, info, fixedBlockSize, scratchChannels, out)) {
+                return true;
+            }
+        }
+        ++pos;
+    }
+    return false;
+}
+
+std::pair<size_t, uint64_t> locateFlacSeekStart(
+    std::span<const uint8_t> bytes,
+    const ParsedFile& parsed,
+    uint64_t targetSample,
+    std::array<std::vector<int64_t>, 8>& scratchChannels) {
+    if (targetSample == 0 || parsed.audioOffset >= bytes.size()) {
+        return {parsed.audioOffset, 0};
+    }
+
+    // Probe frame 0 to discover fixed block size (even when min != max due to short final frame).
+    uint64_t fixedBlockSize = (parsed.streamInfo.minimumBlockSize == parsed.streamInfo.maximumBlockSize)
+        ? parsed.streamInfo.minimumBlockSize : 0;
+    {
+        ProbedFlacFrame frame0{};
+        const uint64_t probeFixed = fixedBlockSize != 0 ? fixedBlockSize : 1;
+        if (verifyFlacFrameAt(bytes, parsed.audioOffset, parsed.streamInfo, probeFixed, scratchChannels, frame0)) {
+            if (!frame0.variableBlocking) {
+                fixedBlockSize = frame0.blockSize;
+            }
+            if (targetSample < frame0.blockSize) {
+                return {parsed.audioOffset, 0};
+            }
+        }
+    }
+
+    size_t lowByte = parsed.audioOffset;
+    uint64_t lowSample = 0;
+    size_t highByte = bytes.size();
+    uint64_t highSample = parsed.streamInfo.totalSamples;
+
+    // Step 1: Narrow [lowByte, highByte] via SEEKTABLE when available.
+    if (!parsed.metadata.seekPoints.empty()) {
+        const FlacSeekPoint* bestBefore = nullptr;
+        const FlacSeekPoint* firstAfter = nullptr;
+        for (const FlacSeekPoint& sp : parsed.metadata.seekPoints) {
+            if (sp.sampleNumber == kFlacSeekPointPlaceholder || sp.frameSamples == 0) continue;
+            if (sp.streamOffset > bytes.size() - parsed.audioOffset) continue;
+            if (sp.sampleNumber <= targetSample) {
+                bestBefore = &sp;
+            } else {
+                firstAfter = &sp;
+                break;
+            }
+        }
+        if (bestBefore != nullptr) {
+            const size_t candOffset = parsed.audioOffset + static_cast<size_t>(bestBefore->streamOffset);
+            ProbedFlacFrame spFrame{};
+            if (verifyFlacFrameAt(bytes, candOffset, parsed.streamInfo, fixedBlockSize, scratchChannels, spFrame)
+                && spFrame.firstSample <= targetSample) {
+                lowByte = spFrame.offset;
+                lowSample = spFrame.firstSample;
+                if (spFrame.firstSample + spFrame.blockSize > targetSample) {
+                    return {lowByte, lowSample};
+                }
+            }
+        }
+        if (firstAfter != nullptr) {
+            const size_t candHigh = parsed.audioOffset + static_cast<size_t>(firstAfter->streamOffset);
+            if (candHigh > lowByte && candHigh <= bytes.size()) {
+                highByte = candHigh;
+                highSample = firstAfter->sampleNumber;
+            }
+        }
+    }
+
+    const uint64_t nearThreshold = std::max<uint64_t>(fixedBlockSize, 4608) * 2;
+    if (targetSample - lowSample <= nearThreshold) {
+        return {lowByte, lowSample};
+    }
+
+    // Step 2: Bounded interpolation + binary search in [lowByte, highByte].
+    const size_t minWindowBytes = std::max<size_t>(
+        parsed.streamInfo.maximumFrameSize != 0 ? parsed.streamInfo.maximumFrameSize : 16384,
+        16384);
+    for (int iter = 0; iter < 28; ++iter) {
+        if (highByte <= lowByte || highByte - lowByte <= minWindowBytes) break;
+        if (targetSample - lowSample <= nearThreshold) break;
+
+        size_t midByte = lowByte + (highByte - lowByte) / 2;
+        if (highSample > lowSample && targetSample > lowSample && targetSample < highSample) {
+            const double frac = static_cast<double>(targetSample - lowSample)
+                / static_cast<double>(highSample - lowSample);
+            const size_t span = highByte - lowByte;
+            const size_t clampedLo = lowByte + span / 8;
+            const size_t clampedHi = highByte - span / 8;
+            const size_t interp = lowByte + static_cast<size_t>(frac * static_cast<double>(span));
+            midByte = std::clamp(interp, clampedLo, clampedHi);
+        }
+
+        ProbedFlacFrame probed{};
+        if (!findVerifiedFlacFrameForward(
+                bytes, midByte, highByte, parsed.streamInfo, fixedBlockSize, scratchChannels, probed)) {
+            highByte = midByte;
+            continue;
+        }
+        if (probed.firstSample <= targetSample) {
+            if (probed.offset <= lowByte) break;
+            lowByte = probed.offset;
+            lowSample = probed.firstSample;
+            if (probed.firstSample + probed.blockSize > targetSample) {
+                return {lowByte, lowSample};
+            }
+        } else {
+            if (probed.offset >= highByte) {
+                highByte = midByte;
+            } else {
+                highByte = probed.offset;
+                highSample = probed.firstSample;
+            }
+        }
+    }
+
+    return {lowByte, lowSample};
+}
+
 Expected<FlacFormat, FlacError> decodeFlacPcmFramesInternal(
     std::span<const uint8_t> bytes,
     const FlacPcmFrameCallback& callback,
-    bool allowArbitraryStartFrame) {
+    bool allowArbitraryStartFrame,
+    uint64_t startSampleFrame = 0,
+    uint64_t* outFirstFrameSample = nullptr) {
+    if (outFirstFrameSample) *outFirstFrameSample = 0;
     if (hasOggCapturePattern(bytes)) {
         auto nativeBytes = demuxOggFlac(bytes);
         if (!nativeBytes) return makeUnexpected(nativeBytes.error());
         return decodeFlacPcmFramesInternal(
-            std::span<const uint8_t>(nativeBytes.value()), callback, allowArbitraryStartFrame);
+            std::span<const uint8_t>(nativeBytes.value()), callback,
+            allowArbitraryStartFrame, startSampleFrame, outFirstFrameSample);
     }
-    auto parsedResult = parseMetadata(bytes, false);
+    const bool wantSeek = startSampleFrame > 0;
+    auto parsedResult = parseMetadata(bytes, wantSeek);
     if (!parsedResult) return makeUnexpected(parsedResult.error());
     const ParsedFile& parsed = parsedResult.value();
 
     FlacFormat format = toAudioFormat(parsed.streamInfo);
-    const bool hasMd5 = std::any_of(
-        parsed.streamInfo.md5.begin(), parsed.streamInfo.md5.end(),
-        [](uint8_t byte) { return byte != 0; });
-    Md5Context pcmDigest;
-    PcmMd5Writer pcmDigestWriter(pcmDigest, format.bitDepth);
-
     std::array<std::vector<int64_t>, 8> channels{};
     FlacPcmAudio chunk{};
     chunk.format = format;
 
     size_t offset = parsed.audioOffset;
     uint64_t decodedFrames = 0;
+    uint64_t framesDecodedThisRun = 0;
+    bool startedMidStream = false;
+    if (wantSeek) {
+        const auto [seekByteOffset, seekSample] =
+            locateFlacSeekStart(bytes, parsed, startSampleFrame, channels);
+        if (seekByteOffset > parsed.audioOffset) {
+            offset = seekByteOffset;
+            decodedFrames = seekSample;
+            allowArbitraryStartFrame = true;
+            startedMidStream = true;
+            if (outFirstFrameSample) *outFirstFrameSample = seekSample;
+        }
+    }
+
+    const bool hasMd5 = !startedMidStream && std::any_of(
+        parsed.streamInfo.md5.begin(), parsed.streamInfo.md5.end(),
+        [](uint8_t byte) { return byte != 0; });
+    Md5Context pcmDigest;
+    PcmMd5Writer pcmDigestWriter(pcmDigest, format.bitDepth);
+
     uint64_t expectedFrameNumber = 0;
     uint64_t initialSampleOffset = 0;
     uint64_t previousBlockSize = 0;
-    uint64_t fixedBlockSize = 0;
+    uint64_t fixedBlockSize =
+        (parsed.streamInfo.minimumBlockSize == parsed.streamInfo.maximumBlockSize)
+            ? parsed.streamInfo.minimumBlockSize : 0;
     uint64_t streamBlockingStrategy = 0;
     bool legacyVariableBlocking = false;
     bool haveBlockingStrategy = false;
@@ -4646,12 +4930,12 @@ Expected<FlacFormat, FlacError> decodeFlacPcmFramesInternal(
         if (!variableBlocking && blockingStrategy == 0
             && (blockCode == 6 || blockCode == 7)
             && codedNumber != expectedFrameNumber
-            && codedNumber == initialSampleOffset + decodedFrames) {
+            && codedNumber == initialSampleOffset + framesDecodedThisRun) {
             legacyVariableBlocking = true;
             variableBlocking = true;
         }
         if ((!variableBlocking && codedNumber != expectedFrameNumber)
-            || (variableBlocking && codedNumber != initialSampleOffset + decodedFrames)) {
+            || (variableBlocking && codedNumber != initialSampleOffset + framesDecodedThisRun)) {
             return makeUnexpected(error("FLAC frame number is not sequential"));
         }
 
@@ -4888,6 +5172,7 @@ Expected<FlacFormat, FlacError> decodeFlacPcmFramesInternal(
             }
         }
         decodedFrames += blockSize;
+        framesDecodedThisRun += blockSize;
         previousBlockSize = blockSize;
         if (!variableBlocking) ++expectedFrameNumber;
     }
@@ -4915,7 +5200,36 @@ Expected<FlacFormat, FlacError> decodeFlacPcmFramesInternal(
 Expected<FlacFormat, FlacError> FlacCodec::decodePcmFrames(
     std::span<const uint8_t> bytes,
     const FlacPcmFrameCallback& callback) const try {
-    return decodeFlacPcmFramesInternal(bytes, callback, false);
+    return decodeFlacPcmFramesInternal(bytes, callback, false, 0, nullptr);
+} catch (const std::bad_alloc&) {
+    return makeUnexpected(error("Insufficient memory while decoding FLAC audio"));
+} catch (const std::length_error&) {
+    return makeUnexpected(error("FLAC decode output exceeds container limits"));
+}
+
+Expected<FlacFormat, FlacError> FlacCodec::decodePcmFramesFromSample(
+    const std::filesystem::path& filePath,
+    uint64_t startSampleFrame,
+    const FlacPcmFrameCallback& callback,
+    uint64_t* outFirstFrameSample) const try {
+    auto fileResult = MappedFile::open(filePath);
+    if (!fileResult) return makeUnexpected(fileResult.error());
+    MappedFile mappedFile = std::move(fileResult.value());
+    const std::span<const uint8_t> bytes(mappedFile.data(), mappedFile.size());
+    return decodePcmFramesFromSample(bytes, startSampleFrame, callback, outFirstFrameSample);
+} catch (const std::bad_alloc&) {
+    return makeUnexpected(error("Insufficient memory while decoding FLAC audio"));
+} catch (const std::length_error&) {
+    return makeUnexpected(error("FLAC decode output exceeds container limits"));
+}
+
+Expected<FlacFormat, FlacError> FlacCodec::decodePcmFramesFromSample(
+    std::span<const uint8_t> bytes,
+    uint64_t startSampleFrame,
+    const FlacPcmFrameCallback& callback,
+    uint64_t* outFirstFrameSample) const try {
+    return decodeFlacPcmFramesInternal(
+        bytes, callback, false, startSampleFrame, outFirstFrameSample);
 } catch (const std::bad_alloc&) {
     return makeUnexpected(error("Insufficient memory while decoding FLAC audio"));
 } catch (const std::length_error&) {

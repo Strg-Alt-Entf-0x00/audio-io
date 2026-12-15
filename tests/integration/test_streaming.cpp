@@ -2024,16 +2024,16 @@ void test_writestream_wav_validation(TestResults& results) {
     deleteFile(tmpFile);
     AudioWriteStream stream;
     AudioMetadata metadata;
-    metadata.title = "Unsupported streaming metadata";
+    metadata.title = "Streaming WAV metadata";
+    metadata.artist = "audio-io";
 
     auto invalidRate = stream.open(
         std::filesystem::path{tmpFile}, FileFormat::Wave, 0, 1, 24);
     auto invalidChannels = stream.open(
         std::filesystem::path{tmpFile}, FileFormat::Wave, 44100, 0, 24);
-    auto unsupportedMetadata = stream.open(
-        std::filesystem::path{tmpFile}, FileFormat::Wave, 44100, 1, 24,
-        &metadata);
-    if (invalidRate || invalidChannels || unsupportedMetadata ||
+    auto invalidBitDepth = stream.open(
+        std::filesystem::path{tmpFile}, FileFormat::Wave, 44100, 1, 12);
+    if (invalidRate || invalidChannels || invalidBitDepth ||
         stream.isOpen() || std::filesystem::exists(tmpFile)) {
         deleteFile(tmpFile);
         results.fail(name, "Invalid stream configuration was accepted or created a file");
@@ -2073,6 +2073,27 @@ void test_writestream_wav_validation(TestResults& results) {
     deleteFile(tmpFile);
     if (!validFile) {
         results.fail(name, "Odd-sized 24-bit stream was not finalized correctly");
+        return;
+    }
+
+    // Verify O(1)-RAM WAV streaming preserves RIFF INFO metadata cleanly
+    auto metaOpened = stream.open(
+        std::filesystem::path{tmpFile}, FileFormat::Wave, 44100, 1, 24, &metadata);
+    if (!metaOpened || !stream.writeChunk(&sample, 1) || !stream.close()) {
+        deleteFile(tmpFile);
+        results.fail(name, "WAV AudioWriteStream with metadata failed");
+        return;
+    }
+    auto metaRead = reader.readMetadata(tmpFile);
+    auto metaDecoded = reader.readFile(tmpFile);
+    const bool validMetaFile =
+        metaRead && metaRead->title == metadata.title &&
+        metaRead->artist == metadata.artist &&
+        metaDecoded && metaDecoded->format.totalSampleFrames == 1 &&
+        std::abs(metaDecoded->samples[0] - sample) < 0.0001f;
+    deleteFile(tmpFile);
+    if (!validMetaFile) {
+        results.fail(name, "WAV AudioWriteStream metadata or audio roundtrip mismatch");
         return;
     }
     results.pass(name);

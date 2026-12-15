@@ -61,6 +61,10 @@ public:
         const float* interleaved_input,
         size_t input_frames,
         bool end_of_input);
+    // Re-position the resampler to resume bit-exactly at target_output_frame.
+    // Returns the source frame index that the caller must seek the input to
+    // before feeding subsequent source chunks.
+    uint64_t seekToOutputFrame(uint64_t target_output_frame);
     void reset();
 
 private:

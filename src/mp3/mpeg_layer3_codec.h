@@ -30,6 +30,7 @@ public:
         size_t byteCount);
     Expected<std::vector<float>, AudioError> finish();
     void reset();
+    void resetForSeek();
 
     int channelCount() const;
     int sampleRateHz() const;
@@ -40,6 +41,20 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+};
+
+struct Mp3SeekEntry {
+    uint64_t byteOffset = 0;
+    int64_t rawSampleStart = 0;
+};
+
+struct Mp3SeekIndex {
+    std::vector<Mp3SeekEntry> frames;
+    size_t leadingTrimFrames = 0;
+    size_t trailingTrimFrames = 0;
+    int64_t totalRawSamples = 0;
+    int64_t totalPlayableSamples = 0;
+    AudioFormat format{};
 };
 
 // Incremental chunked MP3 encoder for streaming output (AudioWriteStream).
@@ -73,7 +88,7 @@ public:
 
     // Build finalized Xing/Info+gapless header frame of size xingPlaceholderBytes()
     // after flush() completes.
-    Expected<std::vector<uint8_t>, AudioError> buildXingFrame() const;
+    Expected<std::vector<uint8_t>, AudioError> buildXingFrame(bool writeGaplessInfo = true) const;
 
     void reset();
 
@@ -107,6 +122,9 @@ public:
 
     Expected<AudioFormat, AudioError> readFormat(
         std::span<const uint8_t> bytes) const;
+
+    Expected<Mp3SeekIndex, AudioError> buildSeekIndex(
+        const std::filesystem::path& filePath) const;
 };
 
 } // namespace audio_io::mp3

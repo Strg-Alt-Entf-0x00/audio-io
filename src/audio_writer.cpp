@@ -63,7 +63,8 @@ Expected<bool, AudioError> replaceFileAtomically(
 #else
     temp += std::to_string(static_cast<unsigned long long>(::getpid()));
 #endif
-    temp += "." + std::to_string(sequence.fetch_add(1));
+    temp += ".";
+    temp += std::to_string(sequence.fetch_add(1));
     {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         if (!out) return makeUnexpected(AudioError{"Could not create temporary metadata file", errno});
@@ -434,9 +435,17 @@ Expected<bool, AudioError> updateMetadataLossless(
         auto existing = reader.readMetadata(std::span<const uint8_t>{input});
         if (existing) {
             const bool hadLyrics = !existing->lyrics.empty() || !existing->syncedLyrics.empty();
-            const bool lyricsChanged =
-                existing->lyrics != metadata.lyrics ||
-                existing->syncedLyrics.size() != metadata.syncedLyrics.size();
+            bool syncedChanged = existing->syncedLyrics.size() != metadata.syncedLyrics.size();
+            if (!syncedChanged) {
+                for (size_t i = 0; i < existing->syncedLyrics.size(); ++i) {
+                    if (existing->syncedLyrics[i].timestampMs != metadata.syncedLyrics[i].timestampMs ||
+                        existing->syncedLyrics[i].text != metadata.syncedLyrics[i].text) {
+                        syncedChanged = true;
+                        break;
+                    }
+                }
+            }
+            const bool lyricsChanged = (existing->lyrics != metadata.lyrics) || syncedChanged;
             if (hadLyrics && lyricsChanged) {
                 return makeUnexpected(AudioError{
                     "Lyrics conflict: file already contains lyrics; set MetadataWritePolicy::allowOverwriteLyrics=true to overwrite",
@@ -504,7 +513,9 @@ Expected<bool, AudioError> updateMetadataLossless(
         output = std::move(tagged.value());
         if (audioEnd < input.size()) output.insert(output.end(), input.begin() + static_cast<std::ptrdiff_t>(audioEnd), input.end());
     } else if (ext == "wav" || ext == "wave") {
-        if (!metadata.lyrics.empty()) return makeUnexpected(AudioError{"RIFF INFO has no standard lyrics field", 0});
+        if (!metadata.lyrics.empty() || !metadata.syncedLyrics.empty()) {
+            return makeUnexpected(AudioError{"RIFF INFO has no standard lyrics field", 0});
+        }
         auto updated = metadata::RiffInfoWriter::insertMetadataChunks(input, metadata);
         if (!updated) return makeUnexpected(AudioError{"Unsupported or malformed WAV chunk layout", 0});
         output = std::move(*updated);
@@ -966,10 +977,13 @@ struct AudioWriteStream::Impl {
 
     // MP3 incremental encoder
     mp3::Mp3StreamEncoder mp3Encoder;
+    size_t xingOffset = 0;
     size_t xingPlaceholderBytes = 0;
+    bool mp3WriteGapless = true;
 
-    // True O(1)-RAM FLAC incremental encoder
+    // True O(1)-RAM FLAC / Ogg-FLAC incremental encoder
     flac::FlacStreamEncoder flacEncoder;
+    bool flacIsOgg = false;
 
     // Ogg-Vorbis incremental encoder
     vorbis::VorbisStreamEncoder vorbisEncoder;
@@ -1009,22 +1023,27 @@ bool AudioWriteStream::isOpen() const {
 
 Expected<bool, AudioError> AudioWriteStream::open(
     const std::filesystem::path& filePath,
-    FileFormat format,
-    int sampleRateHz,
-    int channelCount,
-    int bitDepth_or_bitrate,
+    const AudioWriteStreamOptions& options,
     const AudioMetadata* metadata
 ) {
     if (!m_impl) return makeUnexpected(AudioError{"Stream object moved-from", 0});
     if (m_impl->open) {
         return makeUnexpected(AudioError{"Stream already open", 0});
     }
-    if (metadata != nullptr && !metadata->isEmpty()) {
-        return makeUnexpected(AudioError{
-            "AudioWriteStream does not support metadata; use AudioWriter::writeFile()", 0});
-    }
+
+    const FileFormat format = options.format;
+    const int sampleRateHz = options.sampleRateHz;
+    const int channelCount = options.channelCount;
+    const bool hasMetadata = (metadata != nullptr && !metadata->isEmpty());
 
     std::vector<uint8_t> initialBytes;
+    size_t wavHeaderSize = 44;
+    size_t xingOffset = 0;
+    size_t xingPlaceholderBytes = 0;
+    bool mp3WriteGapless = options.mp3.writeGaplessInfo;
+    bool flacIsOgg = false;
+    int resolvedBitDepth = 0;
+    int resolvedMp3Bitrate = 0;
 
     if (format == FileFormat::Wave) {
         if (sampleRateHz < 8000 || sampleRateHz > 192000 ||
@@ -1032,32 +1051,132 @@ Expected<bool, AudioError> AudioWriteStream::open(
             return makeUnexpected(AudioError{
                 "WAV stream sample rate or channel count is invalid", 0});
         }
-        if (bitDepth_or_bitrate != 16 && bitDepth_or_bitrate != 24 &&
-            bitDepth_or_bitrate != 32) {
+        if (options.wavBitDepth != 16 && options.wavBitDepth != 24 &&
+            options.wavBitDepth != 32) {
             return makeUnexpected(AudioError{
                 "WAV stream bitDepth must be 16, 24, or 32", 0});
         }
+        resolvedBitDepth = options.wavBitDepth;
+        const bool useExtensible = channelCount > 2;
+        const uint32_t fmtSize = useExtensible ? 40u : 16u;
+        wavHeaderSize = 28u + fmtSize;
+
+        initialBytes.assign(wavHeaderSize, 0u);
+        uint8_t* header = initialBytes.data();
+        const uint32_t bytesPerSample = static_cast<uint32_t>(resolvedBitDepth / 8);
+        const uint32_t byteRate = static_cast<uint32_t>(sampleRateHz) *
+                                  static_cast<uint32_t>(channelCount) * bytesPerSample;
+        const uint16_t blockAlign = static_cast<uint16_t>(channelCount * bytesPerSample);
+        const uint16_t subFormatCode = (resolvedBitDepth == 32) ? 3u : 1u;
+        const uint16_t audioFormat = useExtensible ? 0xFFFEu : subFormatCode;
+
+        std::memcpy(header + 0, "RIFF", 4);
+        encodeUint32LE(header + 4, static_cast<uint32_t>(wavHeaderSize - 8));
+        std::memcpy(header + 8, "WAVE", 4);
+        std::memcpy(header + 12, "fmt ", 4);
+        encodeUint32LE(header + 16, fmtSize);
+        encodeUint16LE(header + 20, audioFormat);
+        encodeUint16LE(header + 22, static_cast<uint16_t>(channelCount));
+        encodeUint32LE(header + 24, static_cast<uint32_t>(sampleRateHz));
+        encodeUint32LE(header + 28, byteRate);
+        encodeUint16LE(header + 32, blockAlign);
+        encodeUint16LE(header + 34, static_cast<uint16_t>(resolvedBitDepth));
+        size_t pos = 36;
+        if (useExtensible) {
+            encodeUint16LE(header + 36, 22u);
+            encodeUint16LE(header + 38, static_cast<uint16_t>(resolvedBitDepth));
+            encodeUint32LE(header + 40, defaultChannelMaskForChannels(channelCount));
+            const uint8_t subFormat[16] = {
+                static_cast<uint8_t>(subFormatCode), 0, 0, 0,
+                0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71
+            };
+            std::memcpy(header + 44, subFormat, 16);
+            pos = 60;
+        }
+        std::memcpy(header + pos, "data", 4);
+        encodeUint32LE(header + pos + 4, 0u);
+
+        if (hasMetadata) {
+            auto withMeta = metadata::RiffInfoWriter::insertMetadataChunks(initialBytes, *metadata);
+            if (!withMeta || withMeta->size() < wavHeaderSize) {
+                return makeUnexpected(AudioError{
+                    "Unable to insert WAV metadata into streaming RIFF header", 0});
+            }
+            initialBytes = std::move(*withMeta);
+            wavHeaderSize = initialBytes.size();
+        }
     } else if (format == FileFormat::Mp3) {
+        if (options.mp3.writeGaplessInfo && !options.mp3.writeXingHeader) {
+            return makeUnexpected(AudioError{
+                "MP3 gapless metadata requires a Xing/Info header", 0});
+        }
+        resolvedMp3Bitrate = options.mp3.bitrateKbps;
+        mp3::Mp3RateControlMode internalRateMode;
+        if (options.mp3.rateMode == Mp3RateMode::ConstantBitrate) {
+            internalRateMode = mp3::Mp3RateControlMode::ConstantBitrate;
+            if (resolvedMp3Bitrate == 0) {
+                resolvedMp3Bitrate = defaultMp3BitrateForSampleRate(sampleRateHz);
+            }
+        } else if (options.mp3.rateMode == Mp3RateMode::AverageBitrate) {
+            internalRateMode = mp3::Mp3RateControlMode::AverageBitrate;
+            if (resolvedMp3Bitrate == 0) {
+                resolvedMp3Bitrate = sampleRateHz >= 32000 ? 192 : 128;
+            }
+        } else if (options.mp3.rateMode == Mp3RateMode::VariableBitrate) {
+            internalRateMode = mp3::Mp3RateControlMode::VariableBitrate;
+            if (resolvedMp3Bitrate == 0) {
+                resolvedMp3Bitrate = sampleRateHz >= 32000 ? 320 : 160;
+            }
+        } else {
+            return makeUnexpected(AudioError{"Unsupported MP3 rate mode", 0});
+        }
         auto encInit = m_impl->mp3Encoder.open(
-            sampleRateHz, channelCount, bitDepth_or_bitrate);
+            sampleRateHz,
+            channelCount,
+            resolvedMp3Bitrate,
+            options.mp3.enableCrc,
+            internalRateMode,
+            options.mp3.vbrQuality);
         if (!encInit) {
             return makeUnexpected(encInit.error());
         }
+        if (hasMetadata) {
+            auto id3 = metadata::Id3v2Writer::prependTag({}, *metadata);
+            if (!id3) {
+                m_impl->mp3Encoder.reset();
+                return makeUnexpected(AudioError{id3.error(), 0});
+            }
+            initialBytes = std::move(*id3);
+        }
+        xingOffset = initialBytes.size();
+        xingPlaceholderBytes = options.mp3.writeXingHeader
+            ? m_impl->mp3Encoder.xingPlaceholderBytes()
+            : 0;
+        if (xingPlaceholderBytes > 0) {
+            initialBytes.resize(initialBytes.size() + xingPlaceholderBytes, 0u);
+        }
     } else if (format == FileFormat::Flac) {
+        resolvedBitDepth = options.flacBitDepth;
+        flacIsOgg = (options.flac.container == flac::FlacContainer::Ogg);
+        flac::FlacMetadata flacMeta;
+        const flac::FlacMetadata* flacMetaPtr = nullptr;
+        if (hasMetadata) {
+            auto converted = metadata::toFlacMetadata(*metadata);
+            if (!converted) {
+                return makeUnexpected(converted.error());
+            }
+            flacMeta = std::move(*converted);
+            flacMetaPtr = &flacMeta;
+        }
         auto flacHdr = m_impl->flacEncoder.open(
-            sampleRateHz, channelCount, bitDepth_or_bitrate);
+            sampleRateHz, channelCount, resolvedBitDepth, flacMetaPtr, options.flac);
         if (!flacHdr) {
             return makeUnexpected(toAudioError(flacHdr.error()));
         }
         initialBytes = std::move(*flacHdr);
     } else if (format == FileFormat::OggVorbis) {
-        vorbis::VorbisEncodeOptions vOpts;
-        if (bitDepth_or_bitrate >= 32) {
-            vOpts.targetBitrateKbps = bitDepth_or_bitrate;
-        } else if (bitDepth_or_bitrate >= 0 && bitDepth_or_bitrate <= 10) {
-            vOpts.quality = static_cast<float>(bitDepth_or_bitrate) / 10.0f;
-        }
-        auto vorbisHdr = m_impl->vorbisEncoder.open(sampleRateHz, channelCount, vOpts);
+        auto vorbisHdr = m_impl->vorbisEncoder.open(
+            sampleRateHz, channelCount, options.vorbis, hasMetadata ? metadata : nullptr);
         if (!vorbisHdr) {
             return makeUnexpected(vorbisHdr.error());
         }
@@ -1077,85 +1196,62 @@ Expected<bool, AudioError> AudioWriteStream::open(
         return makeUnexpected(AudioError{"Cannot create output file", err});
     }
 
-    m_impl->format = format;
-    m_impl->sampleRate = sampleRateHz;
-    m_impl->channels = channelCount;
-    m_impl->totalSamplesWritten = 0;
-    m_impl->rngState = 123456789u;
-
-    if (format == FileFormat::Wave) {
-        m_impl->bitDepth = bitDepth_or_bitrate;
-        const bool useExtensible = channelCount > 2;
-        const uint32_t fmtSize = useExtensible ? 40u : 16u;
-        m_impl->wavHeaderSize = 28u + fmtSize;
-
-        uint8_t header[68]{};
-        const uint32_t bytesPerSample = static_cast<uint32_t>(m_impl->bitDepth / 8);
-        const uint32_t byteRate = static_cast<uint32_t>(sampleRateHz) *
-                                  static_cast<uint32_t>(channelCount) * bytesPerSample;
-        const uint16_t blockAlign = static_cast<uint16_t>(channelCount * bytesPerSample);
-        const uint16_t subFormatCode = (m_impl->bitDepth == 32) ? 3u : 1u;
-        const uint16_t audioFormat = useExtensible ? 0xFFFEu : subFormatCode;
-
-        std::memcpy(header + 0, "RIFF", 4);
-        std::memcpy(header + 8, "WAVE", 4);
-        std::memcpy(header + 12, "fmt ", 4);
-        encodeUint32LE(header + 16, fmtSize);
-        encodeUint16LE(header + 20, audioFormat);
-        encodeUint16LE(header + 22, static_cast<uint16_t>(channelCount));
-        encodeUint32LE(header + 24, static_cast<uint32_t>(sampleRateHz));
-        encodeUint32LE(header + 28, byteRate);
-        encodeUint16LE(header + 32, blockAlign);
-        encodeUint16LE(header + 34, static_cast<uint16_t>(m_impl->bitDepth));
-        size_t pos = 36;
-        if (useExtensible) {
-            encodeUint16LE(header + 36, 22u);
-            encodeUint16LE(header + 38, static_cast<uint16_t>(m_impl->bitDepth));
-            encodeUint32LE(header + 40, defaultChannelMaskForChannels(channelCount));
-            const uint8_t subFormat[16] = {
-                static_cast<uint8_t>(subFormatCode), 0, 0, 0,
-                0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71
-            };
-            std::memcpy(header + 44, subFormat, 16);
-            pos = 60;
-        }
-        std::memcpy(header + pos, "data", 4);
-
-        m_impl->file.write(reinterpret_cast<const char*>(header),
-                           static_cast<std::streamsize>(m_impl->wavHeaderSize));
+    if (!initialBytes.empty()) {
+        m_impl->file.write(reinterpret_cast<const char*>(initialBytes.data()),
+                           static_cast<std::streamsize>(initialBytes.size()));
         if (!m_impl->file) {
+            const int err = errno;
             m_impl->file.close();
-            return makeUnexpected(AudioError{"Failed to write WAV stream header", errno});
-        }
-    } else if (format == FileFormat::Mp3) {
-        m_impl->mp3Bitrate = bitDepth_or_bitrate;
-        m_impl->xingPlaceholderBytes = m_impl->mp3Encoder.xingPlaceholderBytes();
-        if (m_impl->xingPlaceholderBytes > 0) {
-            std::vector<uint8_t> placeholder(m_impl->xingPlaceholderBytes, 0);
-            m_impl->file.write(reinterpret_cast<const char*>(placeholder.data()),
-                               static_cast<std::streamsize>(placeholder.size()));
-            if (!m_impl->file) {
-                m_impl->file.close();
-                m_impl->mp3Encoder.reset();
-                return makeUnexpected(AudioError{"Failed to write MP3 stream header placeholder", errno});
-            }
-        }
-    } else if (format == FileFormat::Flac || format == FileFormat::OggVorbis) {
-        m_impl->bitDepth = bitDepth_or_bitrate;
-        if (!initialBytes.empty()) {
-            m_impl->file.write(reinterpret_cast<const char*>(initialBytes.data()),
-                               static_cast<std::streamsize>(initialBytes.size()));
-            if (!m_impl->file) {
-                m_impl->file.close();
-                m_impl->flacEncoder.reset();
-                m_impl->vorbisEncoder.reset();
-                return makeUnexpected(AudioError{"Failed to write stream header", errno});
-            }
+            m_impl->mp3Encoder.reset();
+            m_impl->flacEncoder.reset();
+            m_impl->vorbisEncoder.reset();
+            return makeUnexpected(AudioError{"Failed to write stream header", err});
         }
     }
 
+    m_impl->format = format;
+    m_impl->sampleRate = sampleRateHz;
+    m_impl->channels = channelCount;
+    m_impl->bitDepth = resolvedBitDepth;
+    m_impl->mp3Bitrate = resolvedMp3Bitrate;
+    m_impl->wavHeaderSize = wavHeaderSize;
+    m_impl->xingOffset = xingOffset;
+    m_impl->xingPlaceholderBytes = xingPlaceholderBytes;
+    m_impl->mp3WriteGapless = mp3WriteGapless;
+    m_impl->flacIsOgg = flacIsOgg;
+    m_impl->totalSamplesWritten = 0;
+    m_impl->rngState = 123456789u;
     m_impl->open = true;
     return true;
+}
+
+Expected<bool, AudioError> AudioWriteStream::open(
+    const std::filesystem::path& filePath,
+    FileFormat format,
+    int sampleRateHz,
+    int channelCount,
+    int bitDepth_or_bitrate,
+    const AudioMetadata* metadata
+) {
+    AudioWriteStreamOptions opts;
+    opts.format = format;
+    opts.sampleRateHz = sampleRateHz;
+    opts.channelCount = channelCount;
+    if (format == FileFormat::Wave) {
+        opts.wavBitDepth = bitDepth_or_bitrate;
+    } else if (format == FileFormat::Mp3) {
+        opts.mp3.bitrateKbps = bitDepth_or_bitrate;
+        opts.mp3.rateMode = Mp3RateMode::ConstantBitrate;
+    } else if (format == FileFormat::Flac) {
+        opts.flacBitDepth = bitDepth_or_bitrate;
+    } else if (format == FileFormat::OggVorbis) {
+        if (bitDepth_or_bitrate >= 32) {
+            opts.vorbis.targetBitrateKbps = bitDepth_or_bitrate;
+        } else if (bitDepth_or_bitrate >= 0 && bitDepth_or_bitrate <= 10) {
+            opts.vorbis.quality = static_cast<float>(bitDepth_or_bitrate) / 10.0f;
+        }
+    }
+    return open(filePath, opts, metadata);
 }
 
 Expected<bool, AudioError> AudioWriteStream::writeChunk(
@@ -1363,9 +1459,9 @@ Expected<bool, AudioError> AudioWriteStream::close() {
                 }
             }
             if (m_impl->xingPlaceholderBytes > 0) {
-                auto xing = m_impl->mp3Encoder.buildXingFrame();
+                auto xing = m_impl->mp3Encoder.buildXingFrame(m_impl->mp3WriteGapless);
                 if (xing && xing->size() == m_impl->xingPlaceholderBytes) {
-                    m_impl->file.seekp(0, std::ios::beg);
+                    m_impl->file.seekp(static_cast<std::streamoff>(m_impl->xingOffset), std::ios::beg);
                     m_impl->file.write(reinterpret_cast<const char*>(xing->data()),
                                        static_cast<std::streamsize>(xing->size()));
                     if (!m_impl->file) {
@@ -1390,12 +1486,14 @@ Expected<bool, AudioError> AudioWriteStream::close() {
                 return closeWithError("Failed to write final FLAC stream frame", errno);
             }
         }
-        const auto streamInfo = m_impl->flacEncoder.patchedStreamInfo();
-        m_impl->file.seekp(8, std::ios::beg);
-        m_impl->file.write(reinterpret_cast<const char*>(streamInfo.data()),
-                           static_cast<std::streamsize>(streamInfo.size()));
-        if (!m_impl->file) {
-            return closeWithError("Failed to patch FLAC STREAMINFO header", errno);
+        if (!m_impl->flacIsOgg) {
+            const auto streamInfo = m_impl->flacEncoder.patchedStreamInfo();
+            m_impl->file.seekp(8, std::ios::beg);
+            m_impl->file.write(reinterpret_cast<const char*>(streamInfo.data()),
+                               static_cast<std::streamsize>(streamInfo.size()));
+            if (!m_impl->file) {
+                return closeWithError("Failed to patch FLAC STREAMINFO header", errno);
+            }
         }
         m_impl->flacEncoder.reset();
     } else if (m_impl->format == FileFormat::OggVorbis) {

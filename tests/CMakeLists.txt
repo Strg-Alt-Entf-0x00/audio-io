@@ -33,6 +33,9 @@ add_executable(audio-io-live-streaming-test
 add_executable(audio-io-transcoder-test
     integration/test_audio_transcoder.cpp
 )
+add_executable(audio-io-fuzz-test
+    fuzz/test_fuzz_hardening.cpp
+)
 add_executable(audio-io-mp3-roundtrip-test
     mp3/test_encoder_roundtrip.cpp
 )
@@ -165,6 +168,7 @@ foreach(test_target IN ITEMS
     audio-io-containers-test
     audio-io-live-streaming-test
     audio-io-transcoder-test
+    audio-io-fuzz-test
     audio-io-mp3-roundtrip-test
     audio-io-mp3-planar-test
     audio-io-mp3-stereo-test
@@ -221,3 +225,4 @@ add_test(NAME vorbis-codec COMMAND audio-io-vorbis-test)
 add_test(NAME containers-and-backend COMMAND audio-io-containers-test)
 add_test(NAME live-streaming COMMAND audio-io-live-streaming-test)
 add_test(NAME audio-transcoder COMMAND audio-io-transcoder-test)
+add_test(NAME fuzz-and-seek-hardening COMMAND audio-io-fuzz-test)

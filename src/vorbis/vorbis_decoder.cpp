@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <numeric>
 
@@ -1574,10 +1576,171 @@ Expected<AudioFormat, AudioError> VorbisCodec::readFormat(std::span<const uint8_
     return fmt;
 }
 
+namespace {
+
+uint32_t readOggLe32(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t readOggLe64(const uint8_t* p) noexcept {
+    return static_cast<uint64_t>(readOggLe32(p)) |
+           (static_cast<uint64_t>(readOggLe32(p + 4)) << 32);
+}
+
+bool findLastOggGranuleInTail(
+    std::ifstream& file,
+    uint64_t fileSize,
+    uint32_t serial,
+    uint64_t& outGranule)
+{
+    constexpr std::array<uint64_t, 2> kTailWindows = {65536u, 262144u};
+    for (const uint64_t windowCap : kTailWindows) {
+        const uint64_t windowSize = std::min(fileSize, windowCap);
+        const uint64_t startOffset = fileSize - windowSize;
+        if (startOffset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+            return false;
+        }
+        std::vector<uint8_t> tail(static_cast<size_t>(windowSize));
+        file.clear();
+        file.seekg(static_cast<std::streamoff>(startOffset), std::ios::beg);
+        if (!file) return false;
+        file.read(reinterpret_cast<char*>(tail.data()),
+                  static_cast<std::streamsize>(tail.size()));
+        const size_t got = static_cast<size_t>(file.gcount());
+        if (got < 27) return false;
+
+        bool found = false;
+        uint64_t bestGranule = 0;
+        size_t pos = 0;
+        while (pos + 27 <= got) {
+            if (std::memcmp(tail.data() + pos, "OggS", 4) != 0 || tail[pos + 4] != 0) {
+                ++pos;
+                continue;
+            }
+            const uint8_t segCount = tail[pos + 26];
+            if (pos + 27 + segCount > got) break;
+            size_t bodyLen = 0;
+            for (size_t s = 0; s < segCount; ++s) bodyLen += tail[pos + 27 + s];
+            const size_t pageLen = 27 + segCount + bodyLen;
+            if (pos + pageLen > got) break;
+
+            const uint32_t expectedCrc = readOggLe32(tail.data() + pos + 22);
+            if (ogg::computePageCrc(std::span<const uint8_t>(tail.data() + pos, pageLen))
+                == expectedCrc) {
+                const uint32_t pageSerial = readOggLe32(tail.data() + pos + 14);
+                const uint64_t granule = readOggLe64(tail.data() + pos + 6);
+                if (pageSerial == serial && granule != ~uint64_t{0}) {
+                    bestGranule = granule;
+                    found = true;
+                }
+                pos += pageLen;
+                continue;
+            }
+            ++pos;
+        }
+        if (found) {
+            outGranule = bestGranule;
+            return true;
+        }
+        if (windowSize == fileSize) break;
+    }
+    return false;
+}
+
+struct StreamedVorbisHeaderResult {
+    VorbisPacketDecoder decoder;
+    uint32_t serial = 0;
+    uint64_t lastGranule = 0;
+};
+
+Expected<StreamedVorbisHeaderResult, AudioError> scanVorbisFileHeadersAndDuration(
+    const std::filesystem::path& filePath,
+    bool needComments)
+{
+    errno = 0;
+    std::ifstream file(filePath, std::ios::binary | std::ios::ate);
+    if (!file) {
+        return makeUnexpected(AudioError{"Failed to open Ogg Vorbis file", errno});
+    }
+    const std::streampos endPos = file.tellg();
+    if (endPos < 0) {
+        return makeUnexpected(AudioError{"Failed to determine Ogg Vorbis file size", errno});
+    }
+    const uint64_t fileSize = static_cast<uint64_t>(endPos);
+    file.seekg(0, std::ios::beg);
+
+    ogg::OggStreamDemuxer demuxer;
+    StreamedVorbisHeaderResult res;
+    bool haveId = false;
+    bool haveComments = false;
+    std::array<uint8_t, 16384> buf{};
+
+    while (true) {
+        file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        const size_t got = static_cast<size_t>(file.gcount());
+        if (got == 0) {
+            if (file.bad()) {
+                return makeUnexpected(AudioError{"Failed to read Ogg Vorbis file", errno});
+            }
+            break;
+        }
+        auto fed = demuxer.feed(std::span<const uint8_t>(buf.data(), got));
+        if (!fed) return makeUnexpected(fed.error());
+
+        ogg::OggPacket pkt;
+        while (demuxer.popPacket(pkt)) {
+            if (!haveId) {
+                if (pkt.isBos && pkt.codec == CodecId::Vorbis) {
+                    auto hr = res.decoder.decodeHeaderPacket(pkt.data);
+                    if (!hr) return makeUnexpected(hr.error());
+                    res.serial = pkt.serialNumber;
+                    haveId = true;
+                }
+                continue;
+            }
+            if (pkt.serialNumber != res.serial) continue;
+            if (needComments && !haveComments) {
+                auto hr = res.decoder.decodeHeaderPacket(pkt.data);
+                if (!hr) return makeUnexpected(hr.error());
+                haveComments = true;
+                continue;
+            }
+            if (pkt.granulePosition != ~uint64_t{0}) {
+                res.lastGranule = pkt.granulePosition;
+            }
+        }
+
+        if (haveId && (!needComments || haveComments)) {
+            if (fileSize > 65536u) {
+                uint64_t tailGranule = 0;
+                if (findLastOggGranuleInTail(file, fileSize, res.serial, tailGranule)) {
+                    res.lastGranule = tailGranule;
+                    break;
+                }
+                // Rare fallback: >256 KiB trailing non-serial data; continue streaming O(1) RAM.
+            }
+        }
+    }
+
+    if (!haveId) {
+        return makeUnexpected(AudioError{
+            needComments ? "No valid Ogg Vorbis metadata found"
+                         : "Invalid or missing Ogg Vorbis identification header", 0});
+    }
+    return res;
+}
+
+} // namespace
+
 Expected<AudioFormat, AudioError> VorbisCodec::readFormat(const std::filesystem::path& filePath) const {
-    auto bytes = io::readEntireFile(filePath);
-    if (!bytes) return makeUnexpected(bytes.error());
-    return readFormat(std::span<const uint8_t>(*bytes));
+    auto scanned = scanVorbisFileHeadersAndDuration(filePath, false);
+    if (!scanned) return makeUnexpected(scanned.error());
+    AudioFormat fmt = scanned->decoder.format();
+    fmt.totalSampleFrames = static_cast<int64_t>(scanned->lastGranule);
+    return fmt;
 }
 
 Expected<AudioMetadata, AudioError> VorbisCodec::readMetadata(std::span<const uint8_t> oggBytes) const {
@@ -1625,9 +1788,14 @@ Expected<AudioMetadata, AudioError> VorbisCodec::readMetadata(std::span<const ui
 }
 
 Expected<AudioMetadata, AudioError> VorbisCodec::readMetadata(const std::filesystem::path& filePath) const {
-    auto bytes = io::readEntireFile(filePath);
-    if (!bytes) return makeUnexpected(bytes.error());
-    return readMetadata(std::span<const uint8_t>(*bytes));
+    auto scanned = scanVorbisFileHeadersAndDuration(filePath, true);
+    if (!scanned) return makeUnexpected(scanned.error());
+    AudioMetadata meta = scanned->decoder.metadata();
+    if (meta.durationMs == 0 && scanned->decoder.format().sampleRateHz > 0 && scanned->lastGranule > 0) {
+        meta.durationMs = static_cast<int>(
+            (static_cast<double>(scanned->lastGranule) / scanned->decoder.format().sampleRateHz) * 1000.0);
+    }
+    return meta;
 }
 
 } // namespace audio_io::vorbis

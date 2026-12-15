@@ -246,6 +246,120 @@ FileFormat detectStreamFormat(const std::filesystem::path& filePath) {
     return FileFormat::Unknown;
 }
 
+struct ScannedOggPage {
+    uint64_t offset = 0;
+    uint64_t nextOffset = 0;
+    uint64_t granule = ~uint64_t{0};
+    uint32_t serial = 0;
+    uint8_t flags = 0;
+    std::vector<uint8_t> bytes;
+};
+
+// Locate the first valid CRC-checked Ogg page starting in [startOffset, endOffset)
+// (matching targetSerial when filterSerial is true).
+bool findNextOggPageInFile(
+    std::ifstream& file,
+    uint64_t fileSize,
+    uint64_t startOffset,
+    uint64_t endOffset,
+    bool filterSerial,
+    uint32_t targetSerial,
+    bool captureBytes,
+    ScannedOggPage& outPage)
+{
+    const uint64_t scanLimit = std::min(endOffset, fileSize);
+    if (startOffset >= scanLimit || scanLimit - startOffset < 27) return false;
+
+    constexpr size_t kReadBlock = 16384;
+    constexpr size_t kMaxOggPageSize = 27 + 255 + 255 * 255; // 65307 bytes
+    std::vector<uint8_t> buf;
+    buf.reserve(kReadBlock + 4096);
+    uint64_t bufStart = startOffset;
+    uint64_t fileReadPos = startOffset;
+
+    while (true) {
+        if (buf.size() < 27 && fileReadPos < fileSize) {
+            const size_t toRead = static_cast<size_t>(
+                std::min<uint64_t>(kReadBlock, fileSize - fileReadPos));
+            const size_t oldSz = buf.size();
+            buf.resize(oldSz + toRead);
+            if (!readExactAt(file, fileReadPos, buf.data() + oldSz, toRead)) {
+                return false;
+            }
+            fileReadPos += toRead;
+        }
+
+        size_t pos = 0;
+        bool needMore = false;
+        while (pos + 27 <= buf.size()) {
+            const uint64_t absPos = bufStart + pos;
+            if (absPos >= scanLimit) return false;
+
+            if (std::memcmp(buf.data() + pos, "OggS", 4) != 0 || buf[pos + 4] != 0) {
+                ++pos;
+                continue;
+            }
+            const uint8_t segCount = buf[pos + 26];
+            const size_t hdrLen = 27 + static_cast<size_t>(segCount);
+            if (pos + hdrLen > buf.size()) {
+                needMore = true;
+                break;
+            }
+            size_t bodyLen = 0;
+            for (size_t s = 0; s < segCount; ++s) bodyLen += buf[pos + 27 + s];
+            const size_t pageLen = hdrLen + bodyLen;
+            if (pageLen > kMaxOggPageSize) {
+                ++pos;
+                continue;
+            }
+            if (pos + pageLen > buf.size()) {
+                needMore = true;
+                break;
+            }
+
+            const uint32_t storedCrc = readU32LE(buf.data() + pos + 22);
+            if (ogg::computePageCrc(std::span<const uint8_t>(buf.data() + pos, pageLen))
+                == storedCrc) {
+                const uint32_t serial = readU32LE(buf.data() + pos + 14);
+                if (!filterSerial || serial == targetSerial) {
+                    outPage.offset = absPos;
+                    outPage.nextOffset = absPos + pageLen;
+                    outPage.granule = readU64LE(buf.data() + pos + 6);
+                    outPage.serial = serial;
+                    outPage.flags = buf[pos + 5];
+                    if (captureBytes) {
+                        outPage.bytes.assign(buf.data() + pos, buf.data() + pos + pageLen);
+                    } else {
+                        outPage.bytes.clear();
+                    }
+                    return true;
+                }
+                pos += pageLen;
+                continue;
+            }
+            ++pos;
+        }
+
+        if (pos > 0) {
+            buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(pos));
+            bufStart += pos;
+        }
+        if (bufStart >= scanLimit) return false;
+        if (fileReadPos >= fileSize) {
+            if (!needMore) return false;
+            return false;
+        }
+        const size_t toRead = static_cast<size_t>(
+            std::min<uint64_t>(kReadBlock, fileSize - fileReadPos));
+        const size_t oldSz = buf.size();
+        buf.resize(oldSz + toRead);
+        if (!readExactAt(file, fileReadPos, buf.data() + oldSz, toRead)) {
+            return false;
+        }
+        fileReadPos += toRead;
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -261,10 +375,13 @@ struct WavStreamData {
 };
 
 struct Mp3StreamData {
+    std::filesystem::path filePath;
     AudioFormat format{};
     int64_t currentPosition = 0;
     std::ifstream file;
     mp3::Mp3Decoder decoder;
+    mp3::Mp3SeekIndex seekIndex;
+    bool seekIndexBuilt = false;
     std::vector<uint8_t> readBuffer;
     std::vector<float> overflowPcm;
     std::vector<float> gaplessTailPcm;
@@ -296,6 +413,8 @@ struct FlacStreamData {
 
 struct VorbisStreamData {
     AudioFormat format{};
+    uint64_t fileSize = 0;
+    uint64_t firstAudioPageOffset = 0;
     int64_t currentPosition = 0;
     std::ifstream file;
     ogg::OggStreamDemuxer demuxer;
@@ -577,8 +696,13 @@ Expected<bool, AudioError> AudioStream::StreamImpl::seekMp3(int64_t sampleFrame)
     if (!mp3Data.file.is_open()) {
         return makeUnexpected(AudioError{"Stream not open", 0});
     }
+    if (sampleFrame < 0 ||
+        (mp3Data.format.totalSampleFrames > 0 &&
+         sampleFrame > mp3Data.format.totalSampleFrames)) {
+        return makeUnexpected(AudioError{"Invalid MP3 seek position", 0});
+    }
 
-    if (sampleFrame <= mp3Data.currentPosition) {
+    if (sampleFrame == 0) {
         mp3Data.file.clear();
         mp3Data.file.seekg(0, std::ios::beg);
         mp3Data.decoder.reset();
@@ -589,16 +713,85 @@ Expected<bool, AudioError> AudioStream::StreamImpl::seekMp3(int64_t sampleFrame)
         mp3Data.trailingTrimFrames = 0;
         mp3Data.trimInfoInitialized = false;
         mp3Data.decoderFinished = false;
+        return true;
     }
 
-    int64_t framesToSkip = sampleFrame - mp3Data.currentPosition;
-    while (framesToSkip > 0) {
-        const size_t chunk = static_cast<size_t>(framesToSkip < 4096 ? framesToSkip : 4096);
-        auto result = readChunkMp3(chunk);
-        if (!result) return makeUnexpected(result.error());
-        if (result->empty()) break;
-        framesToSkip -= static_cast<int64_t>(result->size() / static_cast<size_t>(mp3Data.format.channelCount));
+    if (mp3Data.format.totalSampleFrames > 0 &&
+        sampleFrame == mp3Data.format.totalSampleFrames) {
+        mp3Data.overflowPcm.clear();
+        mp3Data.gaplessTailPcm.clear();
+        mp3Data.leadingTrimFramesRemaining = 0;
+        mp3Data.trailingTrimFrames = 0;
+        mp3Data.trimInfoInitialized = true;
+        mp3Data.decoderFinished = true;
+        mp3Data.currentPosition = sampleFrame;
+        return true;
     }
+
+    // Small forward hop (<= 7 MP3 frames): decode straight forward without building index.
+    if (sampleFrame >= mp3Data.currentPosition &&
+        (sampleFrame - mp3Data.currentPosition) <= 8192) {
+        int64_t framesToSkip = sampleFrame - mp3Data.currentPosition;
+        while (framesToSkip > 0) {
+            const size_t chunk = static_cast<size_t>(std::min<int64_t>(framesToSkip, 4096));
+            auto result = readChunkMp3(chunk);
+            if (!result) return makeUnexpected(result.error());
+            if (result->empty()) break;
+            framesToSkip -= static_cast<int64_t>(
+                result->size() / static_cast<size_t>(mp3Data.format.channelCount));
+        }
+        return true;
+    }
+
+    // Fast O(log N) random-access seek using lazy frame-offset index + 10-frame bit-reservoir pre-roll.
+    if (!mp3Data.seekIndexBuilt) {
+        mp3::Mp3Codec codec;
+        auto idxResult = codec.buildSeekIndex(mp3Data.filePath);
+        if (!idxResult) return makeUnexpected(idxResult.error());
+        mp3Data.seekIndex = std::move(*idxResult);
+        mp3Data.seekIndexBuilt = true;
+    }
+
+    const auto& frames = mp3Data.seekIndex.frames;
+    if (frames.empty()) {
+        return makeUnexpected(AudioError{"MP3 seek index is empty", 0});
+    }
+
+    const int64_t targetRawSample =
+        static_cast<int64_t>(mp3Data.seekIndex.leadingTrimFrames) + sampleFrame;
+    auto it = std::upper_bound(
+        frames.begin(), frames.end(), targetRawSample,
+        [](int64_t value, const mp3::Mp3SeekEntry& entry) {
+            return value < entry.rawSampleStart;
+        });
+    size_t frameIdx = (it == frames.begin())
+        ? 0
+        : static_cast<size_t>(std::distance(frames.begin(), it) - 1);
+
+    // 10 frames (~11,520 samples) completely fills the 511-byte MP3 bit reservoir
+    // and settles the 529-sample synthesis filterbank.
+    constexpr size_t kMp3PreRollFrames = 10;
+    const size_t startIdx = frameIdx > kMp3PreRollFrames ? (frameIdx - kMp3PreRollFrames) : 0;
+    const uint64_t seekByte = frames[startIdx].byteOffset;
+    if (seekByte > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+        return makeUnexpected(AudioError{"MP3 seek offset exceeds stream limits", 0});
+    }
+
+    mp3Data.file.clear();
+    mp3Data.file.seekg(static_cast<std::streamoff>(seekByte), std::ios::beg);
+    if (!mp3Data.file) {
+        return makeUnexpected(AudioError{"Failed to seek MP3 stream", errno});
+    }
+
+    mp3Data.decoder.resetForSeek();
+    mp3Data.overflowPcm.clear();
+    mp3Data.gaplessTailPcm.clear();
+    mp3Data.decoderFinished = false;
+    mp3Data.trimInfoInitialized = true;
+    mp3Data.leadingTrimFramesRemaining =
+        static_cast<size_t>(targetRawSample - frames[startIdx].rawSampleStart);
+    mp3Data.trailingTrimFrames = mp3Data.seekIndex.trailingTrimFrames;
+    mp3Data.currentPosition = sampleFrame;
     return true;
 }
 
@@ -635,11 +828,20 @@ Expected<bool, AudioError> AudioStream::StreamImpl::startFlacWorker(int64_t star
     try {
         flacData.worker = std::thread([this, startFrame]() {
             flac::FlacCodec codec;
+            uint64_t firstFrameSample = 0;
             uint64_t framesToSkip = static_cast<uint64_t>(startFrame);
-            auto result = codec.decodePcmFrames(
+            bool skipInitialized = false;
+            auto result = codec.decodePcmFramesFromSample(
                 flacData.filePath,
-                [this, &framesToSkip](const flac::FlacPcmAudio& frame)
+                static_cast<uint64_t>(startFrame),
+                [this, startFrame, &firstFrameSample, &framesToSkip, &skipInitialized](
+                    const flac::FlacPcmAudio& frame)
                     -> Expected<bool, flac::FlacError> {
+                    if (!skipInitialized) {
+                        const uint64_t target = static_cast<uint64_t>(startFrame);
+                        framesToSkip = target >= firstFrameSample ? (target - firstFrameSample) : 0;
+                        skipInitialized = true;
+                    }
                     const size_t channels = static_cast<size_t>(frame.format.channelCount);
                     if (channels == 0 || frame.samples.size() % channels != 0) {
                         return makeUnexpected(flac::FlacError{
@@ -686,7 +888,8 @@ Expected<bool, AudioError> AudioStream::StreamImpl::startFlacWorker(int64_t star
                         offsetFrames += chunkFrames;
                     }
                     return true;
-                });
+                },
+                &firstFrameSample);
 
             std::lock_guard<std::mutex> lock(flacData.mutex);
             if (!flacData.cancelled) {
@@ -904,28 +1107,229 @@ Expected<bool, AudioError> AudioStream::StreamImpl::seekVorbis(int64_t sampleFra
     if (!vorbisData.file.is_open()) {
         return makeUnexpected(AudioError{"Stream not open", 0});
     }
-    if (sampleFrame <= vorbisData.currentPosition) {
-        vorbisData.file.clear();
-        vorbisData.file.seekg(0, std::ios::beg);
-        vorbisData.demuxer.reset();
-        vorbisData.decoder.resetAll();
-        vorbisData.overflowPcm.clear();
-        vorbisData.overflowOffset = 0;
-        vorbisData.hasSerial = false;
-        vorbisData.eosReached = false;
-        vorbisData.currentPosition = 0;
+    if (sampleFrame < 0 ||
+        (vorbisData.format.totalSampleFrames > 0 &&
+         sampleFrame > vorbisData.format.totalSampleFrames)) {
+        return makeUnexpected(AudioError{"Invalid Vorbis seek position", 0});
     }
 
-    int64_t framesToSkip = sampleFrame - vorbisData.currentPosition;
-    while (framesToSkip > 0) {
-        const size_t chunk = static_cast<size_t>(std::min<int64_t>(framesToSkip, 4096));
-        auto res = readChunkVorbis(chunk);
-        if (!res) return makeUnexpected(res.error());
-        if (res->empty()) break;
-        framesToSkip -= static_cast<int64_t>(
-            res->size() / static_cast<size_t>(vorbisData.format.channelCount));
+    auto linearSkipFromCurrent = [this](int64_t target) -> Expected<bool, AudioError> {
+        int64_t framesToSkip = target - vorbisData.currentPosition;
+        const size_t ch = static_cast<size_t>(vorbisData.format.channelCount);
+        while (framesToSkip > 0) {
+            const size_t chunk = static_cast<size_t>(std::min<int64_t>(framesToSkip, 4096));
+            auto res = readChunkVorbis(chunk);
+            if (!res) return makeUnexpected(res.error());
+            if (res->empty()) break;
+            framesToSkip -= static_cast<int64_t>(res->size() / ch);
+        }
+        return true;
+    };
+
+    auto resetToAudioStart = [this]() -> Expected<bool, AudioError> {
+        vorbisData.file.clear();
+        vorbisData.demuxer.reset();
+        vorbisData.overflowPcm.clear();
+        vorbisData.overflowOffset = 0;
+        vorbisData.eosReached = false;
+        vorbisData.currentPosition = 0;
+        if (vorbisData.firstAudioPageOffset > 0 && vorbisData.decoder.headersComplete()) {
+            vorbisData.file.seekg(
+                static_cast<std::streamoff>(vorbisData.firstAudioPageOffset), std::ios::beg);
+            vorbisData.decoder.resetSynthesis();
+        } else {
+            vorbisData.file.seekg(0, std::ios::beg);
+            vorbisData.decoder.resetAll();
+            vorbisData.hasSerial = false;
+        }
+        if (!vorbisData.file) {
+            return makeUnexpected(AudioError{"Failed to rewind Ogg-Vorbis stream", errno});
+        }
+        return true;
+    };
+
+    if (sampleFrame == 0) {
+        return resetToAudioStart();
     }
-    return true;
+
+    if (vorbisData.format.totalSampleFrames > 0 &&
+        sampleFrame == vorbisData.format.totalSampleFrames) {
+        vorbisData.overflowPcm.clear();
+        vorbisData.overflowOffset = 0;
+        vorbisData.eosReached = true;
+        vorbisData.currentPosition = sampleFrame;
+        return true;
+    }
+
+    // Short forward jump: decode directly without seeking.
+    if (sampleFrame >= vorbisData.currentPosition &&
+        (sampleFrame - vorbisData.currentPosition) <= 16384) {
+        return linearSkipFromCurrent(sampleFrame);
+    }
+
+    // O(log N) Ogg page bisection when headers are pre-parsed and audio start is known.
+    const size_t channels = static_cast<size_t>(vorbisData.format.channelCount);
+    if (vorbisData.firstAudioPageOffset > 0 &&
+        vorbisData.decoder.headersComplete() &&
+        vorbisData.hasSerial &&
+        vorbisData.fileSize > vorbisData.firstAudioPageOffset + 4096 &&
+        channels > 0) {
+        constexpr std::array<int64_t, 2> kPreRolls = {8192, 65536};
+        for (const int64_t preRoll : kPreRolls) {
+            if (sampleFrame <= preRoll) {
+                auto rewound = resetToAudioStart();
+                if (!rewound) return makeUnexpected(rewound.error());
+                return linearSkipFromCurrent(sampleFrame);
+            }
+            const uint64_t targetPreRoll = static_cast<uint64_t>(sampleFrame - preRoll);
+
+            // Binary search for the last page of targetSerial with granule <= targetPreRoll.
+            uint64_t low = vorbisData.firstAudioPageOffset;
+            uint64_t high = vorbisData.fileSize;
+            uint64_t bestNextOffset = vorbisData.firstAudioPageOffset;
+            for (int iter = 0; iter < 32; ++iter) {
+                if (high <= low || high - low <= 4096) break;
+                const uint64_t mid = low + (high - low) / 2;
+                ScannedOggPage page{};
+                if (!findNextOggPageInFile(
+                        vorbisData.file, vorbisData.fileSize, mid, high,
+                        true, vorbisData.targetSerial, false, page)) {
+                    high = mid;
+                    continue;
+                }
+                // Advance past any continued pages with unspecified granule (~0ULL).
+                while (page.granule == ~uint64_t{0} && page.nextOffset < high) {
+                    ScannedOggPage nextP{};
+                    if (!findNextOggPageInFile(
+                            vorbisData.file, vorbisData.fileSize, page.nextOffset, high,
+                            true, vorbisData.targetSerial, false, nextP)) {
+                        break;
+                    }
+                    page = std::move(nextP);
+                }
+                if (page.granule == ~uint64_t{0}) {
+                    high = mid;
+                    continue;
+                }
+                if (page.granule <= targetPreRoll) {
+                    bestNextOffset = page.nextOffset;
+                    if (page.nextOffset <= low) break;
+                    low = page.nextOffset;
+                } else {
+                    if (page.offset >= high) {
+                        high = mid;
+                    } else {
+                        high = page.offset;
+                    }
+                }
+            }
+
+            if (bestNextOffset <= vorbisData.firstAudioPageOffset) {
+                auto rewound = resetToAudioStart();
+                if (!rewound) return makeUnexpected(rewound.error());
+                return linearSkipFromCurrent(sampleFrame);
+            }
+
+            // Start decoding page-by-page from bestNextOffset and anchor on the first
+            // non-EOS page with a valid granule that has produced overlap-add samples.
+            vorbisData.demuxer.reset();
+            vorbisData.decoder.resetSynthesis();
+            vorbisData.overflowPcm.clear();
+            vorbisData.overflowOffset = 0;
+            vorbisData.eosReached = false;
+
+            std::vector<float> accumPcm;
+            uint64_t cursor = bestNextOffset;
+            bool anchored = false;
+            bool retryLargerPreRoll = false;
+            while (cursor < vorbisData.fileSize) {
+                ScannedOggPage page{};
+                if (!findNextOggPageInFile(
+                        vorbisData.file, vorbisData.fileSize, cursor, vorbisData.fileSize,
+                        true, vorbisData.targetSerial, true, page)) {
+                    retryLargerPreRoll = true;
+                    break;
+                }
+                cursor = page.nextOffset;
+                auto fed = vorbisData.demuxer.feed(page.bytes);
+                if (!fed) return makeUnexpected(fed.error());
+
+                ogg::OggPacket pkt;
+                while (vorbisData.demuxer.popPacket(pkt)) {
+                    if (pkt.serialNumber != vorbisData.targetSerial) continue;
+                    auto pcm = vorbisData.decoder.decodeAudioPacket(pkt.data);
+                    if (!pcm) return makeUnexpected(pcm.error());
+                    if (!pcm->empty()) {
+                        accumPcm.insert(accumPcm.end(), pcm->begin(), pcm->end());
+                    }
+                }
+
+                const bool isEos = (page.flags & 0x04u) != 0;
+                const uint64_t accumFrames = accumPcm.size() / channels;
+                if (isEos) {
+                    // Avoid anchoring on an EOS page (whose granule may trim the final block).
+                    retryLargerPreRoll = true;
+                    break;
+                }
+                if (page.granule != ~uint64_t{0} && accumFrames > 0) {
+                    if (page.granule < accumFrames) {
+                        retryLargerPreRoll = true;
+                        break;
+                    }
+                    const int64_t accumStart = static_cast<int64_t>(page.granule - accumFrames);
+                    const int64_t accumEnd = static_cast<int64_t>(page.granule);
+                    if (accumStart > sampleFrame) {
+                        retryLargerPreRoll = true;
+                        break;
+                    }
+
+                    vorbisData.file.clear();
+                    vorbisData.file.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
+                    if (!vorbisData.file) {
+                        return makeUnexpected(AudioError{"Failed to seek Ogg-Vorbis stream", errno});
+                    }
+                    if (accumEnd >= sampleFrame) {
+                        const size_t skipSamples =
+                            static_cast<size_t>(sampleFrame - accumStart) * channels;
+                        if (skipSamples < accumPcm.size()) {
+                            vorbisData.overflowPcm.assign(
+                                accumPcm.begin() + static_cast<std::ptrdiff_t>(skipSamples),
+                                accumPcm.end());
+                            // Clamp buffered samples if totalSampleFrames is known
+                            if (vorbisData.format.totalSampleFrames > 0) {
+                                const int64_t maxKeep =
+                                    vorbisData.format.totalSampleFrames - sampleFrame;
+                                const size_t maxKeepSamples =
+                                    maxKeep > 0 ? static_cast<size_t>(maxKeep) * channels : 0;
+                                if (vorbisData.overflowPcm.size() > maxKeepSamples) {
+                                    vorbisData.overflowPcm.resize(maxKeepSamples);
+                                }
+                            }
+                        }
+                        vorbisData.overflowOffset = 0;
+                        vorbisData.currentPosition = sampleFrame;
+                        return true;
+                    }
+                    // accumEnd < sampleFrame: advance from accumEnd to sampleFrame.
+                    vorbisData.currentPosition = accumEnd;
+                    anchored = true;
+                    break;
+                }
+            }
+
+            if (anchored) {
+                return linearSkipFromCurrent(sampleFrame);
+            }
+            if (!retryLargerPreRoll) {
+                break;
+            }
+        }
+    }
+
+    // Safe fallback: rewind to first audio page and skip linearly.
+    auto rewound = resetToAudioStart();
+    if (!rewound) return makeUnexpected(rewound.error());
+    return linearSkipFromCurrent(sampleFrame);
 }
 
 void AudioStream::StreamImpl::closeVorbis() {
@@ -1094,6 +1498,7 @@ Expected<bool, AudioError> AudioStream::open(
         format_ = *formatResult;
         impl_ = std::make_unique<StreamImpl>();
         impl_->fileFormat = FileFormat::Mp3;
+        impl_->mp3Data.filePath = filePath;
         impl_->mp3Data.format = format_;
         auto resamplingResult = configureResampling();
         if (!resamplingResult) {
@@ -1181,10 +1586,17 @@ Expected<bool, AudioError> AudioStream::open(
         auto formatResult = vorbisCodec.readFormat(filePath);
         if (!formatResult) return makeUnexpected(formatResult.error());
 
+        std::error_code szErr;
+        const uint64_t oggFileSize = std::filesystem::file_size(filePath, szErr);
+        if (szErr) {
+            return makeUnexpected(AudioError{"Failed to inspect Ogg-Vorbis file size", szErr.value()});
+        }
+
         format_ = *formatResult;
         impl_ = std::make_unique<StreamImpl>();
         impl_->fileFormat = FileFormat::OggVorbis;
         impl_->vorbisData.format = format_;
+        impl_->vorbisData.fileSize = oggFileSize;
         auto resamplingResult = configureResampling();
         if (!resamplingResult) {
             impl_.reset();
@@ -1197,6 +1609,55 @@ Expected<bool, AudioError> AudioStream::open(
             const int err = errno;
             impl_.reset();
             return makeUnexpected(AudioError{"Failed to open Ogg-Vorbis file for streaming", err});
+        }
+
+        // Pre-parse the 3 Vorbis header packets once at open() and record the exact
+        // byte offset of the first audio page so seeking never re-parses codebooks.
+        uint64_t scanOff = 0;
+        while (!impl_->vorbisData.decoder.headersComplete() && scanOff < oggFileSize) {
+            ScannedOggPage page{};
+            if (!findNextOggPageInFile(
+                    impl_->vorbisData.file, oggFileSize, scanOff, oggFileSize,
+                    false, 0, true, page)) {
+                break;
+            }
+            scanOff = page.nextOffset;
+            auto fed = impl_->vorbisData.demuxer.feed(page.bytes);
+            if (!fed) {
+                impl_->closeVorbis();
+                impl_.reset();
+                return makeUnexpected(fed.error());
+            }
+            ogg::OggPacket pkt;
+            while (!impl_->vorbisData.decoder.headersComplete() &&
+                   impl_->vorbisData.demuxer.popPacket(pkt)) {
+                if (!impl_->vorbisData.hasSerial) {
+                    if (!pkt.isBos || pkt.codec != CodecId::Vorbis) continue;
+                    impl_->vorbisData.targetSerial = pkt.serialNumber;
+                    impl_->vorbisData.hasSerial = true;
+                }
+                if (pkt.serialNumber != impl_->vorbisData.targetSerial) continue;
+                auto hdr = impl_->vorbisData.decoder.decodeHeaderPacket(pkt.data);
+                if (!hdr) {
+                    impl_->closeVorbis();
+                    impl_.reset();
+                    return makeUnexpected(hdr.error());
+                }
+            }
+        }
+        if (impl_->vorbisData.decoder.headersComplete() &&
+            !impl_->vorbisData.demuxer.hasPacket()) {
+            impl_->vorbisData.firstAudioPageOffset = scanOff;
+            impl_->vorbisData.demuxer.reset();
+            impl_->vorbisData.file.clear();
+            impl_->vorbisData.file.seekg(static_cast<std::streamoff>(scanOff), std::ios::beg);
+        } else {
+            impl_->vorbisData.firstAudioPageOffset = 0;
+            impl_->vorbisData.demuxer.reset();
+            impl_->vorbisData.decoder.resetAll();
+            impl_->vorbisData.hasSerial = false;
+            impl_->vorbisData.file.clear();
+            impl_->vorbisData.file.seekg(0, std::ios::beg);
         }
 
         isOpen_ = true;
@@ -1333,61 +1794,42 @@ Expected<bool, AudioError> AudioStream::seek(int64_t sampleFrame) {
     };
 
     if (impl_->resampler) {
-        auto sourceSeek = seekSource(0);
+        if (format_.totalSampleFrames >= 0 && sampleFrame == format_.totalSampleFrames) {
+            impl_->resampler->reset();
+            impl_->resampledPcm.clear();
+            impl_->resampledOffset = 0;
+            impl_->sourceEof = true;
+            currentPosition_ = sampleFrame;
+            isEof_ = true;
+            return true;
+        }
+
+        const uint64_t srcSeekFrame =
+            impl_->resampler->seekToOutputFrame(static_cast<uint64_t>(sampleFrame));
+        int64_t sourceTotalFrames = -1;
+        if (impl_->fileFormat == FileFormat::Wave) {
+            sourceTotalFrames = impl_->wavData.format.totalSampleFrames;
+        } else if (impl_->fileFormat == FileFormat::Mp3) {
+            sourceTotalFrames = impl_->mp3Data.format.totalSampleFrames;
+        } else if (impl_->fileFormat == FileFormat::Flac) {
+            sourceTotalFrames = impl_->flacData.format.totalSampleFrames;
+        } else if (impl_->fileFormat == FileFormat::OggVorbis) {
+            sourceTotalFrames = impl_->vorbisData.format.totalSampleFrames;
+        }
+        if (sourceTotalFrames >= 0 &&
+            srcSeekFrame > static_cast<uint64_t>(sourceTotalFrames)) {
+            return makeUnexpected(AudioError{"Seek position exceeds decoded audio length", 0});
+        }
+
+        auto sourceSeek = seekSource(static_cast<int64_t>(srcSeekFrame));
         if (!sourceSeek) return makeUnexpected(sourceSeek.error());
         if (!*sourceSeek) return false;
 
-        impl_->resampler->reset();
         impl_->resampledPcm.clear();
         impl_->resampledOffset = 0;
         impl_->sourceEof = false;
-        currentPosition_ = 0;
+        currentPosition_ = sampleFrame;
         isEof_ = false;
-
-        const size_t channels = static_cast<size_t>(format_.channelCount);
-        if (channels == 0) {
-            return makeUnexpected(AudioError{"Invalid channel count for resampled seek", 0});
-        }
-        while (currentPosition_ < sampleFrame) {
-            const int64_t chunkStart = currentPosition_;
-            auto chunk = readChunk();
-            if (!chunk) return makeUnexpected(chunk.error());
-            if (chunk->empty()) {
-                return makeUnexpected(AudioError{
-                    "Seek position exceeds decoded audio length", 0});
-            }
-            if (currentPosition_ > sampleFrame) {
-                const int64_t framesToKeepSigned = sampleFrame - chunkStart;
-                if (framesToKeepSigned < 0 ||
-                    static_cast<uint64_t>(framesToKeepSigned) >
-                        std::numeric_limits<size_t>::max() / channels) {
-                    return makeUnexpected(AudioError{"Invalid resampled seek position", 0});
-                }
-                const size_t samplesToKeep = static_cast<size_t>(framesToKeepSigned) * channels;
-                const size_t tailStart = std::min(samplesToKeep, chunk->size());
-                const size_t pendingSamples = impl_->resampledPcm.size() - impl_->resampledOffset;
-                std::vector<float> remainder;
-                try {
-                    remainder.reserve(chunk->size() - tailStart + pendingSamples);
-                    remainder.insert(
-                        remainder.end(),
-                        chunk->begin() + static_cast<std::ptrdiff_t>(tailStart),
-                        chunk->end());
-                    remainder.insert(
-                        remainder.end(),
-                        impl_->resampledPcm.begin() + static_cast<std::ptrdiff_t>(impl_->resampledOffset),
-                        impl_->resampledPcm.end());
-                } catch (const std::exception& error) {
-                    return makeUnexpected(AudioError{
-                        std::string("Failed to buffer resampled seek data: ") + error.what(), 0});
-                }
-                impl_->resampledPcm = std::move(remainder);
-                impl_->resampledOffset = 0;
-                currentPosition_ = sampleFrame;
-                isEof_ = false;
-                break;
-            }
-        }
         return true;
     }
 

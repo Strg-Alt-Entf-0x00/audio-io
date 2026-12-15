@@ -22,7 +22,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #endif
-#if (defined(__ARM_NEON) || defined(_M_ARM64)) && !defined(MPEG_LAYER3_TEST_FORCE_PORTABLE_DISPATCH)
+#if defined(AUDIO_IO_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(MPEG_LAYER3_TEST_FORCE_PORTABLE_DISPATCH)
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <arm64_neon.h>
 #else

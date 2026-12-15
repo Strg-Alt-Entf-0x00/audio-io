@@ -289,7 +289,21 @@ public:
 // STREAMING WRITER
 // ============================================================================
 
-// Stream audio directly to disk in chunks to save memory
+// Full codec & container configuration for O(1)-RAM streaming output.
+struct AUDIO_IO_API AudioWriteStreamOptions {
+    FileFormat format = FileFormat::Wave;
+    int sampleRateHz = 44100;
+    int channelCount = 2;
+    int wavBitDepth = 16;   // 16, 24, or 32 (IEEE float)
+    int flacBitDepth = 16;  // 4..32
+    Mp3EncodeOptions mp3;
+    flac::FlacEncodeOptions flac;
+    vorbis::VorbisEncodeOptions vorbis;
+};
+
+// Stream audio directly to disk in chunks with O(1) memory usage.
+// Supports WAV, MP3 (CBR/ABR/VBR/CRC), Native FLAC, Ogg-FLAC, and Ogg-Vorbis,
+// including container metadata (RIFF INFO/BWF, ID3v2, VorbisComment/PICTURE).
 class AUDIO_IO_API AudioWriteStream {
 public:
     AudioWriteStream();
@@ -300,15 +314,21 @@ public:
     AudioWriteStream& operator=(const AudioWriteStream&) = delete;
     AudioWriteStream(AudioWriteStream&&) noexcept;
     AudioWriteStream& operator=(AudioWriteStream&&) noexcept;
+
+    // Open a streaming session with full format/codec options and optional metadata.
+    Expected<bool, AudioError> open(
+        const std::filesystem::path& filePath,
+        const AudioWriteStreamOptions& options,
+        const AudioMetadata* metadata = nullptr
+    );
     
-    // Open a new cross-platform streaming session
+    // Open a streaming session with a compact quality/bit-depth parameter.
     // format: Wave, Mp3, Flac, or OggVorbis
     // bitDepth_or_bitrate:
     //   - For WAV: 16, 24, or 32 (IEEE float)
     //   - For MP3: Target bitrate in kbps (e.g. 128, 192, 256, 320)
     //   - For FLAC: Bit depth 4-32 (e.g. 16 or 24)
     //   - For OggVorbis: Target bitrate in kbps (>= 32) or quality 0..10
-    // Non-empty metadata is not supported by AudioWriteStream; use writeFile().
     Expected<bool, AudioError> open(
         const std::filesystem::path& filePath,
         FileFormat format,
@@ -320,6 +340,14 @@ public:
 
     // Windows compatibility
 #ifdef _WIN32
+    Expected<bool, AudioError> open(
+        const std::wstring& filePath,
+        const AudioWriteStreamOptions& options,
+        const AudioMetadata* metadata = nullptr
+    ) {
+        return open(std::filesystem::path{filePath}, options, metadata);
+    }
+
     Expected<bool, AudioError> open(
         const std::wstring& filePath,
         FileFormat format,

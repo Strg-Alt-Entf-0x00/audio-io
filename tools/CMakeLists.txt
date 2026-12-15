@@ -27,8 +27,8 @@ add_executable(audio-io-mp3-decoder-probe
     ../src/mp3/mpeg_layer3_unity.c
 )
 target_include_directories(audio-io-mp3-decoder-probe PRIVATE
-    ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/src/mp3/include
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/src/mp3/include
 )
 
 add_executable(audio-io-mp3-decoder-wav-probe
@@ -36,8 +36,8 @@ add_executable(audio-io-mp3-decoder-wav-probe
     ../src/mp3/mpeg_layer3_unity.c
 )
 target_include_directories(audio-io-mp3-decoder-wav-probe PRIVATE
-    ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/src/mp3/include
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/src/mp3/include
 )
 
 if(AUDIO_IO_NEON_ENABLED)

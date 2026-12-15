@@ -49,6 +49,36 @@ until a version is formally released.
 - `AUDIO_IO_ENABLE_NEON` CMake option (`ON` by default on ARM64), automatic
   `LLVM-MinGW` + `Ninja` fallback and RAM-aware parallelism in `build.ps1`, and
   architecture-accurate CPack ZIP naming (`win-arm64` / `win-x64`).
+- **O(1) / O(log N) sub-millisecond random-access seeking across all streaming formats & resampled playback:**
+  - **Resampled `AudioStream::seek()`** (`StreamingSincResampler::seekToOutputFrame()`):
+    jumps directly to exact input frame `max(0, center - 31)` instead of decoding and
+    resampling from 0:00 — `0.00` bit-exact diff vs sequential playback in `0.10 ms`
+    median on 60 s 44.1→48 kHz streams.
+  - **FLAC `FlacCodec::decodePcmFramesFromSample()`**: uses `SEEKTABLE` and/or
+    bounded interpolation + binary search with full CRC-8 + CRC-16 frame verification
+    over `MappedFile` — `0.62 ms` median (with `SEEKTABLE`) / `0.84 ms` (without
+    `SEEKTABLE`), `0.00` bit-exact diff.
+  - **MP3 `AudioStream::seek()`**: lazy 64 KiB streaming `Mp3SeekIndex` +
+    `Mp3Decoder::resetForSeek()` + 10-frame bit-reservoir/filterbank pre-roll —
+    `0.76 ms` (CBR) / `1.18 ms` (VBR) median, `0.00` bit-exact diff, exact gapless
+    alignment.
+  - **Ogg-Vorbis `AudioStream::seek()`**: pre-parses the 3 Vorbis headers once at
+    `open()` (never re-parsing codebooks on seek), runs `O(log N)` CRC-32-verified
+    Ogg page bisection + `VorbisPacketDecoder::resetSynthesis()` + exact page-granule
+    alignment — `0.75 ms` median, `0.00` bit-exact diff.
+- **O(1)-RAM format & metadata scanning** for `Mp3Codec::readFormat(filePath)`,
+  `VorbisCodec::readFormat(filePath)`, and `VorbisCodec::readMetadata(filePath)`
+  (streaming 64 KiB frame scan / header + tail granule lookup without loading full
+  audio files into RAM).
+- **Vorbis MDCT/IMDCT SIMD acceleration** (`src/vorbis/vorbis_mdct_avx2.cpp` with
+  AVX2+FMA and `src/vorbis/vorbis_mdct_neon.cpp` with AArch64 NEON) + O(1)-RAM
+  `AudioWriteStreamOptions` (streaming metadata, Ogg-FLAC, MP3 CBR/VBR/ABR, Vorbis
+  quality/bitrate, and streaming channel remixing in `AudioTranscoder`).
+- **Deterministic fuzzing, short-file edge-case & long-file seeking suite**
+  (`tests/fuzz/test_fuzz_hardening.cpp`, CTest target `fuzz-and-seek-hardening`):
+  1..4097-frame edge matrix across WAV/FLAC/MP3/Vorbis (native + resampled),
+  60 s native + 44.1→48 kHz random-access seeking latency & bit-exactness checks,
+  and 448 deterministic mutation/truncation + NaN/Inf fuzz cases.
 
 ### Fixed
 
@@ -56,6 +86,16 @@ until a version is formally released.
   (`audio-io-cli`, `audio-io-example-read`) and avoided the Windows UAC
   installer-detection heuristic (`"patch"` in `"dispatch"`) on
   `audio-io-mp3-portable-dispatch-test` via `OUTPUT_NAME`.
+- Sanitized non-finite / extreme PCM floats and clamped residue magnitude before
+  integer conversion in `src/vorbis/vorbis_encoder.cpp` (eliminating signed-integer
+  negation UB on NaN/Inf inputs found by the fuzz suite under UBSan).
+- Hardened `build.ps1` (`vswhere` lookup), `AUDIO_IO_HAS_NEON` portable scalar
+  guards (`wave_decoder.cpp`, `mpeg_layer3_psychoacoustic_model.h`),
+  `tests/package_consumer/validate.cmake` (`CMAKE_INSTALL_LIBDIR`),
+  `tools/CMakeLists.txt` (`PROJECT_SOURCE_DIR`), strict ISO C11 `-Wpedantic` in
+  `tests/mp3/test_simd_kernels.c`, and expanded `.github/workflows/ci.yml` to cover
+  Linux x64 AVX2, portable scalar (`AVX2=OFF`), Linux ARM64 (`ubuntu-24.04-arm`),
+  and Windows WMF.
 
 ## [1.1.0]
 

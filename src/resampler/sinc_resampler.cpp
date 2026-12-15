@@ -691,7 +691,7 @@ std::vector<float> StreamingSincResampler::process(
 
     // Zero-copy one-shot fast path: avoid duplicating the entire input buffer
     // into input_buffer_ when a complete buffer is processed in a single call.
-    if (total_input_frames_ == 0 && end_of_input && input_frames >= 64) {
+    if (next_output_frame_ == 0 && total_input_frames_ == 0 && end_of_input && input_frames >= 64) {
         total_input_frames_ = input_frames;
         finished_ = true;
         input_buffer_.clear();
@@ -939,6 +939,33 @@ std::vector<float> StreamingSincResampler::process(
     }
 
     return output;
+}
+
+uint64_t StreamingSincResampler::seekToOutputFrame(uint64_t target_output_frame) {
+    if (!isValid()) {
+        reset();
+        return 0;
+    }
+    const uint64_t uL = static_cast<uint64_t>(upsample_factor_);
+    const uint64_t uM = static_cast<uint64_t>(downsample_factor_);
+    const uint64_t q = target_output_frame / uL;
+    const uint64_t r = target_output_frame % uL;
+    const uint64_t center = q * uM + (r * uM) / uL;
+
+    finished_ = false;
+    next_output_frame_ = target_output_frame;
+    if (center >= 31) {
+        const uint64_t srcSeekFrame = center - 31;
+        input_buffer_.clear();
+        total_input_frames_ = srcSeekFrame;
+        physical_origin_ = center;
+        return srcSeekFrame;
+    }
+
+    input_buffer_.assign(31 * channel_count_, 0.0f);
+    total_input_frames_ = 0;
+    physical_origin_ = 0;
+    return 0;
 }
 
 void StreamingSincResampler::reset() {

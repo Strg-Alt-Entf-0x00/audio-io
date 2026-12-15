@@ -127,7 +127,7 @@ static int check_extended_kernels(const mpeg_layer3_simd_table *table) {
             }
             mpeg_layer3_mdct36_forward_scalar(in36, win, out_ref + sb * 18);
         }
-        table->mdct36_forward_32(subband, ov_act, win, out_act);
+        table->mdct36_forward_32((const float (*)[32])subband, ov_act, win, out_act);
         if (!nearly_equal(out_act, out_ref, 576) ||
             !nearly_equal(&ov_act[0][0], &ov_ref[0][0], 32 * 18)) {
             fprintf(stderr, "mdct36_forward_32 mismatch\n");
