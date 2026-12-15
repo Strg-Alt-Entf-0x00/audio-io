@@ -11,12 +11,10 @@ $projectRoot = $PSScriptRoot
 $buildFolderName = $Configuration
 $buildDirectory = Join-Path $projectRoot (Join-Path '.builds' $buildFolderName)
 $logDirectory = Join-Path $projectRoot '.logs'
-$installDirectory = Join-Path $projectRoot '.dist\install'
-$packageDirectory = Join-Path $projectRoot '.dist\packages'
-if ($Configuration -eq 'Debug') {
-    $installDirectory = Join-Path $installDirectory 'Debug'
-    $packageDirectory = Join-Path $packageDirectory 'Debug'
-}
+$installDirectory = Join-Path (Join-Path $projectRoot '.dist') $Configuration
+$packageDirectory = Join-Path (
+    Join-Path (Join-Path $projectRoot '.dist') 'packages'
+) $Configuration
 
 $timestamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
 $logName = '{0}_build.log' -f $timestamp
