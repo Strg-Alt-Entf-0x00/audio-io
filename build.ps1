@@ -8,14 +8,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = $PSScriptRoot
-$buildFolderName = $Configuration.ToLowerInvariant()
+$buildFolderName = $Configuration
 $buildDirectory = Join-Path $projectRoot (Join-Path '.builds' $buildFolderName)
 $logDirectory = Join-Path $projectRoot '.logs'
 $installDirectory = Join-Path $projectRoot '.dist\install'
 $packageDirectory = Join-Path $projectRoot '.dist\packages'
 if ($Configuration -eq 'Debug') {
-    $installDirectory = Join-Path $installDirectory 'debug'
-    $packageDirectory = Join-Path $packageDirectory 'debug'
+    $installDirectory = Join-Path $installDirectory 'Debug'
+    $packageDirectory = Join-Path $packageDirectory 'Debug'
 }
 
 $timestamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
