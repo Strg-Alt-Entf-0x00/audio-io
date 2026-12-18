@@ -1,9 +1,9 @@
-#include "../../src/mp3/decoder/mpeg_layer3_requantizer.h"
-#include "../../src/mp3/decoder/mpeg_layer3_scalefactor_decoder.h"
-#include "../../src/mp3/decoder/mpeg_layer3_short_block_reorder.h"
-#include "../../src/mp3/decoder/mpeg_layer3_huffman_decoder.h"
-#include "../../src/mp3/decoder/mpeg_layer3_antialias_reduction.h"
-#include "../../src/mp3/include/mpeg_layer3.h"
+#include "../../../src/mp3/decoder/mpeg_layer3_requantizer.h"
+#include "../../../src/mp3/decoder/mpeg_layer3_scalefactor_decoder.h"
+#include "../../../src/mp3/decoder/mpeg_layer3_short_block_reorder.h"
+#include "../../../src/mp3/decoder/mpeg_layer3_huffman_decoder.h"
+#include "../../../src/mp3/decoder/mpeg_layer3_antialias_reduction.h"
+#include "../../../src/mp3/include/mpeg_layer3.h"
 
 #include <stdio.h>
 #include <string.h>

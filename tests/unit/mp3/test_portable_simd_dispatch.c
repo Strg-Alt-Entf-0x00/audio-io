@@ -1,4 +1,4 @@
-#include "../../src/mp3/common/mpeg_layer3_simd_dispatch.h"
+#include "../../../src/mp3/common/mpeg_layer3_simd_dispatch.h"
 
 int main(void) {
     int registers[4] = { 1, 1, 1, 1 };

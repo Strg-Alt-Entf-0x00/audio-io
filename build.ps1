@@ -101,7 +101,7 @@ function Repair-StaleCMakeBuildDirectory {
     $cachedSource = if ($sourceEntry) { $sourceEntry -replace '^CMAKE_HOME_DIRECTORY:INTERNAL=', '' } else { '' }
     $cachedBuild = if ($buildEntry) { $buildEntry -replace '^CMAKE_CACHEFILE_DIR:INTERNAL=', '' } else { '' }
     $sourceMismatch = $cachedSource -and ((Get-NormalizedCMakePath $cachedSource) -ne $sourceDirectoryPath)
-    $buildMismatch = $cachedBuild -and ((Get-NormalizedCMakePath $cachedBuild) -cne $buildDirectoryPath)
+    $buildMismatch = $cachedBuild -and ((Get-NormalizedCMakePath $cachedBuild) -ine $buildDirectoryPath)
 
     if ($sourceMismatch -or $buildMismatch) {
         Write-BuildLog -Message "Stale CMake cache detected (source='$cachedSource', build='$cachedBuild'); recreating generated build directory '$buildDirectoryPath'." -Level 'WARN ' -Stage $Stage
@@ -258,7 +258,7 @@ try {
         "-DAUDIO_IO_SOURCE_DIR=$projectRoot",
         "-DAUDIO_IO_BUILD_DIR=$buildDirectory",
         "-DAUDIO_IO_CONFIG=$Configuration",
-        '-P', (Join-Path $projectRoot 'tests\package_consumer\validate.cmake')
+        '-P', (Join-Path $projectRoot 'tests\package-consumer\validate.cmake')
     )
     Invoke-LoggedCommand -FilePath 'cpack' -Arguments @(
         '--config', (Join-Path $buildDirectory 'CPackConfig.cmake'),

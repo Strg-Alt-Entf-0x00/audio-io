@@ -9,9 +9,11 @@
 #include <audio_io/vorbis.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -272,6 +274,19 @@ void testStreamingFlacO1AndVorbisWriteStream() {
 
     audio_io::AudioWriter writer;
     CHECK(writer.writeFile(mp3Path, mp3In, 192, &meta).has_value(), "write MP3 with SYLT");
+
+    auto invalidLyrics = meta;
+    invalidLyrics.syncedLyrics = {{-1, "Negative timestamp"}};
+    CHECK(!writer.writeFile(tmpDir / "sylt_negative_timestamp.mp3",
+                            mp3In, 192, &invalidLyrics).has_value(),
+          "reject negative SYLT timestamps");
+    invalidLyrics.syncedLyrics = {{
+        static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) + 1,
+        "Out-of-range timestamp"
+    }};
+    CHECK(!writer.writeFile(tmpDir / "sylt_out_of_range_timestamp.mp3",
+                            mp3In, 192, &invalidLyrics).has_value(),
+          "reject SYLT timestamps that exceed the ID3 field width");
 
     auto readMeta = reader.readMetadata(mp3Path);
     CHECK(readMeta.has_value(), "readMetadata MP3 with SYLT");

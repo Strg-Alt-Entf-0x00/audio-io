@@ -1,12 +1,26 @@
 // Test if the problem is in encoding or decoding
 #include "audio_io/audio_reader.h"
 #include "audio_io/audio_writer.h"
+#include <filesystem>
 #include <cstdio>
 #include <cmath>
 
 using namespace audio_io;
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 2) {
+        std::fprintf(stderr, "Usage: audio-io-mp3-roundtrip-test [output-directory]\n");
+        return 2;
+    }
+
+    const std::filesystem::path output_directory = argc == 2
+        ? std::filesystem::path(argv[1])
+        : std::filesystem::temp_directory_path() / "audio-io-mp3-roundtrip";
+    std::filesystem::create_directories(output_directory);
+    const auto reference_wav = output_directory / "test_sine_reference.wav";
+    const auto encoded_mp3 = output_directory / "test_sine.mp3";
+    const auto decoded_wav = output_directory / "test_sine_decoded.wav";
+
     printf("=== Test: Does MP3 encoding actually work? ===\n\n");
     
     // Generate clean 440Hz sine wave at 48kHz
@@ -26,24 +40,27 @@ int main() {
     
     // Save as WAV first (reference)
     AudioWriter writer;
-    auto wav_result = writer.writeFile(std::string("test_sine_reference.wav"), sine, 16);
-    if (wav_result) {
-        printf("Saved reference WAV: test_sine_reference.wav\n");
+    auto wav_result = writer.writeFile(reference_wav.string(), sine, 16);
+    if (!wav_result) {
+        std::fprintf(stderr, "ERROR writing reference WAV: %s\n",
+                     wav_result.error().message.c_str());
+        return 1;
     }
+    printf("Saved reference WAV: %s\n", reference_wav.string().c_str());
     
     // Encode to MP3
     printf("Encoding to MP3 at 128kbps...\n");
-    auto mp3_result = writer.writeFile(std::string("test_sine.mp3"), sine, 128);
+    auto mp3_result = writer.writeFile(encoded_mp3.string(), sine, 128);
     if (!mp3_result) {
         printf("ERROR encoding: %s\n", mp3_result.error().message.c_str());
         return 1;
     }
-    printf("SUCCESS: test_sine.mp3\n\n");
+    printf("SUCCESS: %s\n\n", encoded_mp3.string().c_str());
     
     // Now decode the MP3
-    printf("Decoding test_sine.mp3...\n");
+    printf("Decoding %s...\n", encoded_mp3.string().c_str());
     AudioReader reader;
-    auto decoded = reader.readFile("test_sine.mp3");
+    auto decoded = reader.readFile(encoded_mp3.string());
     if (!decoded) {
         printf("ERROR decoding: %s\n", decoded.error().message.c_str());
         return 1;
@@ -54,10 +71,14 @@ int main() {
            decoded.value().format.sampleRateHz);
     
     // Save decoded as WAV
-    auto decoded_wav = writer.writeFile(std::string("test_sine_decoded.wav"), decoded.value(), 16);
-    if (decoded_wav) {
-        printf("Saved decoded: test_sine_decoded.wav\n\n");
+    auto decoded_wav_result =
+        writer.writeFile(decoded_wav.string(), decoded.value(), 16);
+    if (!decoded_wav_result) {
+        std::fprintf(stderr, "ERROR writing decoded WAV: %s\n",
+                     decoded_wav_result.error().message.c_str());
+        return 1;
     }
+    printf("Saved decoded WAV: %s\n\n", decoded_wav.string().c_str());
     
     // Compare first 100 samples
     printf("Comparing first 100 samples:\n");
@@ -105,10 +126,7 @@ int main() {
         return 1;
     }
     
-    printf("\n=== Listen to these files: ===\n");
-    printf("  1. test_sine_reference.wav (original sine as WAV)\n");
-    printf("  2. test_sine.mp3 (encoded MP3 - has noise?)\n");
-    printf("  3. test_sine_decoded.wav (MP3 decoded back to WAV)\n");
+    printf("\nRound-trip outputs are in: %s\n", output_directory.string().c_str());
     
     return 0;
 }

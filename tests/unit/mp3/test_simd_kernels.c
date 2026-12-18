@@ -1,9 +1,9 @@
 #include <stdio.h>
 
-#include "../../src/mp3/common/mpeg_layer3_simd_dispatch.h"
-#include "../../src/mp3/common/mpeg_layer3_scalefactor_bands.h"
-#include "../../src/mp3/encoder/mpeg_layer3_mdct_forward.h"
-#include "../../src/mp3/include/mpeg_layer3.h"
+#include "../../../src/mp3/common/mpeg_layer3_simd_dispatch.h"
+#include "../../../src/mp3/common/mpeg_layer3_scalefactor_bands.h"
+#include "../../../src/mp3/encoder/mpeg_layer3_mdct_forward.h"
+#include "../../../src/mp3/include/mpeg_layer3.h"
 
 #include <math.h>
 #include <stdlib.h>

@@ -293,10 +293,8 @@ if(WIN32)
     endif()
 else()
     # Linux/macOS: Use pthread for threading if needed
-    find_package(Threads)
-    if(Threads_FOUND)
-        target_link_libraries(audio-io PRIVATE Threads::Threads)
-    endif()
+    find_package(Threads REQUIRED)
+    target_link_libraries(audio-io PRIVATE Threads::Threads)
     target_link_libraries(audio-io PRIVATE m)
 endif()
 
@@ -345,7 +343,7 @@ install(DIRECTORY include/
     COMPONENT Development
 )
 
-if(MSVC)
+if(MSVC AND AUDIO_IO_BUILD_SHARED)
     install(FILES "$<TARGET_PDB_FILE:audio-io>"
         DESTINATION ${CMAKE_INSTALL_BINDIR}
         COMPONENT Runtime

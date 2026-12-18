@@ -1,30 +1,40 @@
 # audio-io
 
-audio-io is a C++20 library for reading, writing, transcoding, and live-streaming
-WAV/RF64, MP3, FLAC/Ogg-FLAC, and Ogg-Vorbis audio, plus clean-room ADTS/MP4/M4A
-container demuxing/muxing and an optional pluggable OS codec backend registry.
+[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](https://github.com/Strg-Alt-Entf-0x00/audio-io)
+[![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue.svg)](LICENSE)
+[![CI](https://github.com/Strg-Alt-Entf-0x00/audio-io/actions/workflows/ci.yml/badge.svg)](https://github.com/Strg-Alt-Entf-0x00/audio-io/actions/workflows/ci.yml)
+[![C++](https://img.shields.io/badge/C%2B%2B-20-orange.svg)](https://isocpp.org/)
 
-All core codecs (WAV/RF64, MP3, FLAC, Ogg, Vorbis I) are 100% clean-room
-implementations with zero external runtime codec dependencies. File I/O uses
-Windows-specific implementations on Windows and standard C++ file I/O on other
-platforms.
+audio-io is a C++20 library for reading, writing, transcoding, and live-streaming
+WAV/RF64, MP3, FLAC/Ogg-FLAC, and Ogg-Vorbis audio. It also provides ADTS and
+ISO-BMFF MP4/M4A container handling and an optional pluggable operating-system
+codec backend registry.
+
+The core audio codecs are built into the library and do not require external
+codec libraries at runtime. File I/O uses Windows-specific implementations on
+Windows and standard C++ file I/O on other platforms.
 
 ## Project status
 
-Version `1.1.0` is release-ready across **x86_64** and **ARM64 (AArch64 NEON)**. All **20 non-corpus CTest suites** pass (and all **21/21 suites** pass with the EBU Tech 3253 SQAM corpus configured, including the deterministic fuzzing + short/long-file seeking hardening suite); builds have zero warnings under `-Wall -Wextra -Wpedantic -Werror` (AVX2+FMA on x86_64, AdvSIMD+FMA NEON on ARM64, and portable scalar builds) and **zero errors, undefined behavior, or memory leaks under ASan + UBSan + LSan**. The FLAC decoder passes **100% of the IETF RFC 9639 official conformance testbench** (`64/64` subset streams with full CRC-8/CRC-16/MD5 verification and `11/11` faulty streams cleanly rejected on both x86_64 and ARM64), the clean-room Vorbis I decoder & encoder match FFmpeg/`libvorbis` to float32 machine epsilon (`2.8×10⁻⁸ – 3.2×10⁻⁸` RMS), and all MP3/FLAC/Vorbis benchmark bitstreams validate cleanly with zero FFmpeg decode errors across the EBU Tech 3253 SQAM, Xiph Sintel 48 kHz (stereo and 5.1 surround), and 20-track adversarial killer-sample corpora.
+Version `1.1.0` targets C++20. CMake builds are supported on Windows, Linux,
+and macOS. CI covers Windows x64 and Win32, Linux x86_64 and ARM64, an optional
+Windows Media Foundation build, and a portable scalar configuration. The
+automated test set includes an optional audio-corpus integration test, which is
+skipped when no corpus is configured. These checks cover the listed build and
+test configurations; they do not establish compatibility with every audio
+file, device, operating-system version, or third-party encoder.
 
-| Area | Status |
+| Area | Implemented capabilities |
 |---|---|
-| WAV / RF64 read and write | Production-ready (8/16/24/32-bit PCM, 32/64-bit IEEE float, RF64 `ds64`, 1–8 ch with `dwChannelMask`, ARM64 NEON PCM→float, TPDF dithering) |
-| MP3 read | Production-ready native MPEG-1/2/2.5 Layer III decoder (AVX2+FMA / SSE2 / ARM64 NEON / scalar, 2-level O(1) Huffman LUTs, O(1)-RAM `readFormat`, sub-ms random-access seek, ISO/IEC 11172-4 compliant RMS `1.6×10⁻⁶–1.8×10⁻⁶`) |
-| MP3 write | Production-ready native CBR, ABR, and VBR encoder with ISO 226 HF ATH, Johnston SFM tonality, BMLD M/S stereo, RMS `subblock_gain` pre-echo guard, SFB21/HF-aware NMR noise shaping, AVX2+FMA & ARM64 NEON 512-pt psychoacoustic FFT / MDCT-36 / quantization kernels, 511-byte bit reservoir, and incremental chunked `Mp3StreamEncoder` |
-| FLAC read and write | Production-ready native FLAC and Ogg-FLAC (levels `0–8`, 8-lag AVX2+FMA & 16-lag ARM64 NEON LPC kernels, 1–8 ch surround, 100% bit-exact, **100% RFC 9639 subset & faulty conformance**, multi-threaded encoder, O(1)-RAM `FlacStreamEncoder`, sub-ms `SEEKTABLE` & `O(log N)` CRC-verified bisection seeking, live frame decoding, MD5 verification) |
-| Ogg & Vorbis I read and write | Production-ready clean-room RFC 3533 Ogg demuxer/muxer (incl. chained radio streams) + full Vorbis I decoder (`2.8×10⁻⁸` RMS vs FFmpeg/`libvorbis`, 1–8 ch, AVX2+FMA & ARM64 NEON MDCT/IMDCT, O(1)-RAM `readFormat`/`readMetadata`, sub-ms Ogg page-bisection seeking) and clean-room dual-block/Floor-1/polar-coupled Vorbis I encoder (`3.2×10⁻⁸` self-vs-FFmpeg RMS) |
-| Live Internet Radio (RX & TX) | Production-ready network-free `LiveAudioDecoder` & `LiveAudioEncoder` with Shoutcast/Icecast ICY in-band metadata demuxing, Chained-Ogg track switching, and incremental WAV/MP3/FLAC/Ogg-Vorbis/ADTS streaming (`357× RT` x86_64 / `216× RT` ARM64 Ogg-Vorbis RX) |
-| ADTS / MP4 / M4A / Opus containers & OS backends | Clean-room ADTS framer, ISO-BMFF MP4/M4A demuxer, iTunes `ilst` tag reader, fast-start M4A muxer, Ogg-Opus container/tag support, and thread-safe `CodecBackendRegistry` with optional Windows Media Foundation MFT backend (`AUDIO_IO_ENABLE_WMF`) |
-| Resampling & Surround | Production-ready 64-tap Kaiser-windowed sinc resampler (zero-copy AVX2+FMA / ARM64 NEON / scalar, `-104.21 dB` stopband rejection, O(1) bit-exact `seekToOutputFrame`) + peak-safe ITU-R BS.775 downmix (`3.0`–`7.1` → Stereo/Mono) |
-| Metadata & Synced Lyrics | ID3v2.3/2.4 (`APIC`, `USLT`, binary `SYLT`), RIFF/RF64 INFO + BWF v0/v1, Vorbis comments + PICTURE + SEEKTABLE, iTunes MP4 tags, LRC `[mm:ss.xx]` parser/formatter, and lyrics-safe lossless rewriting via `MetadataWritePolicy` |
-| Streaming & Transcoding | Unified cross-platform `AudioStream` (sub-ms O(1)/O(log N) native & resampled seeking across WAV/RF64, MP3, FLAC, Ogg-Vorbis), O(1)-RAM `AudioWriteStream` (`AudioWriteStreamOptions`), and `AudioTranscoder` |
+| WAV / RF64 | PCM and IEEE-float read/write, RF64 `ds64`, 1–8 channels, speaker masks, and TPDF dithering |
+| MP3 | MPEG-1/2/2.5 Layer III read; CBR, ABR, and VBR encoding; incremental stream encoding |
+| FLAC / Ogg-FLAC | Native read/write, compression levels 0–8, metadata, stream encoding, and seeking |
+| Ogg / Vorbis I | Ogg container read/write, Vorbis I decoding and encoding, chained streams |
+| Live streaming | ICY metadata handling and incremental WAV, MP3, FLAC, Ogg-Vorbis, and ADTS processing |
+| Containers and backends | ADTS framing, MP4/M4A handling, Ogg-Opus tags, optional Windows Media Foundation backend |
+| Resampling and channel conversion | 64-tap Kaiser-windowed sinc resampling and surround downmixing |
+| Metadata | ID3v2.3/2.4, RIFF INFO/BWF, Vorbis comments, iTunes MP4 tags, and LRC lyrics |
+| Streaming and transcoding | `AudioStream`, `AudioWriteStream`, and `AudioTranscoder` APIs |
 
 ## Benchmarks
 
@@ -386,7 +396,7 @@ ctest --test-dir "$BUILD_DIR" --output-on-failure
 cmake -DAUDIO_IO_SOURCE_DIR="$PWD" \
   -DAUDIO_IO_BUILD_DIR="$BUILD_DIR" \
   -DAUDIO_IO_CONFIG=Release \
-  -P tests/package_consumer/validate.cmake
+  -P tests/package-consumer/validate.cmake
 cmake --install "$BUILD_DIR" \
   --prefix "${TMPDIR:-/tmp}/audio-io-install"
 cpack --config "$BUILD_DIR/CPackConfig.cmake" \
@@ -421,7 +431,7 @@ target_link_libraries(app PRIVATE audio-io::audio-io)
 | Option | Default for a top-level build | Description |
 |---|---:|---|
 | `AUDIO_IO_BUILD_SHARED` | `ON` | Build `audio-io` as a shared library (`OFF` = static) |
-| `AUDIO_IO_BUILD_TESTS` | `ON` | Build 19 deterministic CTest targets plus the optional corpus integration test |
+| `AUDIO_IO_BUILD_TESTS` | `ON` | Build 20 deterministic CTest targets plus the optional corpus integration test |
 | `AUDIO_IO_BUILD_TOOLS` | `ON` | Build the command-line converter and diagnostic tools |
 | `AUDIO_IO_BUILD_EXAMPLES` | `ON` | Build the example programs |
 | `AUDIO_IO_ENABLE_AVX2` | `ON` | Build isolated x86 AVX2/FMA kernels when supported; turn off for fallback validation |
@@ -776,12 +786,17 @@ Common metadata (including cover art and lyrics) is forwarded automatically.
 ## Project structure
 
 ```text
+.github/
+└── workflows/
+    └── ci.yml
+
 include/audio_io/
 ├── audio_format.h
+├── audio_metadata.h
 ├── audio_reader.h
 ├── audio_writer.h
-├── audio_metadata.h
 ├── audio_stream.h
+├── audio_transcoder.h
 ├── flac.h
 ├── ogg.h
 ├── vorbis.h
@@ -804,20 +819,40 @@ src/
 ├── metadata/         # ID3v2 (+SYLT), RIFF/BWF, FLAC/Vorbis comments, LRC
 ├── wave/
 ├── flac/
-├── vorbis/           # Clean-room Vorbis I decoder, encoder & fast MDCT
+├── vorbis/           # Vorbis I decoder, encoder, and MDCT
 └── mp3/
 
-tests/                # 19 deterministic suites plus optional corpus integration
+tests/
+├── CMakeLists.txt
+├── package-consumer/
+│   ├── CMakeLists.txt
+│   ├── main.cpp
+│   └── validate.cmake
+└── unit/
+    ├── CMakeLists.txt
+    ├── containers/
+    ├── flac/
+    ├── fuzz/
+    ├── integration/
+    ├── mp3/
+    ├── ogg/
+    ├── resampler/
+    ├── streaming/
+    ├── vorbis/
+    └── wave/
 tools/                # audio-io-cli, codec_benchmark, resampler_inspector, mp3 probes
-tools-py/             # Source-table generators and provenance inventory
+tools-py/             # Source-table generators
 examples/             # read_audio_file, stream_and_resample
 cmake/                # CMake package config and Windows DLL copy helper
 
+.gitattributes
+.gitignore
 build.ps1
 CMakeLists.txt
 CHANGELOG.md
 LICENSE
 README.md
+THIRD_PARTY_NOTICES.md
 ```
 
 ## Error handling
@@ -839,10 +874,10 @@ other platforms, or for format-related errors, it is typically `0`.
 
 ## Tests
 
-The CMake test configuration includes WAV, MP3, FLAC, streaming, resampling,
-and integration test programs. The Windows build script runs CTest as part of
-the standard workflow; on Linux or macOS, use the test command shown in the
-build instructions above.
+CTest registers 20 deterministic tests and one optional corpus integration
+test. The corpus test is skipped when no corpus is configured. The Windows
+build script runs CTest as part of the standard workflow; on Linux or macOS,
+use the test command shown in the build instructions above.
 
 The tests validate implementation behavior but do not guarantee complete
 MPEG or FLAC interoperability with every encoder, container, and tag

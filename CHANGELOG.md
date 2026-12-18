@@ -9,8 +9,19 @@ until a version is formally released.
 
 - Standardize the Windows build, test, installation, and ZIP packaging
   workflow; add automated Windows and Linux validation.
+- Compare normalized CMake build-cache paths case-insensitively on Windows to
+  avoid discarding a valid build tree when path casing differs.
 - Keep generated outputs separate from source files and retain build logs with
   timestamped CPU-profile names.
+- Organize automated tests under `tests/unit/` and the installed-package
+  consumer under `tests/package-consumer/`; keep MP3 round-trip outputs in the
+  build tree instead of the source root.
+- Support static package generation on MSVC and resolve the `Threads`
+  dependency for installed static-package consumers on non-Windows platforms.
+- Reject negative or out-of-range synchronized-lyrics timestamps before
+  writing the 32-bit ID3v2 SYLT timestamp field.
+- Remove the unused third-party marker inventory script; it was not part of
+  the build or release workflow and did not establish legal provenance.
 
 ### Added
 

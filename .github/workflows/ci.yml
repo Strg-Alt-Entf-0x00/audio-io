@@ -62,12 +62,25 @@ jobs:
           cmake -DAUDIO_IO_SOURCE_DIR="${{ github.workspace }}"
           -DAUDIO_IO_BUILD_DIR="${{ github.workspace }}/.builds/linux"
           -DAUDIO_IO_CONFIG=Release
-          -P tests/package_consumer/validate.cmake
+          -P tests/package-consumer/validate.cmake
       - name: Install and package
         run: |
           cmake --install .builds/linux --prefix .dist/install
           cpack --config .builds/linux/CPackConfig.cmake \
             -C Release -B .dist/packages
+      - name: Verify static installed package
+        run: |
+          cmake -S . -B .builds/linux-static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAUDIO_IO_BUILD_SHARED=OFF \
+            -DAUDIO_IO_BUILD_TESTS=OFF \
+            -DAUDIO_IO_BUILD_TOOLS=ON \
+            -DAUDIO_IO_BUILD_EXAMPLES=OFF
+          cmake --build .builds/linux-static --parallel
+          cmake -DAUDIO_IO_SOURCE_DIR="${{ github.workspace }}" \
+            -DAUDIO_IO_BUILD_DIR="${{ github.workspace }}/.builds/linux-static" \
+            -DAUDIO_IO_CONFIG=Release \
+            -P tests/package-consumer/validate.cmake
       - name: Configure & test portable scalar build (AVX2 OFF)
         run: |
           cmake -S . -B .builds/linux-scalar \
@@ -102,4 +115,4 @@ jobs:
           cmake -DAUDIO_IO_SOURCE_DIR="${{ github.workspace }}"
           -DAUDIO_IO_BUILD_DIR="${{ github.workspace }}/.builds/linux-arm64"
           -DAUDIO_IO_CONFIG=Release
-          -P tests/package_consumer/validate.cmake
+          -P tests/package-consumer/validate.cmake

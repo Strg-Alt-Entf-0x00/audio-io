@@ -3,6 +3,8 @@
 
 #include "id3v2_writer.h"
 
+#include <limits>
+
 namespace audio_io {
 namespace metadata {
 
@@ -255,12 +257,17 @@ Expected<std::vector<uint8_t>, std::string> Id3v2Writer::prependTag(
         // encoding(1=UTF16 BOM), lang("und"), tsFormat(2=ms), contentType(1=lyrics), empty UTF16LE descriptor
         syltPayload.insert(syltPayload.end(), {1, 'u', 'n', 'd', 2, 1, 0xFF, 0xFE, 0x00, 0x00});
         for (const auto& line : metadata.syncedLyrics) {
+            if (line.timestampMs < 0 ||
+                line.timestampMs > std::numeric_limits<uint32_t>::max()) {
+                return makeUnexpected(std::string(
+                    "ID3v2 synchronized lyric timestamp is out of range"));
+            }
             auto encoded = encodeUtf8AsUtf16Le(line.text);
             if (!encoded) return makeUnexpected(encoded.error());
             syltPayload.insert(syltPayload.end(), encoded->begin(), encoded->end());
             syltPayload.push_back(0x00);
             syltPayload.push_back(0x00);
-            writeUint32BE(syltPayload, line.timestampMs);
+            writeUint32BE(syltPayload, static_cast<uint32_t>(line.timestampMs));
         }
         if (!accountFrame(syltPayload.size(), 10)) {
             return makeUnexpected(std::string("ID3v2 tag exceeds the supported size"));

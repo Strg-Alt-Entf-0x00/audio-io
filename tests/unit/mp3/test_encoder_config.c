@@ -1,8 +1,8 @@
-#include "../../src/mp3/include/mpeg_layer3.h"
-#include "../../src/mp3/encoder/mpeg_layer3_polyphase_analysis_filter.h"
-#include "../../src/mp3/encoder/mpeg_layer3_stereo_mode_selector.h"
-#include "../../src/mp3/encoder/mpeg_layer3_transient_detector.h"
-#include "../../src/mp3/decoder/mpeg_layer3_side_info_parser.h"
+#include "../../../src/mp3/include/mpeg_layer3.h"
+#include "../../../src/mp3/encoder/mpeg_layer3_polyphase_analysis_filter.h"
+#include "../../../src/mp3/encoder/mpeg_layer3_stereo_mode_selector.h"
+#include "../../../src/mp3/encoder/mpeg_layer3_transient_detector.h"
+#include "../../../src/mp3/decoder/mpeg_layer3_side_info_parser.h"
 
 #include <math.h>
 #include <stdio.h>

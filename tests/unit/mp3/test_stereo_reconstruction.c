@@ -1,4 +1,4 @@
-#include "../../src/mp3/decoder/mpeg_layer3_stereo_reconstruction.h"
+#include "../../../src/mp3/decoder/mpeg_layer3_stereo_reconstruction.h"
 
 #include <math.h>
 #include <stdio.h>

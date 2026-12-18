@@ -58,7 +58,7 @@ endif()
 set(_validation_dir "${_build_dir}/package-consumer-validation")
 set(_prefix "${_validation_dir}/install")
 set(_consumer_build "${_validation_dir}/consumer-build")
-set(_consumer_source "${_source_dir}/tests/package_consumer")
+set(_consumer_source "${_source_dir}/tests/package-consumer")
 
 run_checked("Installing audio-io package"
     COMMAND "${CMAKE_COMMAND}" --install "${_build_dir}"
