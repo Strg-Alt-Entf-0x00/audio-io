@@ -17,12 +17,13 @@ Windows and standard C++ file I/O on other platforms.
 ## Project status
 
 Version `1.1.0` targets C++20. CMake builds are supported on Windows, Linux,
-and macOS. CI covers Windows x64 and Win32, Linux x86_64 and ARM64, an optional
-Windows Media Foundation build, and a portable scalar configuration. The
-automated test set includes an optional audio-corpus integration test, which is
-skipped when no corpus is configured. These checks cover the listed build and
-test configurations; they do not establish compatibility with every audio
-file, device, operating-system version, or third-party encoder.
+and macOS. CI covers Windows x64 and Win32, Linux x86_64 and ARM64, macOS x86_64
+and ARM64, an optional Windows Media Foundation build, and a portable scalar
+configuration. The automated test set includes an optional audio-corpus
+integration test, which is skipped when no corpus is configured. These checks
+cover the listed build and test configurations; they do not establish
+compatibility with every audio file, device, operating-system version, or
+third-party encoder.
 
 | Area | Implemented capabilities |
 |---|---|

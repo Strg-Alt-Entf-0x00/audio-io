@@ -116,3 +116,40 @@ jobs:
           -DAUDIO_IO_BUILD_DIR="${{ github.workspace }}/.builds/linux-arm64"
           -DAUDIO_IO_CONFIG=Release
           -P tests/package-consumer/validate.cmake
+
+  macos:
+    name: macOS (${{ matrix.architecture }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26-intel
+            architecture: x86_64
+          - runner: macos-26
+            architecture: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >-
+          cmake -S . -B .builds/macos
+          -DCMAKE_BUILD_TYPE=Release
+          -DAUDIO_IO_BUILD_SHARED=ON
+          -DAUDIO_IO_BUILD_TESTS=ON
+          -DAUDIO_IO_BUILD_TOOLS=ON
+          -DAUDIO_IO_BUILD_EXAMPLES=ON
+      - name: Build
+        run: cmake --build .builds/macos --parallel
+      - name: Test
+        run: ctest --test-dir .builds/macos --output-on-failure
+      - name: Validate installed package
+        run: >-
+          cmake -DAUDIO_IO_SOURCE_DIR="${{ github.workspace }}"
+          -DAUDIO_IO_BUILD_DIR="${{ github.workspace }}/.builds/macos"
+          -DAUDIO_IO_CONFIG=Release
+          -P tests/package-consumer/validate.cmake
+      - name: Install and package
+        run: |
+          cmake --install .builds/macos --prefix .dist/install
+          cpack --config .builds/macos/CPackConfig.cmake \
+            -C Release -B .dist/packages

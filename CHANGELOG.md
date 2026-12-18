@@ -8,7 +8,9 @@ until a version is formally released.
 ### Changed
 
 - Standardize the Windows build, test, installation, and ZIP packaging
-  workflow; add automated Windows and Linux validation.
+  workflow; add automated Windows, Linux, and macOS validation.
+- Validate the supported macOS x86_64 and ARM64 targets with CI builds, tests,
+  installed-package consumers, and ZIP packaging.
 - Compare normalized CMake build-cache paths case-insensitively on Windows to
   avoid discarding a valid build tree when path casing differs.
 - Keep generated outputs separate from source files and retain build logs with
