@@ -414,6 +414,16 @@ else()
     message(STATUS "Building tools: DISABLED (not top-level project)")
 endif()
 
+# Optional performance benchmarks
+option(AUDIO_IO_BUILD_BENCHMARKS "Build audio-io benchmarks" ${PROJECT_IS_TOP_LEVEL})
+
+if(AUDIO_IO_BUILD_BENCHMARKS)
+    message(STATUS "Building benchmarks: ENABLED")
+    add_subdirectory(benchmarks)
+else()
+    message(STATUS "Building benchmarks: DISABLED")
+endif()
+
 # Optional: Build usage examples
 option(AUDIO_IO_BUILD_EXAMPLES "Build audio-io examples" ${PROJECT_IS_TOP_LEVEL})
 

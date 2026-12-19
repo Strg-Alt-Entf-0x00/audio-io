@@ -14,10 +14,6 @@ elseif(UNIX)
         INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
 endif()
 
-add_executable(audio-io-benchmark codec_benchmark.cpp)
-target_link_libraries(audio-io-benchmark PRIVATE audio-io)
-audio_io_copy_runtime_dll(audio-io-benchmark)
-
 add_executable(audio-io-resampler-inspector resampler_inspector.cpp)
 target_link_libraries(audio-io-resampler-inspector PRIVATE audio-io)
 audio_io_copy_runtime_dll(audio-io-resampler-inspector)

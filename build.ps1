@@ -217,6 +217,7 @@ try {
         '-DAUDIO_IO_BUILD_SHARED=ON',
         '-DAUDIO_IO_BUILD_TESTS=ON',
         '-DAUDIO_IO_BUILD_TOOLS=ON',
+        '-DAUDIO_IO_BUILD_BENCHMARKS=ON',
         '-DAUDIO_IO_BUILD_EXAMPLES=ON'
     )
     if ($CorpusDirectory) {

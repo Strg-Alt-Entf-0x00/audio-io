@@ -391,6 +391,7 @@ cmake -S . -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
   -DAUDIO_IO_BUILD_TESTS=ON \
   -DAUDIO_IO_BUILD_TOOLS=ON \
+  -DAUDIO_IO_BUILD_BENCHMARKS=ON \
   -DAUDIO_IO_BUILD_EXAMPLES=ON
 cmake --build "$BUILD_DIR" --parallel
 ctest --test-dir "$BUILD_DIR" --output-on-failure
@@ -403,6 +404,12 @@ cmake --install "$BUILD_DIR" \
 cpack --config "$BUILD_DIR/CPackConfig.cmake" \
   -C Release -B "${TMPDIR:-/tmp}/audio-io-packages"
 ```
+
+The standalone `audio-io-benchmark` target uses a generated synthetic stereo
+signal, performs one warm-up and reports median encode/decode timings. It is
+not a replacement for the corpus-based measurements documented above. The
+benchmark is not installed or run by CTest; its temporary MP3 is written to a
+unique operating-system temporary directory and removed on exit.
 
 ## CMake integration
 
@@ -434,12 +441,13 @@ target_link_libraries(app PRIVATE audio-io::audio-io)
 | `AUDIO_IO_BUILD_SHARED` | `ON` | Build `audio-io` as a shared library (`OFF` = static) |
 | `AUDIO_IO_BUILD_TESTS` | `ON` | Build 20 deterministic CTest targets plus the optional corpus integration test |
 | `AUDIO_IO_BUILD_TOOLS` | `ON` | Build the command-line converter and diagnostic tools |
+| `AUDIO_IO_BUILD_BENCHMARKS` | `ON` | Build the optional synthetic codec benchmark |
 | `AUDIO_IO_BUILD_EXAMPLES` | `ON` | Build the example programs |
 | `AUDIO_IO_ENABLE_AVX2` | `ON` | Build isolated x86 AVX2/FMA kernels when supported; turn off for fallback validation |
 | `AUDIO_IO_ENABLE_NEON` | `ON` | Build ARM64 AdvSIMD+FMA (NEON) kernels for MP3, FLAC, WAV, and resampler on AArch64 targets |
 | `AUDIO_IO_ENABLE_WMF` | `OFF` | Enable optional Windows Media Foundation MFT backend (AAC/HE-AAC/WMA on Windows) |
 
-The three build-component options above default to `OFF` when audio-io is
+The build-component options above default to `OFF` when audio-io is
 included as a subproject. `AUDIO_IO_ENABLE_AVX2` (on x86/x64) and
 `AUDIO_IO_ENABLE_NEON` (on ARM64) remain enabled by default when the compiler and
 target architecture support them. Disabling `AUDIO_IO_ENABLE_AVX2` uses the
@@ -841,7 +849,8 @@ tests/
     ├── streaming/
     ├── vorbis/
     └── wave/
-tools/                # audio-io-cli, codec_benchmark, resampler_inspector, mp3 probes
+tools/                # audio-io-cli, resampler_inspector, MP3/WAV probes
+benchmarks/           # synthetic, reproducible codec benchmark
 tools-py/             # Source-table generators
 examples/             # read_audio_file, stream_and_resample
 cmake/                # CMake package config and Windows DLL copy helper

@@ -24,6 +24,9 @@ until a version is formally released.
   writing the 32-bit ID3v2 SYLT timestamp field.
 - Remove the unused third-party marker inventory script; it was not part of
   the build or release workflow and did not establish legal provenance.
+- Separate the synthetic codec benchmark from general tools, give it an
+  independent CMake option, and isolate round-trip files in a unique temporary
+  directory.
 
 ### Added
 
